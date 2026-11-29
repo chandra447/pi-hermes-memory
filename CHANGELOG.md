@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`memory_patch`: replace one fragment inside an existing entry** ([#314](https://github.com/chandra447/pi-hermes-memory/issues/314)): change a single fact without resending the whole entry. `old_text` must occur exactly once in exactly one entry, including for failures stored under different project scopes. Matching preserves whitespace and only falls back to stripping recognized search-result labels. `new_text` is inserted literally; an empty string deletes the fragment and collapses one doubled space at the join. Patches that empty the entry or would duplicate another entry as read back from disk are rejected. The normal Markdown-to-SQLite reconciliation still applies.
+
 ## [0.12.0] - 2026-11-29
 
 ### Fixed

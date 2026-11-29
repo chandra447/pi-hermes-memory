@@ -15,11 +15,9 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.js";
-import { normalizeMemoryLookupText } from "./memory-lookup.js";
+import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "./memory-lookup.js";
 import {
   ENTRY_DELIMITER,
-  DEFAULT_MEMORY_CHAR_LIMIT,
-  DEFAULT_USER_CHAR_LIMIT,
   DEFAULT_OVERFLOW_GRACE_MS,
   DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS,
   DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
@@ -245,7 +243,6 @@ export class MemoryStore {
   private async _add(
     target: "memory" | "user" | "failure",
     content: string,
-    signal: AbortSignal | undefined,
     addedMessage: string,
     project: string | undefined,
     markMutation: () => void,
@@ -307,7 +304,7 @@ export class MemoryStore {
   ): Promise<MemoryResult> {
     const result = await this.runTargetMutation(
       target,
-      (markMutation) => this._add(target, content, signal, addedMessage, project, markMutation),
+      (markMutation) => this._add(target, content, addedMessage, project, markMutation),
       signal,
     );
     if (
@@ -563,6 +560,102 @@ export class MemoryStore {
     return this.successResponse(target, "Entry replaced.");
   }
 
+  async patch(target: "memory" | "user" | "failure", oldText: string, newText: string, signal?: AbortSignal): Promise<MemoryResult> {
+    return this.runTargetMutation(
+      target,
+      (markMutation) => this.patchUnlocked(target, oldText, newText, markMutation),
+      signal,
+    );
+  }
+
+  /**
+   * Splice the fragment out of one decoded entry body, or replace it.
+   * Empty replacements collapse one doubled plain space at the join.
+   */
+  private spliceFragment(text: string, start: number, length: number, replacement: string): string {
+    const head = text.slice(0, start);
+    const tail = text.slice(start + length);
+    if (replacement === "" && head.endsWith(" ") && tail.startsWith(" ")) return head + tail.slice(1);
+    return head + replacement + tail;
+  }
+
+  /**
+   * Replace one fragment inside an existing entry (#314). The fragment must
+   * match exactly once in exactly one entry; every other sentence, `created`,
+   * and the project scope stay untouched by construction, so the whole-entry
+   * guard from #308 does not apply — but the #306 duplicate guard does: a
+   * patch that would turn an entry into an exact copy of another entry in
+   * the same target is refused.
+   */
+  private async patchUnlocked(
+    target: "memory" | "user" | "failure",
+    oldText: string,
+    newText: string,
+    markMutation: () => void,
+  ): Promise<MemoryResult> {
+    if (newText === undefined) return { success: false, error: "new_text is required." };
+    if (!oldText.trim()) return { success: false, error: "old_text cannot be empty." };
+
+    await this.syncTargetFromDiskIfChanged(target);
+    const entries = this.entriesFor(target);
+
+    // Literal text takes priority; only a known search-result label is a fallback.
+    let fragment = oldText;
+    let matches = entries.filter((entry) => this.stripMetadata(entry).includes(fragment));
+    if (matches.length === 0) {
+      fragment = stripPatchSearchPrefix(oldText);
+      if (fragment !== oldText && fragment.trim()) {
+        matches = entries.filter((entry) => this.stripMetadata(entry).includes(fragment));
+      }
+    }
+
+    if (matches.length === 0) return { success: false, error: `No entry matched '${oldText}'.` };
+    if (matches.length > 1) {
+      return {
+        success: false,
+        error: `Multiple entries matched '${fragment}'. Be more specific.`,
+        matches: matches.map((e) => this.stripMetadata(e).slice(0, 80) + (e.length > 80 ? "..." : "")),
+      };
+    }
+
+    const entry = matches[0];
+    const decoded = this.decodeEntry(entry);
+    const start = decoded.text.indexOf(fragment);
+    // Starting one character later catches overlaps, e.g. `ana` in `banana`.
+    if (decoded.text.indexOf(fragment, start + 1) !== -1) {
+      return { success: false, error: "old_text occurs more than once in the matched entry. Be more specific." };
+    }
+
+    const patched = this.spliceFragment(decoded.text, start, fragment.length, newText);
+    const today = new Date().toISOString().split("T")[0];
+    const encoded = this.encodeEntry(patched, decoded.created, today, decoded.project ?? undefined);
+    // Keep the requested bytes on disk, but compare the body as read by the store.
+    const readBack = this.stripMetadata(encoded);
+    if (!readBack) {
+      return { success: false, error: "Patch would empty the entry. Use memory_remove to delete the whole entry." };
+    }
+    const scanError = scanContent(patched);
+    if (scanError) return { success: false, error: scanError };
+    if (this.replacementWouldDuplicate(target, entries, matches, readBack)) {
+      return { success: false, error: "Patch would create a duplicate entry." };
+    }
+
+    const testEntries = entries.map((candidate) => candidate === entry ? encoded : candidate);
+    const newTotal = testEntries.join(ENTRY_DELIMITER).length;
+    if (this.capEnforced && newTotal > this.charLimit(target)) {
+      return {
+        success: false,
+        error: `Patch would put memory at ${newTotal}/${this.charLimit(target)} chars. Shorten or remove other entries first.`,
+      };
+    }
+
+    this.setEntries(target, testEntries);
+    await this.saveToDisk(target);
+    markMutation();
+
+    return this.successResponse(target, "Entry patched.");
+  }
+
   async remove(target: "memory" | "user" | "failure", oldText: string, signal?: AbortSignal): Promise<MemoryResult> {
     return this.runTargetMutation(
       target,
@@ -677,7 +770,7 @@ export class MemoryStore {
     if (match) {
       let project: string | null = null;
       if (match[4]) {
-        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch {}
+        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch { /* a malformed project token degrades to global scope rather than dropping the entry */ }
       }
       return { text: match[1].trim(), created: match[2].trim(), lastReferenced: match[3].trim(), project };
     }
@@ -1032,6 +1125,8 @@ export class MemoryStore {
             try {
               await this.preserveConflictFile(tmpPath, filePath, "local");
             } catch {
+              // Best effort while already rolling back a failed publish; the
+              // rollback itself must proceed and report the original error.
             }
             try {
               await this.rollbackPublishedFile(recoveryPath, filePath, publishedIdentity);
@@ -1219,6 +1314,8 @@ export class MemoryStore {
         try {
           await this.retireRecoveryFile(item.path, filePath);
         } catch {
+          // One snapshot failing to retire must not abort the sweep; the
+          // next save retries the same retention policy.
         }
       }
 
@@ -1247,7 +1344,7 @@ export class MemoryStore {
           retainedBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* one unlink failure must not abort the sweep */ }
       }
 
       const conflictNames = (await fs.readdir(directory)).filter((name) => conflictPattern.test(name));
@@ -1277,9 +1374,10 @@ export class MemoryStore {
           conflictBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* one unlink failure must not abort the sweep */ }
       }
     } catch {
+      // The sweep is advisory: a memory write must not fail because cleanup did.
     }
   }
 

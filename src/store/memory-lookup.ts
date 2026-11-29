@@ -22,3 +22,16 @@ export function normalizeMemoryLookupText(text: string): string {
 
   return normalized.trim();
 }
+
+/** Strip only labels emitted by memory_search, leaving the fragment verbatim. */
+export function stripPatchSearchPrefix(text: string): string {
+  const resultBody = text.replace(
+    /^(?:🧠|👤|⚠️) scope=(?:global|project:[^\s]+) \[target=(?:memory|user|project|failure)\] /u,
+    "",
+  );
+  if (resultBody !== text) {
+    // Search may prepend the same category that's already in the failure body.
+    return resultBody.replace(/^(\[(?:failure|correction|insight|preference|convention|tool-quirk)\]) (?=\1 )/u, "");
+  }
+  return text.replace(/^\[target=(?:memory|user|project|failure)\] /u, "");
+}
