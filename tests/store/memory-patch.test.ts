@@ -104,6 +104,20 @@ it("refuses a patch that would duplicate another entry's body (#306 guard)", asy
   });
 });
 
+for (const [whole, fragment] of [["Remove Keep this.", "Remove"], ["Keep this. Remove", "Remove"]]) {
+  it(`refuses a duplicate after deleting at an entry boundary: ${whole}`, async () => {
+    await fixture("user", [entry(whole), entry("Keep this.")], async (store, file) => {
+      const before = await fs.readFile(file, "utf8");
+      const result = await store.patch("user", fragment, "");
+      assert.equal(result.success, false);
+      assert.match(result.error ?? "", /duplicate/i);
+      assert.equal(await fs.readFile(file, "utf8"), before);
+      await store.loadFromDisk();
+      assert.deepEqual(store.getUserEntries(), [whole, "Keep this."]);
+    });
+  });
+}
+
 it("patches one line of a multi-line entry and accepts a multi-line fragment", async () => {
   const whole = "Setup notes:\ninstall with pnpm\nrun with vitest";
   await fixture("memory", [entry(whole)], async (store) => {
@@ -118,15 +132,28 @@ it("patches one line of a multi-line entry and accepts a multi-line fragment", a
   });
 });
 
-it("failure target: preserves the category tag and patches scoped copies together", async () => {
+it("refuses to patch identical failure entries across scopes", async () => {
   const tagged = "[tool-quirk] Heavy loops block the UI thread.";
-  await fixture("failure", [entry(tagged, "a"), entry(tagged, "b"), entry("[failure] Unrelated note.")], async (store) => {
+  const entries = [entry(tagged, "a"), entry(tagged, "b")];
+  await fixture("failure", entries, async (store, file) => {
+    const before = await fs.readFile(file, "utf8");
     const result = await store.patch("failure", "block the UI thread", "freeze the UI thread");
-    assert.equal(result.success, true, "distinct scoped copies patch together, like replace");
-    const texts = store.getAllFailureEntries();
-    assert.equal(texts.filter((t) => t.includes("freeze the UI thread")).length, 2);
-    assert.ok(texts.every((t) => t.includes("[")), "tags survive");
-    assert.equal(store.getRawEntriesForSync("failure").filter((r) => r.includes("created=2020-01-01")).length, 3);
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /Multiple entries matched/);
+    assert.deepEqual(store.getRawEntriesForSync("failure"), entries);
+    assert.equal(await fs.readFile(file, "utf8"), before);
+  });
+});
+
+it("patches one scoped failure from a pasted search line and preserves its tag and scope", async () => {
+  const tagged = "[tool-quirk] Heavy loops block the UI thread.";
+  await fixture("failure", [entry(tagged, "project a")], async (store) => {
+    const oldText = `⚠️ scope=project:project%20a [target=failure] [tool-quirk] ${tagged}`;
+    const patched = "[tool-quirk] Heavy loops freeze the UI thread.";
+    assert.equal((await store.patch("failure", oldText, patched)).success, true);
+    await store.loadFromDisk();
+    assert.deepEqual(store.getAllFailureEntries(), [patched]);
+    assert.equal(store.getRawEntriesForSync("failure")[0], entry(patched, "project a", "2020-01-01", today));
   });
 });
 
@@ -155,6 +182,26 @@ it("preserves a literal bracketed fragment instead of eating it as a search-resu
     const result = await store.patch("memory", "Use [build] command", "Run tests");
     assert.equal(result.success, true);
     assert.equal(store.getMemoryEntries()[0], "Run tests daily.", "exact saved text");
+  });
+});
+
+it("does not shorten a missing literal bracketed fragment to a different match", async () => {
+  await fixture("memory", [entry("Run the command daily.")], async (store, file) => {
+    const before = await fs.readFile(file, "utf8");
+    const result = await store.patch("memory", "Use [build] command", "Run tests");
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /No entry matched/);
+    assert.equal(await fs.readFile(file, "utf8"), before);
+  });
+});
+
+it("does not trim a missing fragment into a different match", async () => {
+  await fixture("memory", [entry("We use redcar daily.")], async (store, file) => {
+    const before = await fs.readFile(file, "utf8");
+    const result = await store.patch("memory", "red ", "blue ");
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /No entry matched/);
+    assert.equal(await fs.readFile(file, "utf8"), before);
   });
 });
 

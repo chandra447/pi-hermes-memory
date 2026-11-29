@@ -256,6 +256,24 @@ describe("registerMemoryTool", () => {
     assert.deepEqual(result.details.matching_targets, ["failure"]);
   });
 
+  it("reports a wrong-target hint without shortening a literal patch fragment", async () => {
+    let patchTool: any;
+    const mockPi = { registerTool: (def: any) => { if (def.name === "memory_patch") patchTool = def; } } as unknown as ExtensionAPI;
+    const store = new MemoryStore({ memoryMode: "policy-only", memoryDir: tmpDir } as ConstructorParameters<typeof MemoryStore>[0]);
+    await store.loadFromDisk();
+    await store.add("user", "Run the command daily.");
+    registerMemoryTool(mockPi, store, null);
+
+    const patch = (old_text: string) => patchTool.execute("tc-1", { target: "memory", old_text, new_text: "Run tests" });
+    const missing = await patch("Use [build] command");
+    assert.match(missing.details.error, /No entry matched/);
+    assert.equal(missing.details.matching_targets, undefined);
+
+    const wrongTarget = await patch("👤 scope=global [target=user] Run the command daily.");
+    assert.deepEqual(wrongTarget.details.matching_targets, ["user"]);
+    assert.deepEqual(store.getUserEntries(), ["Run the command daily."]);
+  });
+
   it("prunes same-scope SQLite orphans after a Markdown mutation", async () => {
     let capturedResult: any;
     const mockPi = {

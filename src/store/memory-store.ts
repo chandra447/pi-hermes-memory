@@ -15,11 +15,9 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.js";
-import { normalizeMemoryLookupText, normalizePatchLookupText } from "./memory-lookup.js";
+import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "./memory-lookup.js";
 import {
   ENTRY_DELIMITER,
-  DEFAULT_MEMORY_CHAR_LIMIT,
-  DEFAULT_USER_CHAR_LIMIT,
   DEFAULT_OVERFLOW_GRACE_MS,
   DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS,
   DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
@@ -245,7 +243,6 @@ export class MemoryStore {
   private async _add(
     target: "memory" | "user" | "failure",
     content: string,
-    signal: AbortSignal | undefined,
     addedMessage: string,
     project: string | undefined,
     markMutation: () => void,
@@ -307,7 +304,7 @@ export class MemoryStore {
   ): Promise<MemoryResult> {
     const result = await this.runTargetMutation(
       target,
-      (markMutation) => this._add(target, content, signal, addedMessage, project, markMutation),
+      (markMutation) => this._add(target, content, addedMessage, project, markMutation),
       signal,
     );
     if (
@@ -573,21 +570,13 @@ export class MemoryStore {
 
   /**
    * Splice the fragment out of one decoded entry body, or replace it.
-   * Replacing uses a callback so `$&` / "$`" in the replacement stay
-   * literal; deleting collapses the one doubled plain space the removal can
-   * create, so prose does not keep a gap and a deletion that turns an entry
-   * into another entry's exact body still trips the #306 duplicate guard
-   * instead of slipping past it with a leading space. A fragment carrying
-   * its own boundary whitespace is deleted verbatim, and line structure is
-   * never touched.
+   * Empty replacements collapse one doubled plain space at the join.
    */
-  private spliceFragment(text: string, fragment: string, replacement: string): string {
-    if (replacement) return text.replace(fragment, () => replacement);
-    const start = text.indexOf(fragment);
+  private spliceFragment(text: string, start: number, length: number, replacement: string): string {
     const head = text.slice(0, start);
-    const tail = text.slice(start + fragment.length);
-    if (head.endsWith(" ") && tail.startsWith(" ")) return head + tail.slice(1);
-    return head + tail;
+    const tail = text.slice(start + length);
+    if (replacement === "" && head.endsWith(" ") && tail.startsWith(" ")) return head + tail.slice(1);
+    return head + replacement + tail;
   }
 
   /**
@@ -605,74 +594,53 @@ export class MemoryStore {
     markMutation: () => void,
   ): Promise<MemoryResult> {
     if (newText === undefined) return { success: false, error: "new_text is required." };
+    if (!oldText.trim()) return { success: false, error: "old_text cannot be empty." };
 
     await this.syncTargetFromDiskIfChanged(target);
     const entries = this.entriesFor(target);
 
-    // Fragment ladder (review on #314): the exact supplied substring is tried
-    // first so literal text a search-result prefix stripper would eat
-    // (`Use [build] command`) is never rewritten behind the caller's back.
-    // The trimmed and prefix-stripped forms are fallbacks for whitespace
-    // padding and pasted search-result lines, and each is consulted only when
-    // every earlier form matched nothing. The replacement is used verbatim —
-    // its trailing whitespace can be meaningful (`red` -> `blue `).
-    const display = oldText.trim();
-    if (!display) return { success: false, error: "old_text cannot be empty." };
-    const candidates: string[] = [];
-    for (const candidate of [oldText, display, normalizePatchLookupText(oldText)]) {
-      if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
-    }
-    let fragment = "";
-    let matches: string[] = [];
-    for (const candidate of candidates) {
-      const candidateMatches = entries.filter((e) => this.stripMetadata(e).includes(candidate));
-      if (candidateMatches.length === 0) continue;
-      fragment = candidate;
-      matches = candidateMatches;
-      break;
+    // Literal text takes priority; only a known search-result label is a fallback.
+    let fragment = oldText;
+    let matches = entries.filter((entry) => this.stripMetadata(entry).includes(fragment));
+    if (matches.length === 0) {
+      fragment = stripPatchSearchPrefix(oldText);
+      if (fragment !== oldText && fragment.trim()) {
+        matches = entries.filter((entry) => this.stripMetadata(entry).includes(fragment));
+      }
     }
 
-    if (!fragment) return { success: false, error: `No entry matched '${display}'.` };
-    if (matches.length > 1 && !this.areDistinctScopedFailureCopies(target, matches)) {
+    if (matches.length === 0) return { success: false, error: `No entry matched '${oldText}'.` };
+    if (matches.length > 1) {
       return {
         success: false,
         error: `Multiple entries matched '${fragment}'. Be more specific.`,
         matches: matches.map((e) => this.stripMetadata(e).slice(0, 80) + (e.length > 80 ? "..." : "")),
       };
     }
-    for (const entry of matches) {
-      const text = this.stripMetadata(entry);
-      // Step by one so overlapping occurrences count too (`ana` twice inside
-      // `banana`): an ambiguous fragment must never pick silently.
-      let count = 0;
-      for (let at = text.indexOf(fragment); at !== -1; at = text.indexOf(fragment, at + 1)) count++;
-      if (count > 1) {
-        return { success: false, error: `old_text occurs more than once in the matched entry. Be more specific.` };
-      }
+
+    const entry = matches[0];
+    const decoded = this.decodeEntry(entry);
+    const start = decoded.text.indexOf(fragment);
+    // Starting one character later catches overlaps, e.g. `ana` in `banana`.
+    if (decoded.text.indexOf(fragment, start + 1) !== -1) {
+      return { success: false, error: "old_text occurs more than once in the matched entry. Be more specific." };
     }
 
+    const patched = this.spliceFragment(decoded.text, start, fragment.length, newText);
     const today = new Date().toISOString().split("T")[0];
-    const replacements = new Map<string, string>();
-    let patchedText = "";
-    for (const entry of matches) {
-      const decoded = this.decodeEntry(entry);
-      const patched = this.spliceFragment(decoded.text, fragment, newText);
-      if (!patched.trim()) {
-        return { success: false, error: "Patch would empty the entry. Use memory_remove to delete the whole entry." };
-      }
-      if (!patchedText) patchedText = patched;
-      replacements.set(entry, this.encodeEntry(patched, decoded.created, today, decoded.project ?? undefined));
+    const encoded = this.encodeEntry(patched, decoded.created, today, decoded.project ?? undefined);
+    // Keep the requested bytes on disk, but compare the body as read by the store.
+    const readBack = this.stripMetadata(encoded);
+    if (!readBack) {
+      return { success: false, error: "Patch would empty the entry. Use memory_remove to delete the whole entry." };
     }
-
-    // The resulting entry text is what gets stored, so it carries the same
-    // scanContent gate a whole-entry replacement would pay.
-    const scanError = scanContent(patchedText);
+    const scanError = scanContent(patched);
     if (scanError) return { success: false, error: scanError };
-    if (this.replacementWouldDuplicate(target, entries, matches, patchedText)) {
+    if (this.replacementWouldDuplicate(target, entries, matches, readBack)) {
       return { success: false, error: "Patch would create a duplicate entry." };
     }
 
-    const testEntries = entries.map((entry) => replacements.get(entry) ?? entry);
+    const testEntries = entries.map((candidate) => candidate === entry ? encoded : candidate);
     const newTotal = testEntries.join(ENTRY_DELIMITER).length;
     if (this.capEnforced && newTotal > this.charLimit(target)) {
       return {

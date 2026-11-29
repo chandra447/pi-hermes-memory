@@ -23,27 +23,15 @@ export function normalizeMemoryLookupText(text: string): string {
   return normalized.trim();
 }
 
-/**
- * Normalize lookup text for memory_patch (#314).
- *
- * Same pasted-line cleanup as normalizeMemoryLookupText (search-result scope
- * prefixes and mutation-target labels are stripped), but internal newlines
- * are preserved: a patch fragment is an exact substring and may span lines
- * in a multi-line entry, while replace/remove keep their historical
- * first-line lookup semantics. Junk pasted around a fragment fails loudly
- * (no match) instead of being silently truncated to its first line.
- */
-export function normalizePatchLookupText(text: string): string {
-  let normalized = text.trim();
-  if (!normalized) return "";
-
-  normalized = normalized.replace(
-    /^\S+\s+scope=(?:global|project:[^\s]+)\s+\[target=(?:memory|user|project|failure)\]\s+/u,
+/** Strip only labels emitted by memory_search, leaving the fragment verbatim. */
+export function stripPatchSearchPrefix(text: string): string {
+  const resultBody = text.replace(
+    /^(?:🧠|👤|⚠️) scope=(?:global|project:[^\s]+) \[target=(?:memory|user|project|failure)\] /u,
     "",
   );
-  normalized = normalized.replace(/^\S+\s+\[[^\]]+\]\s+/u, "");
-  normalized = normalized.replace(/^\[target=(?:memory|user|project|failure)\]\s+/u, "");
-  normalized = normalized.replace(/^(\[[^\]]+\])\s+\1(\s+|$)/, "$1 ");
-
-  return normalized.trim();
+  if (resultBody !== text) {
+    // Search may prepend the same category that's already in the failure body.
+    return resultBody.replace(/^(\[(?:failure|correction|insight|preference|convention|tool-quirk)\]) (?=\1 )/u, "");
+  }
+  return text.replace(/^\[target=(?:memory|user|project|failure)\] /u, "");
 }
