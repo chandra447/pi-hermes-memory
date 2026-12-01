@@ -871,16 +871,24 @@ export class MemoryStore {
   }
 
   /**
-   * Reload target state from disk (source of truth), refresh success metadata,
-   * and always notify the mutation observer so SQLite stays aligned even when
-   * the mutation itself failed or an external editor raced the write.
+   * Reload target state from disk (source of truth) and verify a successful
+   * mutation against the same bytes used for the receipt and SQLite mirror.
+   * Reconcile the final disk state even when the mutation ultimately fails.
    */
   private async finalizeTargetMutation(
     target: "memory" | "user" | "failure",
     storagePath: string,
     result: MemoryResult,
+    mutated: boolean,
   ): Promise<MemoryResult> {
     const state = await this.readFileState(storagePath);
+    if (result.success) {
+      const expectedFingerprint = this.fileFingerprints[storagePath];
+      if (expectedFingerprint !== undefined && state.fingerprint !== expectedFingerprint) {
+        throw new ExternalMemoryWriteConflict();
+      }
+      if (mutated) this.clearOverflow(target);
+    }
     this.setEntries(target, [...new Set(state.entries)]);
     this.fileFingerprints[storagePath] = state.fingerprint;
 
@@ -926,22 +934,7 @@ export class MemoryStore {
           const result = await mutation(() => {
             mutated = true;
           });
-          if (result.success) {
-            // saveToDisk stamps fileFingerprints on success. If an editor
-            // truncates/replaces the file after publish returns, refuse the
-            // phantom success and retry against disk truth.
-            const expectedFingerprint = this.fileFingerprints[storagePath];
-            if (expectedFingerprint !== undefined) {
-              const state = await this.readFileState(storagePath);
-              if (state.fingerprint !== expectedFingerprint) {
-                this.setEntries(target, [...new Set(state.entries)]);
-                this.fileFingerprints[storagePath] = state.fingerprint;
-                throw new ExternalMemoryWriteConflict();
-              }
-            }
-          }
-          if (result.success && mutated) this.clearOverflow(target);
-          return await this.finalizeTargetMutation(target, storagePath, result);
+          return await this.finalizeTargetMutation(target, storagePath, result, mutated);
         } catch (error) {
           delete this.fileFingerprints[storagePath];
           const state = await this.readFileState(storagePath);
@@ -952,7 +945,7 @@ export class MemoryStore {
             return await this.finalizeTargetMutation(target, storagePath, {
               success: false,
               error: "Memory file changed repeatedly during this update. No external changes were overwritten. If you edited the file manually, re-run the memory tool or /memory-sync-markdown after the file is stable.",
-            });
+            }, false);
           }
         }
       }

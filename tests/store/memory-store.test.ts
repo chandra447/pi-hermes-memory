@@ -21,7 +21,7 @@ import {
   MEMORY_FILE,
   USER_FILE,
 } from "../../src/constants.js";
-import type { MemoryConfig } from "../../src/types.js";
+import type { MemoryConfig, MemoryResult } from "../../src/types.js";
 
 // ─── Helpers (module-level) ───
 
@@ -1692,6 +1692,46 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.match(raw, /late editor/);
       assert.match(raw, /local add/);
     });
+
+    for (const repeat of [false, true]) {
+      it(repeat ? "refuses success when the editor keeps winning the final read" : "retries an add when the final read sees an external edit", async () => {
+        const store = new MemoryStore(makeConfig());
+        await store.loadFromDisk();
+        await store.add("memory", `${TEST_MARKER} existing`);
+
+        const observed: string[][] = [];
+        store.setMutationObserver(async (_target, entries) => {
+          observed.push(entries);
+          return null;
+        });
+        const originalFinalize = (store as any).finalizeTargetMutation.bind(store);
+        let edits = 0;
+        (store as any).finalizeTargetMutation = async (...args: [string, string, MemoryResult, ...unknown[]]) => {
+          if (args[2].success && (edits === 0 || repeat)) {
+            // Replace the already-published file just before the read used for SQLite and the receipt.
+            assert.match(await fs.readFile(memoryPath, "utf8"), /pending add/);
+            await writeRaw(memoryPath, `${TEST_MARKER} editor revision ${++edits}`);
+          }
+          return originalFinalize(...args);
+        };
+
+        const result = await store.add("memory", `${TEST_MARKER} pending add`);
+        const raw = await fs.readFile(memoryPath, "utf8");
+        if (repeat) {
+          assert.equal(result.success, false);
+          assert.match(result.error ?? "", /changed repeatedly/);
+          assert.equal(edits, 3, "retries should remain bounded");
+          assert.equal(raw, `${TEST_MARKER} editor revision 3`);
+        } else {
+          assert.equal(result.success, true);
+          assert.equal(edits, 1);
+          assert.equal(result.entry_count, 2);
+          assert.match(raw, /editor revision 1/);
+          assert.match(raw, /pending add/);
+        }
+        assert.deepEqual(observed, [raw.split(ENTRY_DELIMITER)], "only reconcile the final disk state");
+      });
+    }
 
     it("recovers a write through an open descriptor after displacement", async () => {
       const store = new MemoryStore(makeConfig());
