@@ -21,7 +21,7 @@ import {
   MEMORY_FILE,
   USER_FILE,
 } from "../../src/constants.js";
-import type { MemoryConfig } from "../../src/types.js";
+import type { MemoryConfig, MemoryResult } from "../../src/types.js";
 
 // ─── Helpers (module-level) ───
 
@@ -1646,13 +1646,13 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const originalSave = (store as any).saveToDisk.bind(store);
       let injected = false;
-      (store as any).saveToDisk = async (target: "memory") => {
+      (store as any).saveToDisk = async (...args: unknown[]) => {
         if (!injected) {
           injected = true;
           const current = await readRaw(memoryPath);
           await writeRaw(memoryPath, `${current}${ENTRY_DELIMITER}${TEST_MARKER} external editor`);
         }
-        return originalSave(target);
+        return originalSave(...args);
       };
 
       const result = await store.add("memory", `${TEST_MARKER} local add`);
@@ -1691,6 +1691,95 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const raw = await readRaw(memoryPath);
       assert.match(raw, /late editor/);
       assert.match(raw, /local add/);
+    });
+
+    for (const repeat of [false, true]) {
+      it(repeat ? "refuses success when the editor keeps winning the final read" : "retries an add when the final read sees an external edit", async () => {
+        const store = new MemoryStore(makeConfig());
+        await store.loadFromDisk();
+        await store.add("memory", `${TEST_MARKER} existing`);
+
+        const observed: string[][] = [];
+        store.setMutationObserver(async (_target, entries) => {
+          observed.push(entries);
+          return null;
+        });
+        const originalFinalize = (store as any).finalizeTargetMutation.bind(store);
+        let edits = 0;
+        (store as any).finalizeTargetMutation = async (...args: [string, string, MemoryResult, ...unknown[]]) => {
+          if (args[2].success && (edits === 0 || repeat)) {
+            // Replace the already-published file just before the read used for SQLite and the receipt.
+            assert.match(await fs.readFile(memoryPath, "utf8"), /pending add/);
+            await writeRaw(memoryPath, `${TEST_MARKER} editor revision ${++edits}`);
+          }
+          return originalFinalize(...args);
+        };
+
+        const result = await store.add("memory", `${TEST_MARKER} pending add`);
+        const raw = await fs.readFile(memoryPath, "utf8");
+        if (repeat) {
+          assert.equal(result.success, false);
+          assert.match(result.error ?? "", /changed repeatedly/);
+          assert.equal(edits, 3, "retries should remain bounded");
+          assert.equal(raw, `${TEST_MARKER} editor revision 3`);
+        } else {
+          assert.equal(result.success, true);
+          assert.equal(edits, 1);
+          assert.equal(result.entry_count, 2);
+          assert.match(raw, /editor revision 1/);
+          assert.match(raw, /pending add/);
+        }
+        assert.deepEqual(observed, [raw.split(ENTRY_DELIMITER)], "only reconcile the final disk state");
+      });
+    }
+
+    it("publishes the planned add even if the store reloads before writing", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.add("memory", `${TEST_MARKER} existing`);
+
+      const save = (store as any).saveToDisk.bind(store);
+      (store as any).saveToDisk = async (...args: unknown[]) => {
+        await store.loadFromDisk(); // A same-store reload still sees the old file.
+        return save(...args);
+      };
+
+      const result = await store.add("memory", `${TEST_MARKER} planned add`);
+      assert.equal(result.success, true, result.error);
+      assert.match(await readRaw(memoryPath), /planned add/);
+      assert.equal(result.entry_count, 2);
+    });
+
+    it("retries an add when a reload sees the editor's version after publish", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.add("memory", `${TEST_MARKER} existing`);
+
+      const save = (store as any).saveToDisk.bind(store);
+      let edited = false;
+      (store as any).saveToDisk = async (...args: unknown[]) => {
+        const fingerprint = await save(...args);
+        if (!edited) {
+          edited = true;
+          assert.match(await readRaw(memoryPath), /pending add/);
+          await writeRaw(memoryPath, `${TEST_MARKER} editor revision`);
+          await store.loadFromDisk();
+        }
+        return fingerprint;
+      };
+      const observed: string[][] = [];
+      store.setMutationObserver(async (_target, entries) => {
+        observed.push(entries);
+        return null;
+      });
+
+      const result = await store.add("memory", `${TEST_MARKER} pending add`);
+      assert.equal(result.success, true, result.error);
+      const raw = await readRaw(memoryPath);
+      assert.match(raw, /editor revision/);
+      assert.match(raw, /pending add/);
+      assert.equal(result.entry_count, 2);
+      assert.deepEqual(observed, [raw.split(ENTRY_DELIMITER)]);
     });
 
     it("recovers a write through an open descriptor after displacement", async () => {
@@ -1895,12 +1984,12 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const originalSave = (store as any).saveToDisk.bind(store);
       let failNextSave = true;
-      (store as any).saveToDisk = async (target: "memory") => {
+      (store as any).saveToDisk = async (...args: unknown[]) => {
         if (failNextSave) {
           failNextSave = false;
           throw new Error("injected add save failure");
         }
-        await originalSave(target);
+        return originalSave(...args);
       };
 
       await assert.rejects(
@@ -1923,12 +2012,12 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const originalSave = (store as any).saveToDisk.bind(store);
       let failNextSave = true;
-      (store as any).saveToDisk = async (target: "memory") => {
+      (store as any).saveToDisk = async (...args: unknown[]) => {
         if (failNextSave) {
           failNextSave = false;
           throw new Error("injected replace save failure");
         }
-        await originalSave(target);
+        return originalSave(...args);
       };
 
       await assert.rejects(
@@ -1951,12 +2040,12 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const originalSave = (store as any).saveToDisk.bind(store);
       let failNextSave = true;
-      (store as any).saveToDisk = async (target: "memory") => {
+      (store as any).saveToDisk = async (...args: unknown[]) => {
         if (failNextSave) {
           failNextSave = false;
           throw new Error("injected remove save failure");
         }
-        await originalSave(target);
+        return originalSave(...args);
       };
 
       await assert.rejects(
@@ -2268,10 +2357,10 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const firstCanSave = new Promise<void>((resolve) => { releaseFirst = resolve; });
       let firstEntered!: () => void;
       const firstEnteredSave = new Promise<void>((resolve) => { firstEntered = resolve; });
-      (firstStore as any).saveToDisk = async (target: "memory") => {
+      (firstStore as any).saveToDisk = async (...args: unknown[]) => {
         firstEntered();
         await firstCanSave;
-        await originalSave(target);
+        return originalSave(...args);
       };
 
       const first = firstStore.add("memory", `${TEST_MARKER} first writer`);
@@ -2295,12 +2384,12 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const memoryCanSave = new Promise<void>((resolve) => { releaseMemory = resolve; });
       let memoryEntered!: () => void;
       const memoryEnteredSave = new Promise<void>((resolve) => { memoryEntered = resolve; });
-      (store as any).saveToDisk = async (target: "memory" | "user") => {
-        if (target === "memory") {
+      (store as any).saveToDisk = async (filePath: string, ...args: unknown[]) => {
+        if (path.basename(filePath) === MEMORY_FILE) {
           memoryEntered();
           await memoryCanSave;
         }
-        await originalSave(target);
+        return originalSave(filePath, ...args);
       };
 
       const memoryWrite = store.add("memory", `${TEST_MARKER} blocked memory writer`);
@@ -2342,12 +2431,13 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const originalSave = (store as any).saveToDisk.bind(store);
       let injected = false;
-      (store as any).saveToDisk = async (target: "memory") => {
-        await originalSave(target);
+      (store as any).saveToDisk = async (...args: unknown[]) => {
+        const fingerprint = await originalSave(...args);
         if (!injected) {
           injected = true;
           await writeRaw(memoryPath, "");
         }
+        return fingerprint;
       };
 
       const observed: number[] = [];
@@ -2369,28 +2459,12 @@ describe("MemoryStore", { concurrency: 1 }, () => {
     it("reconciles the mutation observer from disk even when add fails", async () => {
       const store = new MemoryStore(makeConfig({ memoryCharLimit: 300, autoConsolidate: false }));
       await store.loadFromDisk();
-      for (let i = 0; i < 20; i++) {
-        const fill = await store.add("memory", `${TEST_MARKER} fill-${i}-${"x".repeat(50)}`);
-        if (!fill.success) break;
-      }
-      assert.ok((store as any).memoryEntries.length >= 2, "expected the store to be near capacity");
+      const editorEntry = `${TEST_MARKER} editor filled the store ${"x".repeat(280)}`;
+      await writeRaw(memoryPath, editorEntry);
 
-      const staleEntries = [...(store as any).memoryEntries];
-      await writeRaw(memoryPath, "");
-
-      const originalSync = (store as any).syncTargetFromDiskIfChanged.bind(store);
-      let restaleOnce = true;
-      (store as any).syncTargetFromDiskIfChanged = async (target: "memory") => {
-        await originalSync(target);
-        if (restaleOnce) {
-          restaleOnce = false;
-          (store as any).setEntries("memory", staleEntries);
-        }
-      };
-
-      const observed: number[] = [];
+      const observed: string[][] = [];
       store.setMutationObserver(async (_target, entries) => {
-        observed.push(entries.length);
+        observed.push(entries);
         return null;
       });
 
@@ -2398,9 +2472,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       assert.equal(result.success, false);
       assert.match(result.error ?? "", /would exceed the limit/);
-      assert.equal(await readRaw(memoryPath), "");
-      assert.deepEqual((store as any).memoryEntries, []);
-      assert.deepEqual(observed, [0]);
+      assert.equal(await readRaw(memoryPath), editorEntry);
+      assert.deepEqual(store.getMemoryEntries(), [editorEntry]);
+      assert.deepEqual(observed, [[editorEntry]]);
     });
 
     it("reconciles observer after exhausted external-write retries", async () => {
@@ -2413,8 +2487,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       let lieCounter = 0;
       (store as any).readFileState = async (filePath: string) => {
         const state = await originalRead(filePath);
-        // Rotate MEMORY.md fingerprint on every read so saveToDisk always
-        // mismatches the fingerprint stamped by the previous sync/retry.
+        // Rotate MEMORY.md's fingerprint so the pre-publish read never matches the attempt's base.
         if (filePath === canonicalMemoryPath) {
           lieCounter += 1;
           return { ...state, fingerprint: `mismatch-${lieCounter}-${state.fingerprint}` };

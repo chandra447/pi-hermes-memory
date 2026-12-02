@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Memory writes verify the same file snapshot used for the result and SQLite mirror** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)). Each attempt keeps its own intended contents, so reloading the store cannot change what it writes or verifies. If an external edit displaced the write by the final read, the mutation retries against the edited file or reports a conflict instead of returning success.
+
 ## [0.12.0] - 2026-11-29
 
 ### Fixed
