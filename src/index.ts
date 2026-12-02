@@ -25,6 +25,7 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ProjectSkillsLocation } from "./types.js";
 import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.js";
@@ -67,16 +68,26 @@ export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
   cwd?: string,
+  location: ProjectSkillsLocation = "home",
 ): { skillPaths: string[] } {
   const detected = detectProjectSkills(projectsMemoryDir, cwd);
-  skillStore.setProjectContext(detected.name, detected.skillsDir);
+
+  // Ordered project roots: the write root first (its copy wins on a same-slug
+  // conflict), then any read-only fallbacks. In "repo" mode new project skills
+  // land in `<repoRoot>/.pi/skills` (committable/team-shared) while the home
+  // store stays readable so skills written before the switch keep working.
+  const projectRoots: string[] = [];
+  if (location === "repo" && detected.repoSkillsDir) projectRoots.push(detected.repoSkillsDir);
+  if (detected.skillsDir) projectRoots.push(detected.skillsDir);
+  const writeDir = projectRoots[0] ?? null;
+  const readDirs = projectRoots.slice(1);
+  skillStore.setProjectContext(detected.name, writeDir, readDirs);
 
   // Pi auto-discovers its own `~/.pi/agent/skills/`, but this extension keeps
   // its generated skills in a directory of its own so users can audit, wipe, or
   // ignore them without touching skills they installed themselves (#126). Both
   // of ours must therefore be contributed here.
-  const skillPaths = [skillStore.getGlobalSkillsDir()];
-  if (detected.skillsDir) skillPaths.push(detected.skillsDir);
+  const skillPaths = [skillStore.getGlobalSkillsDir(), ...projectRoots];
   return { skillPaths };
 }
 
@@ -84,9 +95,10 @@ export function registerProjectSkillDiscoveryHandler(
   pi: Pick<ExtensionAPI, "on">,
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
+  location: ProjectSkillsLocation = "home",
 ): void {
   pi.on("resources_discover", async (event, _ctx) => {
-    return resolveProjectSkillDiscovery(skillStore, projectsMemoryDir, (event as { cwd?: string }).cwd);
+    return resolveProjectSkillDiscovery(skillStore, projectsMemoryDir, (event as { cwd?: string }).cwd, location);
   });
 }
 
@@ -142,7 +154,7 @@ export default function (pi: ExtensionAPI) {
   const sessionsDir = path.join(agentRoot, "sessions");
 
   const refreshSkillProjectContext = (cwd?: string) => {
-    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd);
+    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd, config.projectSkillsLocation);
     return {
       name: skillStore.getProjectName(),
       skillsDir: skillStore.getProjectSkillsDir(),
@@ -306,7 +318,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  if (config.skillsEnabled) registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  if (config.skillsEnabled) registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir, config.projectSkillsLocation);
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {

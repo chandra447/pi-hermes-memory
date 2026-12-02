@@ -16,8 +16,15 @@ export interface ProjectInfo {
 }
 
 export interface ProjectSkillInfo extends ProjectInfo {
-  /** Path to the project-scoped skills directory, or null. */
+  /** Path to the project-scoped skills directory under the home memory store, or null. */
   skillsDir: string | null;
+  /**
+   * Path to the repository's own skills directory (`<repoRoot>/.pi/skills`),
+   * or null when the cwd is not inside a Git repository (or the repo root is
+   * the home directory). Worktree-aware: every linked worktree of a repo
+   * resolves to the same shared root (#120).
+   */
+  repoSkillsDir: string | null;
 }
 
 /**
@@ -150,8 +157,16 @@ function resolveProjectName(
 
 export function detectProjectSkills(projectsMemoryDir = "projects-memory", cwd?: string): ProjectSkillInfo {
   const project = detectProject(projectsMemoryDir, cwd);
+  let repoSkillsDir: string | null = null;
+  if (project.name) {
+    const repoRoot = findGitRepoRoot(path.resolve(cwd ?? process.cwd()));
+    if (repoRoot && repoRoot !== path.resolve(os.homedir())) {
+      repoSkillsDir = path.join(repoRoot, ".pi", "skills");
+    }
+  }
   return {
     ...project,
     skillsDir: project.memoryDir ? path.join(project.memoryDir, "skills") : null,
+    repoSkillsDir,
   };
 }
