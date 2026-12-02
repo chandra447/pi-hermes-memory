@@ -12,6 +12,15 @@ export type ThinkingLevel = ModelThinkingLevel;
 
 export type ReviewTransport = "direct" | "subprocess";
 
+/**
+ * Where project-scoped skills are written.
+ * - "home": ~/.pi/agent/projects-memory/<project>/skills (personal, default)
+ * - "repo": <repoRoot>/.pi/skills (committable, team-shared); falls back to
+ *   "home" when the cwd is not inside a Git repository.
+ * Reads always cover both roots so existing home-stored skills keep working.
+ */
+export type ProjectSkillsLocation = "home" | "repo";
+
 export interface SessionSearchConfig {
   /** Session search implementation variant. Default: legacy */
   variant: SessionSearchVariant;
@@ -133,6 +142,12 @@ export interface MemoryConfig {
    * directories contributed to Pi, and the skill guidance in the built-in memory policy. Default: true
    */
   skillsEnabled: boolean;
+  /**
+   * Where project-scoped skills are written: "home" (personal, default) or
+   * "repo" (<repoRoot>/.pi/skills, committable/team-shared). "repo" falls back
+   * to "home" outside a Git repository. Both roots stay readable. Default: "home".
+   */
+  projectSkillsLocation?: ProjectSkillsLocation;
   /**
    * Session retention window in days. A positive value opts in to pruning
    * sessions (and their messages) older than the window on startup; `0`/omitted
