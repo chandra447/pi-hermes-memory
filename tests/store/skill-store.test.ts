@@ -747,5 +747,18 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.ok(doc!.body.includes("1. Updated"));
       await assert.rejects(fs.access(path.join(repoDir, "legacy-flow", "SKILL.md")));
     });
+
+    it("deleting a read-root skill prunes its empty parent directories", async () => {
+      const store = await makeStore();
+      const created = await store.create("Legacy Flow", "Stored before the switch", "## Procedure\n1. Old", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const result = await store.delete(created.skillId!);
+      assert.ok(result.success, `delete failed: ${result.error}`);
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "legacy-flow")));
+      await fs.access(PROJECT_SKILLS_DIR);
+    });
   });
 });

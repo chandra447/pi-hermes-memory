@@ -640,7 +640,7 @@ export class SkillStore {
       await fs.rename(doc.path, targetPath);
 
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
 
       return {
@@ -676,7 +676,7 @@ export class SkillStore {
     try {
       await fs.unlink(doc.path);
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
     } catch (error) {
       // Best-effort rollback: remove the destination copy if source removal fails,
@@ -715,7 +715,7 @@ export class SkillStore {
 
     await fs.unlink(doc.path);
     if (path.basename(doc.path) === "SKILL.md") {
-      await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+      await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
     }
 
     return {
@@ -950,6 +950,20 @@ export class SkillStore {
 
     await fs.writeFile(tempFile, content, "utf-8");
     await fs.rename(tempFile, filePath);
+  }
+
+  /**
+   * The discovered root that actually contains `filePath` — the write root,
+   * a read root, or the global root. Used as the cleanup boundary so removing
+   * a skill stored in a read root (e.g. the home store in repo mode) still
+   * prunes its empty parent directories instead of skipping cleanup.
+   */
+  private rootContaining(filePath: string): string | null {
+    const roots = [this.globalSkillsDir, this.projectSkillsDir, ...this.projectReadDirs];
+    for (const root of roots) {
+      if (root && filePath.startsWith(root + path.sep)) return root;
+    }
+    return null;
   }
 
   private async removeEmptyParents(startDir: string, stopDir: string | null): Promise<void> {
