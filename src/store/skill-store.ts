@@ -28,6 +28,8 @@ interface SkillStoreOptions {
   /** Pi's global skills root, consulted read-only to refuse shadowed writes. */
   piGlobalSkillsDir?: string;
   projectSkillsDir?: string | null;
+  /** Additional project read roots scanned after the write root (e.g. the home store in repo mode). */
+  projectReadDirs?: string[];
   projectName?: string | null;
   legacySkillsDir?: string;
   migrationSentinelPath?: string;
@@ -157,6 +159,7 @@ export class SkillStore {
   private globalSkillsDir: string;
   private piGlobalSkillsDir: string;
   private projectSkillsDir: string | null;
+  private projectReadDirs: string[];
   private projectName: string | null;
   private legacySkillsDir: string;
   private migrationSentinelPath: string;
@@ -166,6 +169,7 @@ export class SkillStore {
     this.globalSkillsDir = options.globalSkillsDir ?? path.join(agentRoot, "pi-hermes-memory", "skills");
     this.piGlobalSkillsDir = options.piGlobalSkillsDir ?? path.join(agentRoot, "skills");
     this.projectSkillsDir = options.projectSkillsDir ?? null;
+    this.projectReadDirs = options.projectReadDirs ?? [];
     this.projectName = options.projectName ?? null;
     this.legacySkillsDir = options.legacySkillsDir ?? path.join(agentRoot, "memory", "skills");
     this.migrationSentinelPath = options.migrationSentinelPath
@@ -193,9 +197,18 @@ export class SkillStore {
     return this.projectName;
   }
 
-  setProjectContext(projectName: string | null, projectSkillsDir: string | null): void {
+  /**
+   * Bind the active project. `projectSkillsDir` is the **write root** — where
+   * `create` places new project skills. `projectReadDirs` are additional roots
+   * scanned for view/patch/update/delete/list (e.g. the home store when the
+   * write root is the repository), so skills written under a previous location
+   * stay manageable without a forced migration. The write root is always
+   * scanned first, so on a same-slug conflict its copy wins.
+   */
+  setProjectContext(projectName: string | null, projectSkillsDir: string | null, projectReadDirs: string[] = []): void {
     this.projectName = projectName;
     this.projectSkillsDir = projectSkillsDir;
+    this.projectReadDirs = projectReadDirs;
   }
 
   async ensureDiscoveredRoots(): Promise<void> {
@@ -627,7 +640,7 @@ export class SkillStore {
       await fs.rename(doc.path, targetPath);
 
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
 
       return {
@@ -663,7 +676,7 @@ export class SkillStore {
     try {
       await fs.unlink(doc.path);
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
     } catch (error) {
       // Best-effort rollback: remove the destination copy if source removal fails,
@@ -702,7 +715,7 @@ export class SkillStore {
 
     await fs.unlink(doc.path);
     if (path.basename(doc.path) === "SKILL.md") {
-      await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+      await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
     }
 
     return {
@@ -807,12 +820,19 @@ export class SkillStore {
       }
     }
 
-    if ((!scope || scope === "project") && this.projectSkillsDir && this.projectName) {
-      const projectLocations = await this.scanScope(this.projectSkillsDir, "project", false, this.projectName);
-      for (const location of projectLocations) {
-        if (seen.has(location.skillId)) continue;
-        seen.add(location.skillId);
-        locations.push(location);
+    if ((!scope || scope === "project") && this.projectName) {
+      const roots = [this.projectSkillsDir, ...this.projectReadDirs].filter((dir): dir is string => !!dir);
+      const seenRoots = new Set<string>();
+      for (const root of roots) {
+        const resolvedRoot = path.resolve(root);
+        if (seenRoots.has(resolvedRoot)) continue;
+        seenRoots.add(resolvedRoot);
+        const projectLocations = await this.scanScope(root, "project", false, this.projectName);
+        for (const location of projectLocations) {
+          if (seen.has(location.skillId)) continue;
+          seen.add(location.skillId);
+          locations.push(location);
+        }
       }
     }
 
@@ -930,6 +950,20 @@ export class SkillStore {
 
     await fs.writeFile(tempFile, content, "utf-8");
     await fs.rename(tempFile, filePath);
+  }
+
+  /**
+   * The discovered root that actually contains `filePath` — the write root,
+   * a read root, or the global root. Used as the cleanup boundary so removing
+   * a skill stored in a read root (e.g. the home store in repo mode) still
+   * prunes its empty parent directories instead of skipping cleanup.
+   */
+  private rootContaining(filePath: string): string | null {
+    const roots = [this.globalSkillsDir, this.projectSkillsDir, ...this.projectReadDirs];
+    for (const root of roots) {
+      if (root && filePath.startsWith(root + path.sep)) return root;
+    }
+    return null;
   }
 
   private async removeEmptyParents(startDir: string, stopDir: string | null): Promise<void> {

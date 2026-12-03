@@ -118,3 +118,44 @@ describe("git worktree project identity (#120)", () => {
     }
   });
 });
+
+describe("repo skills directory (projectSkillsLocation)", () => {
+  it("resolves <repoRoot>/.pi/skills from the repo root and its subdirectories", () => {
+    const { root, repo } = makeRepoWithWorktree();
+    try {
+      const expected = path.join(repo, ".pi", "skills");
+      assert.strictEqual(detectProjectSkills("projects-memory", repo).repoSkillsDir, expected);
+      assert.strictEqual(
+        detectProjectSkills("projects-memory", path.join(repo, "packages", "api")).repoSkillsDir,
+        expected,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("gives a linked worktree the shared repo root's skills directory (#120)", () => {
+    const { root, repo, worktree } = makeRepoWithWorktree();
+    try {
+      assert.strictEqual(
+        detectProjectSkills("projects-memory", worktree).repoSkillsDir,
+        path.join(repo, ".pi", "skills"),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null outside a repository", () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hermes-nogit-skills-")));
+    try {
+      assert.strictEqual(detectProjectSkills("projects-memory", dir).repoSkillsDir, null);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null for the home directory", () => {
+    assert.strictEqual(detectProjectSkills("projects-memory", os.homedir()).repoSkillsDir, null);
+  });
+});

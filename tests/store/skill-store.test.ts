@@ -675,4 +675,90 @@ describe("SkillStore", { concurrency: 1 }, () => {
       await fs.access(path.join(altProjectDir, "deploy-another-project", "SKILL.md"));
     });
   });
+
+  describe("project read roots (repo skills location)", () => {
+    it("creates in the write root but still lists skills from read roots", async () => {
+      const store = await makeStore();
+      await store.create("Legacy Flow", "Stored before the switch", "## Procedure\n1. Old", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const created = await store.create("Repo Flow", "Team-shared flow", "## Procedure\n1. New", "project");
+      assert.ok(created.success, `create failed: ${created.error}`);
+      await fs.access(path.join(repoDir, "repo-flow", "SKILL.md"));
+
+      const index = await store.loadIndex("project");
+      assert.strictEqual(index.length, 2);
+      assert.ok(index.some((skill) => skill.skillId === "project:demo-project:legacy-flow"));
+      assert.ok(index.some((skill) => skill.skillId === "project:demo-project:repo-flow"));
+    });
+
+    it("prefers the write root on a same-slug conflict", async () => {
+      const store = await makeStore();
+      await store.create("Shared Name", "Home copy", "## Procedure\n1. Home", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      await fs.mkdir(path.join(repoDir, "shared-name"), { recursive: true });
+      await fs.writeFile(path.join(repoDir, "shared-name", "SKILL.md"), [
+        "---",
+        'name: "shared-name"',
+        'description: "Repo copy"',
+        "---",
+        "## Procedure",
+        "1. Repo",
+      ].join("\n"), "utf-8");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const index = await store.loadIndex("project");
+      assert.strictEqual(index.length, 1);
+      const doc = await store.loadSkill("project:demo-project:shared-name");
+      assert.ok(doc);
+      assert.strictEqual(doc!.path, path.join(repoDir, "shared-name", "SKILL.md"));
+      assert.ok(doc!.body.includes("1. Repo"));
+    });
+
+    it("blocks duplicate creation across roots", async () => {
+      const store = await makeStore();
+      await store.create("Shared Name", "Home copy", "## Procedure\n1. Home", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const result = await store.create("Shared Name", "Repo copy", "## Procedure\n1. Repo", "project");
+      assert.strictEqual(result.success, false);
+      assert.ok(result.error!.includes("already exists"));
+      assert.strictEqual(result.conflictType, "duplicate");
+    });
+
+    it("patches a read-root skill in place without moving it", async () => {
+      const store = await makeStore();
+      const created = await store.create("Legacy Flow", "Stored before the switch", "## Procedure\n1. Old", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const result = await store.patch(created.skillId!, "Procedure", "1. Updated");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+
+      const doc = await store.loadSkill(created.skillId!);
+      assert.ok(doc);
+      assert.strictEqual(doc!.path, path.join(PROJECT_SKILLS_DIR, "legacy-flow", "SKILL.md"));
+      assert.ok(doc!.body.includes("1. Updated"));
+      await assert.rejects(fs.access(path.join(repoDir, "legacy-flow", "SKILL.md")));
+    });
+
+    it("deleting a read-root skill prunes its empty parent directories", async () => {
+      const store = await makeStore();
+      const created = await store.create("Legacy Flow", "Stored before the switch", "## Procedure\n1. Old", "project");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const result = await store.delete(created.skillId!);
+      assert.ok(result.success, `delete failed: ${result.error}`);
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "legacy-flow")));
+      await fs.access(PROJECT_SKILLS_DIR);
+    });
+  });
 });
