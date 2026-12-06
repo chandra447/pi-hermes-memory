@@ -73,20 +73,34 @@ function killTree(child) {
   }
 }
 
+let activeTest;
+let interruption;
+
+function interrupt(signal) {
+  if (interruption) return;
+  interruption = signal;
+  if (activeTest) killTree(activeTest);
+}
+
+process.on("SIGINT", interrupt);
+process.on("SIGTERM", interrupt);
+
 function runTestFile(file) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [TSX_CLI, "--test", file], {
       cwd: root,
       stdio: "inherit",
-      // Detach on POSIX so the timeout can signal the whole tree, not just tsx.
+      // Detach on POSIX so timeout and interruption can signal the whole tree.
       detached: process.platform !== "win32",
     });
+    activeTest = child;
     let timedOut = false;
     const timer = TIMEOUT_MS > 0
       ? setTimeout(() => { timedOut = true; killTree(child); }, TIMEOUT_MS)
       : null;
     const finish = (code) => {
       if (timer) clearTimeout(timer);
+      activeTest = undefined;
       resolve({ code, timedOut });
     };
     child.on("error", (error) => {
@@ -105,6 +119,7 @@ for (const file of tests) {
   const label = relative(root, file);
   console.log(`--- ${label} ---`);
   const { code, timedOut } = await runTestFile(file);
+  if (interruption) break;
   if (code === 0) {
     passed++;
     continue;
@@ -115,10 +130,13 @@ for (const file of tests) {
     : `FAILED (exit ${code}): ${label}`);
 }
 
-if (failures.length > 0) {
+if (interruption) {
+  console.error(`Test run cancelled (${interruption}).`);
+  process.exitCode = interruption === "SIGINT" ? 130 : 143;
+} else if (failures.length > 0) {
   console.error(`\n${failures.length} of ${tests.length} test files failed:`);
   for (const label of failures) console.error(`  - ${label}`);
   process.exit(1);
+} else {
+  console.log(`\nAll ${passed} test files passed`);
 }
-
-console.log(`\nAll ${passed} test files passed`);

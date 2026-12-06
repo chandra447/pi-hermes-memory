@@ -37,7 +37,7 @@ async function createRunnerFixture(
   return root;
 }
 
-function runRunner(root: string, env: Record<string, string>): Promise<RunnerResult> {
+function runRunner(root: string, env: Record<string, string>, interrupt?: NodeJS.Signals): Promise<RunnerResult> {
   const { promise, resolve, reject } = Promise.withResolvers<RunnerResult>();
   const child = spawn(process.execPath, [RUNNER], {
     cwd: root,
@@ -48,7 +48,13 @@ function runRunner(root: string, env: Record<string, string>): Promise<RunnerRes
   let stderr = "";
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (interrupt && stdout.includes("test grandchild ready")) {
+      child.kill(interrupt);
+      interrupt = undefined;
+    }
+  });
   child.stderr.on("data", (chunk: string) => { stderr += chunk; });
   child.once("error", reject);
   child.once("close", (code) => resolve({ code, stdout, stderr }));
@@ -106,6 +112,33 @@ describe("scripts/run-tests.mjs", () => {
       await fs.rm(marker, { force: true });
     }
   });
+
+  for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+    it(`kills the active test tree when interrupted by ${signal}`, {
+      // Node cannot send a Windows console Ctrl+C event with child.kill().
+      skip: process.platform === "win32",
+    }, async () => {
+      const fakeTsx = [
+        `import { spawn } from "node:child_process";`,
+        `spawn(process.execPath, ["-e", ${JSON.stringify([
+          `console.log("test grandchild ready");`,
+          `setTimeout(() => require("node:fs").writeFileSync("grandchild-finished.txt", "late"), 1000);`,
+        ].join("\n"))}], { stdio: "inherit" });`,
+      ].join("\n");
+      const root = await createRunnerFixture(fakeTsx, ["active.test.ts", "later.test.ts"]);
+      try {
+        // The grandchild inherits the output pipe. If orphaned, it will write
+        // its marker before that pipe closes and runRunner can resolve.
+        const result = await runRunner(root, { TEST_TIMEOUT: "0" }, signal);
+        assert.match(result.stdout, /test grandchild ready/);
+        assert.equal(await fs.readFile(path.join(root, "grandchild-finished.txt"), "utf8").catch(() => null), null);
+        assert.equal(result.code, exitCode);
+        assert.doesNotMatch(result.stdout, /later\.test\.ts|test files passed/);
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
+  }
 
   it("defaults a blank TEST_TIMEOUT to 120s and accepts fractional seconds", async () => {
     const root = await createRunnerFixture("process.exit(0);\n");
