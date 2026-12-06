@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Multi-term memory searches degrade to the literal fallback instead of returning nothing** ([#291](https://github.com/chandra447/pi-hermes-memory/issues/291)): the natural-language search path ended at `[]` whenever the implicit-AND and the OR-broadened FTS5 searches both missed, which is the normal case for a query built from terms below the trigram window (`权限 漏洞`) — the scoped literal fallback existed but was only reached when normalization left nothing to search. It now also ends the natural-language path, searching the terms the FTS query used (so stop words the FTS search dropped cannot match, or bump `hit_count`, on their own) with a bounded OR chain (32 terms, 256 characters each) so a whitespace-only phrase or an oversized query can neither match the whole store nor throw, and the same `target`/`project`/`category` scoping as the other search paths — including the virtual `target: 'project'` filter, which a literal column comparison had turned into no results at all.
+
 ## [0.12.0] - 2026-11-29
 
 ### Fixed
@@ -91,7 +94,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ephemeral review sessions are pruned on every platform** ([#266](https://github.com/chandra447/pi-hermes-memory/issues/266), reported by [@vicary](https://github.com/vicary)): the cleanup matched a hardcoded `/tmp/pi-hermes-prompt-` prefix, but that directory comes from `mkdtemp(join(os.tmpdir(), …))` — `%TEMP%` on Windows, `/var/folders/<xx>/<yy>/T` on macOS — so outside Linux it matched nothing at all, and its "exactly one message" condition additionally skipped every child session whose reply had been indexed. The marker is now matched separator-agnostically inside the attachment wrapper, and the signal is the prompt row itself: a `role = 'user'` message carrying that wrapper in a session with no `session_files` row. On a 1,506-session Windows index the prune removed 0 rows before and 52 after, leaving every file-backed session and all `session_files` rows untouched.
 
 - **Multi-line memory entries no longer keep their metadata comment in the SQLite mirror** ([#282](https://github.com/chandra447/pi-hermes-memory/issues/282), reported by [@Arteiimis](https://github.com/Arteiimis)): `parseMetadataComment` was still missing the `s` (dotAll) flag that #179 added to the same regex in `MemoryStore.decodeEntry`, so on an entry whose body contains a newline the match failed and `parseMarkdownMemoryEntry` imported the entry verbatim — `content`, and the FTS index built over it, kept the raw ` <!-- created=…, last=… -->`. `failureProject()` read `project64` through the same function and saw `null`, so a multi-line project-scoped failure entry was reconciled into the global scope with `project = NULL` and could not be reached by project-filtered search. On a 128-row store, 6 rows carried the comment — exactly the 6 entries whose body contains a newline — while the other 122 were stripped correctly.
-
 
 - **Large memory scopes no longer block live indexing** ([#292](https://github.com/chandra447/pi-hermes-memory/issues/292)): the Markdown→SQLite reconcile scanned the whole `target` or `category` slice for each entry, so `memory_add` could hold the write lock past `busy_timeout` and other Pi processes logged `database is locked`. A `(target, project, category, content)` index now makes each lookup an index seek.
 
