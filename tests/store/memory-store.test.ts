@@ -2456,6 +2456,63 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.deepEqual(observed.at(-1), 1);
     });
 
+    for (const operation of ["replace", "remove"] as const) {
+      it(`recognizes an already-published ${operation} after an unrelated edit`, async () => {
+        const store = new MemoryStore(makeConfig());
+        await store.loadFromDisk();
+        const original = `${TEST_MARKER} original preference`;
+        const replacement = `${TEST_MARKER} replacement preference`;
+        await store.add("memory", original);
+        await store.add("memory", "Unrelated editor entry");
+
+        const save = (store as any).saveToDisk.bind(store);
+        let writes = 0;
+        (store as any).saveToDisk = async (...args: unknown[]) => {
+          const fingerprint = await save(...args);
+          writes++;
+          const published = await fs.readFile(memoryPath, "utf8");
+          assert.doesNotMatch(published, /original preference/);
+          await writeRaw(memoryPath, published.replace("Unrelated editor entry", "Edited concurrently"));
+          return fingerprint;
+        };
+        const observed: string[][] = [];
+        store.setMutationObserver(async (_target, entries) => {
+          observed.push(entries);
+          return null;
+        });
+
+        const result = operation === "replace"
+          ? await store.replace("memory", original, replacement)
+          : await store.remove("memory", original);
+
+        assert.equal(result.success, true, result.error);
+        assert.equal(writes, 1, "do not publish again when the first write survived");
+        const expected = operation === "replace" ? [replacement, "Edited concurrently"] : ["Edited concurrently"];
+        assert.equal(result.entry_count, expected.length);
+        assert.deepEqual(store.getMemoryEntries(), expected);
+        assert.deepEqual(observed, [(await fs.readFile(memoryPath, "utf8")).split(ENTRY_DELIMITER)]);
+      });
+    }
+
+    it("does not acknowledge a replacement that the editor overwrote after publish", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const original = `${TEST_MARKER} original preference`;
+      await store.add("memory", original);
+      const save = (store as any).saveToDisk.bind(store);
+      (store as any).saveToDisk = async (...args: unknown[]) => {
+        const fingerprint = await save(...args);
+        await writeRaw(memoryPath, "Editor rewrote the store");
+        return fingerprint;
+      };
+
+      const result = await store.replace("memory", original, `${TEST_MARKER} replacement preference`);
+
+      assert.equal(result.success, false);
+      assert.match(result.error ?? "", /No entry matched/);
+      assert.deepEqual(store.getMemoryEntries(), ["Editor rewrote the store"]);
+    });
+
     it("reconciles the mutation observer from disk even when add fails", async () => {
       const store = new MemoryStore(makeConfig({ memoryCharLimit: 300, autoConsolidate: false }));
       await store.loadFromDisk();

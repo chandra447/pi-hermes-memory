@@ -823,21 +823,43 @@ export class MemoryStore {
     }
   }
 
+  private publishedChangesSurvive(before: string[], after: string[], entries: string[]): boolean {
+    const original = new Set(before);
+    const planned = new Set(after);
+    const added = after.filter((entry) => !original.has(entry));
+    const removed = before.filter((entry) => !planned.has(entry));
+    const current = new Set(entries);
+
+    if (added.length === 0 && removed.length === 0) return false;
+    if (!added.every((entry) => current.has(entry))) return false;
+
+    // An editor can change an entry's metadata without removing the entry itself.
+    const entryKey = (raw: string) => {
+      const { text, project } = this.decodeEntry(raw);
+      return JSON.stringify([text, project]);
+    };
+    const currentKeys = new Set(entries.map(entryKey));
+    return removed.every((entry) => !currentKeys.has(entryKey(entry)));
+  }
+
   /**
-   * Verify success against this attempt's fingerprint, then use that same read
-   * for the receipt and SQLite mirror. Reconcile disk state on failure too.
+   * Verify the write, then use the same disk read for the receipt and SQLite
+   * mirror. Reconcile disk state on failure too.
    */
   private async finalizeTargetMutation(
     target: "memory" | "user" | "failure",
     storagePath: string,
     result: MemoryResult,
     expectedFingerprint?: string,
-    mutated = false,
+    published?: { before: string[]; after: string[] },
   ): Promise<MemoryResult> {
     const state = await this.readFileState(storagePath);
     if (result.success) {
-      if (state.fingerprint !== expectedFingerprint) throw new ExternalMemoryWriteConflict();
-      if (mutated) this.clearOverflow(target);
+      if (state.fingerprint !== expectedFingerprint
+        && (!published || !this.publishedChangesSurvive(published.before, published.after, state.entries))) {
+        throw new ExternalMemoryWriteConflict();
+      }
+      if (published) this.clearOverflow(target);
     }
     const entries = [...new Set(state.entries)];
     this.setEntries(target, entries);
@@ -877,11 +899,13 @@ export class MemoryStore {
         try {
           // A concurrent loadFromDisk can refresh the live entries, but not this attempt's plan.
           const base = await this.readFileState(storagePath);
-          const { nextEntries, ...result } = plan([...new Set(base.entries)]);
-          const expectedFingerprint = nextEntries
-            ? await this.saveToDisk(storagePath, base.fingerprint, nextEntries)
-            : base.fingerprint;
-          return await this.finalizeTargetMutation(target, storagePath, result, expectedFingerprint, nextEntries !== undefined);
+          const before = [...new Set(base.entries)];
+          const { nextEntries, ...result } = plan(before);
+          if (!nextEntries) {
+            return await this.finalizeTargetMutation(target, storagePath, result, base.fingerprint);
+          }
+          const fingerprint = await this.saveToDisk(storagePath, base.fingerprint, nextEntries);
+          return await this.finalizeTargetMutation(target, storagePath, result, fingerprint, { before, after: nextEntries });
         } catch (error) {
           if (!(error instanceof ExternalMemoryWriteConflict)) {
             const state = await this.readFileState(storagePath);
@@ -993,18 +1017,11 @@ export class MemoryStore {
 
       try { await this.unlinkPublishedTempLink(tmpPath); } catch { /* ignore */ }
 
-      // Re-read after publish. An external truncate/cp can land between the
-      // link/rename and returning success; treat that as a write conflict so
-      // the caller retries against disk truth instead of reporting phantom state.
-      const publishedFingerprint = this.fingerprint(content);
-      const publishedState = await this.readFileState(filePath);
-      if (publishedState.fingerprint !== publishedFingerprint) {
-        throw new ExternalMemoryWriteConflict();
-      }
       // Enforce the cap again after publishing the displaced snapshot. An
       // individual source file can be larger than the entire recovery budget.
       await this.pruneRecoveryFiles(filePath);
-      return publishedFingerprint;
+      // The caller verifies publication against the same read used for the receipt.
+      return this.fingerprint(content);
     } catch (err) {
       try { await fs.unlink(tmpPath); } catch { /* ignore */ }
       throw err;
