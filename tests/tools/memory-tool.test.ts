@@ -329,13 +329,14 @@ describe("registerMemoryTool", () => {
     await store.loadFromDisk();
 
     const originalSave = (store as any).saveToDisk.bind(store);
-    (store as any).saveToDisk = async (target: "memory") => {
-      await originalSave(target);
+    (store as any).saveToDisk = async (...args: unknown[]) => {
+      const fingerprint = await originalSave(...args);
       const markdownPath = path.join(tmpDir, MEMORY_FILE);
       const existing = fs.readFileSync(markdownPath, "utf-8");
       const date = new Date().toISOString().split("T")[0];
       fs.writeFileSync(markdownPath, `${existing}${ENTRY_DELIMITER}newer writer <!-- created=${date}, last=${date} -->`);
       syncMemoryEntry(dbManager, { content: "newer writer", target: "memory", project: null });
+      return fingerprint;
     };
 
     registerMemoryTool(mockPi, store, null, dbManager);

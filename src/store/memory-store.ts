@@ -58,11 +58,12 @@ function splitSentences(line: string): string[] {
 
 class ExternalMemoryWriteConflict extends Error {}
 
+type PlannedMutation = MemoryResult & { nextEntries?: string[] };
+
 export class MemoryStore {
   private memoryEntries: string[] = [];
   private userEntries: string[] = [];
   private failureEntries: string[] = [];
-  private fileFingerprints: Record<string, string> = {};
   private storagePaths: Partial<Record<"memory" | "user" | "failure", string>> = {};
   private snapshot: MemorySnapshot = { memory: "", user: "" };
   private consolidator: ((target: "memory" | "user" | "failure", signal?: AbortSignal) => Promise<ConsolidationResult>) | null = null;
@@ -183,7 +184,6 @@ export class MemoryStore {
       const filePath = await this.resolveStoragePath(target);
       const state = await this.readFileState(filePath);
       this.setEntries(target, [...new Set(state.entries)]);
-      this.fileFingerprints[filePath] = state.fingerprint;
     }
 
     // Deduplicate preserving order
@@ -242,22 +242,19 @@ export class MemoryStore {
       .map((entry) => this.stripMetadata(entry));
   }
 
-  private async _add(
+  private planAdd(
     target: "memory" | "user" | "failure",
+    entries: string[],
     content: string,
-    signal: AbortSignal | undefined,
     addedMessage: string,
     project: string | undefined,
-    markMutation: () => void,
-  ): Promise<MemoryResult> {
+  ): PlannedMutation {
     content = content.trim();
     if (!content) return { success: false, error: "Content cannot be empty." };
 
     const scanError = scanContent(content);
     if (scanError) return { success: false, error: scanError };
 
-    await this.syncTargetFromDiskIfChanged(target);
-    const entries = this.entriesFor(target);
     const limit = this.charLimit(target);
 
     // Check for duplicate — strip metadata from existing entries before comparing
@@ -268,7 +265,7 @@ export class MemoryStore {
         && (target !== "failure" || decoded.project === normalizedProject);
     });
     if (duplicate) {
-      return this.successResponse(target, "Entry already exists (no duplicate added).");
+      return { success: true, message: "Entry already exists (no duplicate added)." };
     }
 
     // Encode metadata: both dates = today
@@ -281,20 +278,13 @@ export class MemoryStore {
       const strategy = this.memoryOverflowStrategy();
 
       if (strategy === "fifo-evict") {
-        const result = await this.fifoEvictAndAdd(target, entries, encoded, content.length, limit);
-        if (result.success) markMutation();
-        return result;
+        return this.planFifoEviction(target, entries, encoded, content.length, limit);
       }
 
-      return this.memoryFullError(target, content.length);
+      return this.memoryFullError(target, entries, content.length);
     }
 
-    entries.push(encoded);
-    this.setEntries(target, entries);
-    await this.saveToDisk(target);
-    markMutation();
-
-    return this.successResponse(target, addedMessage);
+    return { success: true, message: addedMessage, nextEntries: [...entries, encoded] };
   }
 
   private async addWithConsolidation(
@@ -307,7 +297,7 @@ export class MemoryStore {
   ): Promise<MemoryResult> {
     const result = await this.runTargetMutation(
       target,
-      (markMutation) => this._add(target, content, signal, addedMessage, project, markMutation),
+      (entries) => this.planAdd(target, entries, content, addedMessage, project),
       signal,
     );
     if (
@@ -360,15 +350,15 @@ export class MemoryStore {
     return { ...retried, error: `${retried.error}${partialNote}` };
   }
 
-  private async fifoEvictAndAdd(
+  private planFifoEviction(
     target: "memory" | "user" | "failure",
     entries: string[],
     encoded: string,
     contentLength: number,
     limit: number,
-  ): Promise<MemoryResult> {
+  ): PlannedMutation {
     if (encoded.length > limit) {
-      return this.memoryFullError(target, contentLength);
+      return this.memoryFullError(target, entries, contentLength);
     }
 
     const remaining = [...entries];
@@ -380,23 +370,19 @@ export class MemoryStore {
     }
 
     remaining.push(encoded);
-    this.setEntries(target, remaining);
-    await this.saveToDisk(target);
-
     return {
-      ...this.successResponse(
-        target,
-        `Memory updated. Rotated ${evictedEntries.length} older ${evictedEntries.length === 1 ? "entry" : "entries"} to stay within the limit.`,
-      ),
+      success: true,
+      message: `Memory updated. Rotated ${evictedEntries.length} older ${evictedEntries.length === 1 ? "entry" : "entries"} to stay within the limit.`,
+      nextEntries: remaining,
       evicted_entries: evictedEntries,
       evicted_count: evictedEntries.length,
     };
   }
 
-  private memoryFullError(target: "memory" | "user" | "failure", contentLength: number): MemoryResult {
-    const current = this.charCount(target);
+  private memoryFullError(target: "memory" | "user" | "failure", rawEntries: string[], contentLength: number): MemoryResult {
+    const current = rawEntries.join(ENTRY_DELIMITER).length;
     const limit = this.charLimit(target);
-    const entries = this.entriesFor(target).map((raw) => this.decodeEntry(raw).text);
+    const entries = rawEntries.map((raw) => this.decodeEntry(raw).text);
     return {
       success: false,
       error: `Memory at ${current}/${limit} chars. Adding this entry (${contentLength} chars) would exceed the limit. Replace or remove existing entries first (see the entries list below), then retry this add — all in this turn.`,
@@ -412,13 +398,11 @@ export class MemoryStore {
     operations: MemoryMutationOperation[],
     options: { requireShrink?: boolean; signal?: AbortSignal } = {},
   ): Promise<MemoryResult> {
-    return this.runTargetMutation(target, async (markMutation) => {
-      await this.syncTargetFromDiskIfChanged(target);
+    return this.runTargetMutation(target, (originalEntries) => {
       if (operations.length === 0) {
         return { success: false, error: "Memory mutation plan requires at least one operation." };
       }
 
-      const originalEntries = [...this.entriesFor(target)];
       let plannedEntries = [...originalEntries];
       const today = new Date().toISOString().split("T")[0];
 
@@ -492,27 +476,28 @@ export class MemoryStore {
         };
       }
 
-      this.setEntries(target, plannedEntries);
-      await this.saveToDisk(target);
-      markMutation();
-      return this.successResponse(target, `Applied ${operations.length} memory operations atomically.`);
+      return {
+        success: true,
+        message: `Applied ${operations.length} memory operations atomically.`,
+        nextEntries: plannedEntries,
+      };
     }, options.signal);
   }
 
   async replace(target: "memory" | "user" | "failure", oldText: string, newContent: string, signal?: AbortSignal): Promise<MemoryResult> {
     return this.runTargetMutation(
       target,
-      (markMutation) => this.replaceUnlocked(target, oldText, newContent, markMutation),
+      (entries) => this.planReplace(target, entries, oldText, newContent),
       signal,
     );
   }
 
-  private async replaceUnlocked(
+  private planReplace(
     target: "memory" | "user" | "failure",
+    entries: string[],
     oldText: string,
     newContent: string,
-    markMutation: () => void,
-  ): Promise<MemoryResult> {
+  ): PlannedMutation {
     oldText = normalizeMemoryLookupText(oldText);
     newContent = newContent.trim();
     if (!oldText) return { success: false, error: "old_text cannot be empty." };
@@ -521,8 +506,6 @@ export class MemoryStore {
     const scanError = scanContent(newContent);
     if (scanError) return { success: false, error: scanError };
 
-    await this.syncTargetFromDiskIfChanged(target);
-    const entries = this.entriesFor(target);
     // Match against stripped text (entries may have metadata comments)
     const matches = entries.filter((e) => this.stripMetadata(e).includes(oldText));
 
@@ -556,31 +539,25 @@ export class MemoryStore {
       };
     }
 
-    this.setEntries(target, testEntries);
-    await this.saveToDisk(target);
-    markMutation();
-
-    return this.successResponse(target, "Entry replaced.");
+    return { success: true, message: "Entry replaced.", nextEntries: testEntries };
   }
 
   async remove(target: "memory" | "user" | "failure", oldText: string, signal?: AbortSignal): Promise<MemoryResult> {
     return this.runTargetMutation(
       target,
-      (markMutation) => this.removeUnlocked(target, oldText, markMutation),
+      (entries) => this.planRemove(target, entries, oldText),
       signal,
     );
   }
 
-  private async removeUnlocked(
+  private planRemove(
     target: "memory" | "user" | "failure",
+    entries: string[],
     oldText: string,
-    markMutation: () => void,
-  ): Promise<MemoryResult> {
+  ): PlannedMutation {
     oldText = normalizeMemoryLookupText(oldText);
     if (!oldText) return { success: false, error: "old_text cannot be empty." };
 
-    await this.syncTargetFromDiskIfChanged(target);
-    const entries = this.entriesFor(target);
     const matches = entries.filter((e) => this.stripMetadata(e).includes(oldText));
 
     if (matches.length === 0) return { success: false, error: `No entry matched '${oldText}'.` };
@@ -593,11 +570,11 @@ export class MemoryStore {
     }
 
     const matchedEntries = new Set(matches);
-    this.setEntries(target, entries.filter((entry) => !matchedEntries.has(entry)));
-    await this.saveToDisk(target);
-    markMutation();
-
-    return this.successResponse(target, "Entry removed.");
+    return {
+      success: true,
+      message: "Entry removed.",
+      nextEntries: entries.filter((entry) => !matchedEntries.has(entry)),
+    };
   }
 
   // ─── System prompt injection (frozen snapshot) ───
@@ -677,7 +654,7 @@ export class MemoryStore {
     if (match) {
       let project: string | null = null;
       if (match[4]) {
-        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch {}
+        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch { /* Keep the entry readable without its optional scope metadata. */ }
       }
       return { text: match[1].trim(), created: match[2].trim(), lastReferenced: match[3].trim(), project };
     }
@@ -759,21 +736,6 @@ export class MemoryStore {
     if (options.toolState) parts.push("Tool state: " + options.toolState);
     if (options.correctedTo) parts.push("Corrected to: " + options.correctedTo);
     return parts.join(" — ");
-  }
-
-  private successResponse(target: "memory" | "user" | "failure", message?: string): MemoryResult {
-    const entries = this.entriesFor(target);
-    const current = this.charCount(target);
-    const limit = this.charLimit(target);
-
-    const resp: MemoryResult = {
-      success: true,
-      target,
-      usage: this.usageLabel(current, limit),
-      entry_count: entries.length,
-    };
-    if (message) resp.message = message;
-    return resp;
   }
 
   /**
@@ -861,40 +823,53 @@ export class MemoryStore {
     }
   }
 
-  private async syncTargetFromDiskIfChanged(target: "memory" | "user" | "failure"): Promise<void> {
-    const filePath = await this.resolveStoragePath(target);
-    const state = await this.readFileState(filePath);
-    if (this.fileFingerprints[filePath] === state.fingerprint) return;
+  private publishedChangesSurvive(before: string[], after: string[], entries: string[]): boolean {
+    const original = new Set(before);
+    const planned = new Set(after);
+    const added = after.filter((entry) => !original.has(entry));
+    const removed = before.filter((entry) => !planned.has(entry));
+    const current = new Set(entries);
 
-    this.setEntries(target, [...new Set(state.entries)]);
-    this.fileFingerprints[filePath] = state.fingerprint;
+    if (added.length === 0 && removed.length === 0) return false;
+    if (!added.every((entry) => current.has(entry))) return false;
+
+    // An editor can change an entry's metadata without removing the entry itself.
+    const entryKey = (raw: string) => {
+      const { text, project } = this.decodeEntry(raw);
+      return JSON.stringify([text, project]);
+    };
+    const currentKeys = new Set(entries.map(entryKey));
+    return removed.every((entry) => !currentKeys.has(entryKey(entry)));
   }
 
   /**
-   * Reload target state from disk (source of truth), refresh success metadata,
-   * and always notify the mutation observer so SQLite stays aligned even when
-   * the mutation itself failed or an external editor raced the write.
+   * Verify the write, then use the same disk read for the receipt and SQLite
+   * mirror. Reconcile disk state on failure too.
    */
   private async finalizeTargetMutation(
     target: "memory" | "user" | "failure",
     storagePath: string,
     result: MemoryResult,
+    expectedFingerprint?: string,
+    published?: { before: string[]; after: string[] },
   ): Promise<MemoryResult> {
     const state = await this.readFileState(storagePath);
-    this.setEntries(target, [...new Set(state.entries)]);
-    this.fileFingerprints[storagePath] = state.fingerprint;
-
-    let finalized = result;
     if (result.success) {
-      finalized = {
-        ...result,
-        ...this.successResponse(target, result.message),
-      };
-      if (result.evicted_entries) finalized.evicted_entries = result.evicted_entries;
-      if (result.evicted_count !== undefined) finalized.evicted_count = result.evicted_count;
-      if (result.matches) finalized.matches = result.matches;
-      if (result.entries) finalized.entries = result.entries;
+      if (state.fingerprint !== expectedFingerprint
+        && (!published || !this.publishedChangesSurvive(published.before, published.after, state.entries))) {
+        throw new ExternalMemoryWriteConflict();
+      }
+      if (published) this.clearOverflow(target);
     }
+    const entries = [...new Set(state.entries)];
+    this.setEntries(target, entries);
+
+    const finalized = result.success ? {
+      ...result,
+      target,
+      usage: this.usageLabel(entries.join(ENTRY_DELIMITER).length, this.charLimit(target)),
+      entry_count: entries.length,
+    } : result;
 
     if (!this.mutationObserver) return finalized;
 
@@ -912,7 +887,7 @@ export class MemoryStore {
 
   private async runTargetMutation(
     target: "memory" | "user" | "failure",
-    mutation: (markMutation: () => void) => Promise<MemoryResult>,
+    plan: (entries: string[]) => PlannedMutation,
     signal?: AbortSignal,
   ): Promise<MemoryResult> {
     const storagePath = await this.resolveStoragePath(target);
@@ -921,33 +896,22 @@ export class MemoryStore {
         if (signal?.aborted) {
           return { success: false, error: "Memory mutation cancelled." };
         }
-        let mutated = false;
         try {
-          const result = await mutation(() => {
-            mutated = true;
-          });
-          if (result.success) {
-            // saveToDisk stamps fileFingerprints on success. If an editor
-            // truncates/replaces the file after publish returns, refuse the
-            // phantom success and retry against disk truth.
-            const expectedFingerprint = this.fileFingerprints[storagePath];
-            if (expectedFingerprint !== undefined) {
-              const state = await this.readFileState(storagePath);
-              if (state.fingerprint !== expectedFingerprint) {
-                this.setEntries(target, [...new Set(state.entries)]);
-                this.fileFingerprints[storagePath] = state.fingerprint;
-                throw new ExternalMemoryWriteConflict();
-              }
-            }
+          // A concurrent loadFromDisk can refresh the live entries, but not this attempt's plan.
+          const base = await this.readFileState(storagePath);
+          const before = [...new Set(base.entries)];
+          const { nextEntries, ...result } = plan(before);
+          if (!nextEntries) {
+            return await this.finalizeTargetMutation(target, storagePath, result, base.fingerprint);
           }
-          if (result.success && mutated) this.clearOverflow(target);
-          return await this.finalizeTargetMutation(target, storagePath, result);
+          const fingerprint = await this.saveToDisk(storagePath, base.fingerprint, nextEntries);
+          return await this.finalizeTargetMutation(target, storagePath, result, fingerprint, { before, after: nextEntries });
         } catch (error) {
-          delete this.fileFingerprints[storagePath];
-          const state = await this.readFileState(storagePath);
-          this.setEntries(target, [...new Set(state.entries)]);
-          this.fileFingerprints[storagePath] = state.fingerprint;
-          if (!(error instanceof ExternalMemoryWriteConflict)) throw error;
+          if (!(error instanceof ExternalMemoryWriteConflict)) {
+            const state = await this.readFileState(storagePath);
+            this.setEntries(target, [...new Set(state.entries)]);
+            throw error;
+          }
           if (attempt >= MAX_EXTERNAL_WRITE_RETRIES) {
             return await this.finalizeTargetMutation(target, storagePath, {
               success: false,
@@ -965,11 +929,8 @@ export class MemoryStore {
    * cross-device rename errors (EXDEV) when os.tmpdir() is on a different
    * drive than the memory directory (common on Windows).
    */
-  private async saveToDisk(target: "memory" | "user" | "failure"): Promise<void> {
-    const filePath = await this.resolveStoragePath(target);
-    const entries = this.entriesFor(target);
-    const content = entries.length ? entries.join(ENTRY_DELIMITER) : "";
-    const expectedFingerprint = this.fileFingerprints[filePath] ?? "missing";
+  private async saveToDisk(filePath: string, expectedFingerprint: string, entries: string[]): Promise<string> {
+    const content = entries.join(ENTRY_DELIMITER);
 
     // Use the memory directory for temp files so rename stays on the same device
     const tmpDir = await fs.mkdtemp(path.join(path.dirname(filePath), ".tmp-"));
@@ -1032,6 +993,7 @@ export class MemoryStore {
             try {
               await this.preserveConflictFile(tmpPath, filePath, "local");
             } catch {
+              // Failure to keep a diagnostic copy must not block rollback.
             }
             try {
               await this.rollbackPublishedFile(recoveryPath, filePath, publishedIdentity);
@@ -1056,20 +1018,11 @@ export class MemoryStore {
 
       try { await this.unlinkPublishedTempLink(tmpPath); } catch { /* ignore */ }
 
-      // Re-read after publish. An external truncate/cp can land between the
-      // link/rename and returning success; treat that as a write conflict so
-      // the caller retries against disk truth instead of reporting phantom state.
-      const publishedFingerprint = this.fingerprint(content);
-      this.fileFingerprints[filePath] = publishedFingerprint;
-      const publishedState = await this.readFileState(filePath);
-      if (publishedState.fingerprint !== publishedFingerprint) {
-        this.setEntries(target, [...new Set(publishedState.entries)]);
-        this.fileFingerprints[filePath] = publishedState.fingerprint;
-        throw new ExternalMemoryWriteConflict();
-      }
       // Enforce the cap again after publishing the displaced snapshot. An
       // individual source file can be larger than the entire recovery budget.
       await this.pruneRecoveryFiles(filePath);
+      // The caller verifies publication against the same read used for the receipt.
+      return this.fingerprint(content);
     } catch (err) {
       try { await fs.unlink(tmpPath); } catch { /* ignore */ }
       throw err;
@@ -1219,6 +1172,7 @@ export class MemoryStore {
         try {
           await this.retireRecoveryFile(item.path, filePath);
         } catch {
+          // Keep the original snapshot if retirement fails.
         }
       }
 
@@ -1247,7 +1201,7 @@ export class MemoryStore {
           retainedBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* Leave the retired snapshot for the next pruning pass. */ }
       }
 
       const conflictNames = (await fs.readdir(directory)).filter((name) => conflictPattern.test(name));
@@ -1277,9 +1231,10 @@ export class MemoryStore {
           conflictBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* Leave the conflict copy for the next pruning pass. */ }
       }
     } catch {
+      // Cleanup failures must not interrupt a write to the live memory file.
     }
   }
 
