@@ -654,7 +654,7 @@ export class MemoryStore {
     if (match) {
       let project: string | null = null;
       if (match[4]) {
-        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch {}
+        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch { /* Keep the entry readable without its optional scope metadata. */ }
       }
       return { text: match[1].trim(), created: match[2].trim(), lastReferenced: match[3].trim(), project };
     }
@@ -993,6 +993,7 @@ export class MemoryStore {
             try {
               await this.preserveConflictFile(tmpPath, filePath, "local");
             } catch {
+              // Failure to keep a diagnostic copy must not block rollback.
             }
             try {
               await this.rollbackPublishedFile(recoveryPath, filePath, publishedIdentity);
@@ -1171,6 +1172,7 @@ export class MemoryStore {
         try {
           await this.retireRecoveryFile(item.path, filePath);
         } catch {
+          // Keep the original snapshot if retirement fails.
         }
       }
 
@@ -1199,7 +1201,7 @@ export class MemoryStore {
           retainedBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* Leave the retired snapshot for the next pruning pass. */ }
       }
 
       const conflictNames = (await fs.readdir(directory)).filter((name) => conflictPattern.test(name));
@@ -1229,9 +1231,10 @@ export class MemoryStore {
           conflictBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try { await fs.unlink(item.path); } catch { /* Leave the conflict copy for the next pruning pass. */ }
       }
     } catch {
+      // Cleanup failures must not interrupt a write to the live memory file.
     }
   }
 
