@@ -760,5 +760,49 @@ describe("SkillStore", { concurrency: 1 }, () => {
       await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "legacy-flow")));
       await fs.access(PROJECT_SKILLS_DIR);
     });
+
+    it("refuses a move that would shadow a home-store project skill from the write root", async () => {
+      const store = await makeStore();
+      const homeSkill = await store.create("shared-flow", "Home copy", "## Procedure\n1. Home", "project");
+      assert.ok(homeSkill.success, `create failed: ${homeSkill.error}`);
+      const homePath = path.join(PROJECT_SKILLS_DIR, "shared-flow", "SKILL.md");
+
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const globalSkill = await store.create("shared-flow", "Global copy", "## Procedure\n1. Global", "global");
+      assert.ok(globalSkill.success, `create failed: ${globalSkill.error}`);
+
+      const result = await store.move(globalSkill.skillId!, "project");
+
+      // The write root wins de-duplication, so moving here would make the home
+      // copy invisible instead of surfacing the conflict (#329).
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "scope-conflict");
+      assert.deepStrictEqual(result.similarSkillIds, ["project:demo-project:shared-flow"]);
+      assert.strictEqual(result.suggestedAction, "rename");
+      assert.ok(result.error!.includes(homePath), `error should name the home copy: ${result.error}`);
+      assert.ok(result.error!.includes("wins over the home store"));
+
+      await assert.rejects(fs.access(path.join(repoDir, "shared-flow", "SKILL.md")));
+      await fs.access(path.join(GLOBAL_SKILLS_DIR, "shared-flow", "SKILL.md"));
+      assert.ok((await readFile(homePath)).includes("1. Home"));
+    });
+
+    it("moves into the write root when no other project root holds the slug", async () => {
+      const store = await makeStore();
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+
+      const globalSkill = await store.create("repo-moved", "Global copy", "## Procedure\n1. Global", "global");
+      assert.ok(globalSkill.success, `create failed: ${globalSkill.error}`);
+
+      const result = await store.move(globalSkill.skillId!, "project");
+      assert.ok(result.success, `move failed: ${result.error}`);
+      assert.strictEqual(result.path, path.join(repoDir, "repo-moved", "SKILL.md"));
+      await fs.access(path.join(repoDir, "repo-moved", "SKILL.md"));
+      await assert.rejects(fs.access(path.join(GLOBAL_SKILLS_DIR, "repo-moved", "SKILL.md")));
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "repo-moved", "SKILL.md")));
+    });
   });
 });

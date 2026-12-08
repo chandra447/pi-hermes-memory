@@ -597,10 +597,24 @@ export class SkillStore {
 
     const targetSkillId = buildSkillId(targetScope, parsed.slug, this.projectName);
     const targetPath = path.join(targetRoot, parsed.slug, "SKILL.md");
-    if (await exists(targetPath)) {
+
+    // A target scope can have several roots (repo write root + read-only home
+    // store in repo mode). Only checking the write root would let a move
+    // silently shadow a home-stored skill of the same slug, because the write
+    // root wins the de-duplication in collectLocations() (#329).
+    const existingTarget = await this.findLocationById(targetSkillId);
+    if (existingTarget && path.resolve(existingTarget.path) !== path.resolve(doc.path)) {
+      const writeRoot = path.resolve(targetRoot);
+      const existingRoot = path.resolve(this.rootContaining(existingTarget.path) ?? path.dirname(existingTarget.path));
+      const rootLabel = existingRoot === writeRoot
+        ? `the project write root ${writeRoot}`
+        : `a read-only project root ${existingRoot} (write root: ${writeRoot})`;
       return {
         success: false,
-        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists.`,
+        // Naming the root makes repo copy vs home copy distinguishable; the
+        // trailing clause explains why the move cannot just overwrite it.
+        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${rootLabel}. `
+          + `The project write root wins over the home store for the same slug, so a copy moved there would be invisible — patch or rename the existing skill instead.`,
         conflictType: "scope-conflict",
         similarSkillIds: [targetSkillId],
         suggestedAction: "rename",
