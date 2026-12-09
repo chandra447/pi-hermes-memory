@@ -126,6 +126,25 @@ export const DEFAULT_CONFIG_PATH = path.join(
   "hermes-memory-config.json",
 );
 
+/**
+ * Lays host-supplied settings over the loaded config. Values are taken as
+ * given: only `undefined` is skipped, and the overflow strategy keeps its
+ * legacy `autoConsolidate` alias in step the same way the file loader does.
+ */
+export function applyConfigOverrides(base: MemoryConfig, overrides: Partial<MemoryConfig> | undefined): MemoryConfig {
+  const config: MemoryConfig = { ...base };
+  if (!overrides) return config;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value !== undefined) (config as unknown as Record<string, unknown>)[key] = value;
+  }
+  if (overrides.memoryOverflowStrategy !== undefined) {
+    config.autoConsolidate = config.memoryOverflowStrategy === "auto-consolidate";
+  } else if (overrides.autoConsolidate !== undefined) {
+    config.memoryOverflowStrategy = config.autoConsolidate ? "auto-consolidate" : "reject";
+  }
+  return config;
+}
+
 export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
   try {
     if (fs.existsSync(configPath)) {
@@ -156,6 +175,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       if (isNonNegativeNumber(parsed.reviewRecentMessages)) config.reviewRecentMessages = parsed.reviewRecentMessages;
       if (typeof parsed.reviewEnabled === "boolean") config.reviewEnabled = parsed.reviewEnabled;
       if (isReviewTransport(parsed.reviewTransport)) config.reviewTransport = parsed.reviewTransport;
+      if (typeof parsed.subprocessFallback === "boolean") config.subprocessFallback = parsed.subprocessFallback;
       if (typeof parsed.flushOnCompact === "boolean") config.flushOnCompact = parsed.flushOnCompact;
       if (typeof parsed.flushOnShutdown === "boolean") config.flushOnShutdown = parsed.flushOnShutdown;
       if (typeof parsed.flushMinTurns === "number") config.flushMinTurns = parsed.flushMinTurns;

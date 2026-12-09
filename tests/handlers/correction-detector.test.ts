@@ -552,6 +552,26 @@ describe("setupCorrectionDetector handler", () => {
       );
     });
 
+    it("skips the subprocess after a failed direct correction when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const { store } = storeWithFailureTracking();
+      setupCorrectionDetector(
+        pi,
+        store as unknown as MemoryStore,
+        null,
+        { ...directTransportConfig, subprocessFallback: false },
+        null,
+        null,
+        makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason: "no_model" }),
+      );
+
+      fireMessageEnd("user", "don't do that");
+      await fireTurnEnd(correctionBranch());
+
+      assert.strictEqual(directCalls.length, 1);
+      assert.strictEqual(execCalls.length, 0, "a disabled fallback must not spawn pi -p");
+    });
+
     it("uses configured native input for both the live correction signal and its branch context", async () => {
       const { store } = storeWithFailureTracking();
       setupCorrectionDetector(createMockPi(), store as unknown as MemoryStore, null,

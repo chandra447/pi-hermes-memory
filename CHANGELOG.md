@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Opt in to user-message projection for named Pi custom types with `userMessageCustomTypes`, including live memory handling and session search.
+- **Factory options for hosts that embed the extension**: the default export takes an optional second argument, `HermesMemoryOptions`. `config` is laid over `hermes-memory-config.json`, so a host no longer has to write that file into the user's agent directory. `model` picks the model for hermes' own completions (review, flush, correction save, consolidation) before every direct completion and may be async; it receives an abort signal and is bounded by a 10 s timeout. A missing, unknown, throwing, or timed-out choice skips the completion with `no_model` instead of silently using the session model. Pi passes only `pi`, so regular installs are unaffected.
+- **`subprocessFallback`** (config key and factory option, default `true`): with `false`, a failed direct completion is skipped and logged instead of being retried in a `pi -p` child, which would not see the host's model choice. A forced `reviewTransport: "subprocess"` is unaffected.
+
+### Changed
+
+- **Automatic consolidation on overflow uses the direct transport**: it now receives the latest session context, like `/memory-consolidate`, instead of always spawning `pi -p`. A failed direct attempt still falls back to the child unless `subprocessFallback` is off.
 
 ## [0.12.0] - 2026-11-29
 
