@@ -473,6 +473,194 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.ok(!result.success);
       assert.ok(result.error?.includes("active project"));
     });
+
+    it("describes the existing copy in plain terms and suggests an action the tool offers", async () => {
+      const store = await makeStore();
+      const globalSkill = await store.create("same-name", "global skill", "body", "global");
+      await store.create("same-name", "project skill", "body", "project");
+
+      const result = await store.move(globalSkill.skillId!, "project");
+
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "scope-conflict");
+      // The single-root case has no precedence to explain, and there is no
+      // 'rename' action on the skill tool, so the conflict points at 'update'.
+      assert.strictEqual(result.suggestedAction, "update");
+      assert.ok(!result.error!.includes("write root"), result.error);
+      assert.ok(!result.error!.includes("rename"), result.error);
+      assert.ok(result.error!.includes("update or delete the existing skill"), result.error);
+    });
+  });
+
+  describe("write containment inside the project root", () => {
+    it("refuses to create through a symlinked skill directory", async () => {
+      const store = await makeStore();
+      const outside = path.join(ROOT_DIR, "outside-repo");
+      await fs.mkdir(outside, { recursive: true });
+      await fs.mkdir(PROJECT_SKILLS_DIR, { recursive: true });
+      await fs.symlink(outside, path.join(PROJECT_SKILLS_DIR, "escaped"));
+
+      const result = await store.create("Escaped", "Would write outside", "body", "project");
+
+      // A symlink at <root>/<slug> would make the write land outside the root.
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "duplicate");
+      assert.ok(result.error!.includes("symbolic link"), result.error);
+      await assert.rejects(fs.access(path.join(outside, "SKILL.md")));
+    });
+
+    it("treats a non-skill entry at the destination path as a conflict", async () => {
+      const store = await makeStore();
+      await fs.mkdir(path.join(PROJECT_SKILLS_DIR, "taken"), { recursive: true });
+
+      const result = await store.create("Taken", "Collides with a directory", "body", "project");
+
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "duplicate");
+      assert.ok(result.error!.includes("already exists as a directory"), result.error);
+    });
+
+    it("refuses to move into a symlinked destination directory", async () => {
+      const store = await makeStore();
+      const created = await store.create("move-me", "Reusable process", "## Procedure\n1. Do it", "global");
+      const outside = path.join(ROOT_DIR, "outside-repo");
+      await fs.mkdir(outside, { recursive: true });
+      await fs.symlink(outside, path.join(PROJECT_SKILLS_DIR, "move-me"));
+
+      const result = await store.move(created.skillId!, "project");
+
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "scope-conflict");
+      assert.ok(result.error!.includes("symbolic link"), result.error);
+      await assert.rejects(fs.access(path.join(outside, "SKILL.md")));
+      await fs.access(path.join(GLOBAL_SKILLS_DIR, "move-me", "SKILL.md"));
+    });
+  });
+
+  describe("lazy project write root", () => {
+    it("does not create the repo root at session start but does on first create", async () => {
+      const store = await makeStore();
+      const repoDir = path.join(ROOT_DIR, "repo-skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], { createWriteRootOnStart: false });
+
+      await store.ensureDiscoveredRoots();
+      // The directory's existence is what makes Pi ask to trust the project, so
+      // an empty <repo>/.pi/skills must not be created here.
+      await assert.rejects(fs.access(repoDir));
+
+      const created = await store.create("Repo Flow", "Team-shared flow", "## Procedure\n1. New", "project");
+      assert.ok(created.success, `create failed: ${created.error}`);
+      await fs.access(path.join(repoDir, "repo-flow", "SKILL.md"));
+    });
+
+    it("still creates the home store at session start", async () => {
+      const store = await makeStore();
+      const homeDir = path.join(ROOT_DIR, "home-skills");
+      store.setProjectContext("demo-project", homeDir);
+
+      await store.ensureDiscoveredRoots();
+      await fs.access(homeDir);
+    });
+  });
+
+  describe("frontmatter round-trip on hand-written skills", () => {
+    const handWritten = [
+      "---",
+      "name: hand-written",
+      "description: >-",
+      "  Release the desktop app with the signed build",
+      "  and the notarized DMG",
+      "license: MIT",
+      "allowed-tools: Bash, Read",
+      "metadata:",
+      "  owner: platform",
+      '  reviewed: "2026-01-05"',
+      "disable-model-invocation: true",
+      "---",
+      "## Procedure",
+      "1. Old step",
+    ].join("\n");
+
+    async function writeHandWritten(): Promise<string> {
+      const dir = path.join(PROJECT_SKILLS_DIR, "hand-written");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      await fs.writeFile(file, handWritten, "utf-8");
+      return file;
+    }
+
+    it("keeps keys the extension does not model when patching", async () => {
+      const file = await writeHandWritten();
+      const store = await makeStore();
+
+      const result = await store.patch("project:demo-project:hand-written", "Procedure", "1. New step");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+
+      const raw = await readFile(file);
+      assert.ok(raw.includes("1. New step"));
+      assert.ok(raw.includes("license: MIT"), raw);
+      assert.ok(raw.includes("allowed-tools: Bash, Read"), raw);
+      assert.ok(raw.includes("metadata:\n  owner: platform\n  reviewed: \"2026-01-05\""), raw);
+      assert.ok(raw.includes("disable-model-invocation: true"), raw);
+      // A folded description must stay folded, not become the literal ">-".
+      assert.ok(raw.includes("description: >-\n  Release the desktop app with the signed build"), raw);
+      assert.ok(!raw.includes('description: ">-"'), raw);
+
+      const doc = await store.loadSkill("project:demo-project:hand-written");
+      assert.strictEqual(
+        doc!.description,
+        "Release the desktop app with the signed build and the notarized DMG",
+      );
+      assert.strictEqual(doc!.version, 2);
+    });
+
+    it("updates a folded description without dropping the rest of the frontmatter", async () => {
+      const file = await writeHandWritten();
+      const store = await makeStore();
+
+      const result = await store.edit("project:demo-project:hand-written", "Ship the notarized build", "");
+      assert.ok(result.success, `update failed: ${result.error}`);
+
+      const raw = await readFile(file);
+      assert.ok(raw.includes('description: "Ship the notarized build"'), raw);
+      assert.ok(!raw.includes('description: ">-"'), raw);
+      assert.ok(raw.includes("license: MIT"), raw);
+      assert.ok(raw.includes("allowed-tools: Bash, Read"), raw);
+      assert.ok(raw.includes("  owner: platform"), raw);
+      assert.ok(raw.includes("disable-model-invocation: true"), raw);
+    });
+
+    it("adds a frontmatter block to a skill that has none", async () => {
+      const dir = path.join(PROJECT_SKILLS_DIR, "plain");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      await fs.writeFile(file, "## Procedure\n1. Plain", "utf-8");
+      const store = await makeStore();
+
+      const result = await store.patch("project:demo-project:plain", "Procedure", "1. New");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+
+      const raw = await readFile(file);
+      assert.ok(raw.includes('name: "plain"'), raw);
+      assert.ok(raw.includes("1. New"), raw);
+    });
+
+    it("refuses to edit a file whose frontmatter cannot round-trip", async () => {
+      const dir = path.join(PROJECT_SKILLS_DIR, "broken");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      await fs.writeFile(file, "---\nname: broken\n## Procedure\n1. No closing delimiter", "utf-8");
+      const store = await makeStore();
+
+      const result = await store.patch("project:demo-project:broken", "Procedure", "1. New");
+
+      assert.strictEqual(result.success, false);
+      assert.ok(result.error!.includes("frontmatter"), result.error);
+      assert.strictEqual(
+        await readFile(file),
+        "---\nname: broken\n## Procedure\n1. No closing delimiter",
+      );
+    });
   });
 
   describe("delete()", () => {
@@ -768,7 +956,13 @@ describe("SkillStore", { concurrency: 1 }, () => {
       const homePath = path.join(PROJECT_SKILLS_DIR, "shared-flow", "SKILL.md");
 
       const repoDir = path.join(ROOT_DIR, "repo-skills");
-      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR]);
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        rootLabels: {
+          [path.resolve(repoDir)]: "the repo's .pi/skills root",
+          [path.resolve(PROJECT_SKILLS_DIR)]: "the home projects-memory store",
+        },
+        createWriteRootOnStart: false,
+      });
 
       const globalSkill = await store.create("shared-flow", "Global copy", "## Procedure\n1. Global", "global");
       assert.ok(globalSkill.success, `create failed: ${globalSkill.error}`);
@@ -780,9 +974,10 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.strictEqual(result.success, false);
       assert.strictEqual(result.conflictType, "scope-conflict");
       assert.deepStrictEqual(result.similarSkillIds, ["project:demo-project:shared-flow"]);
-      assert.strictEqual(result.suggestedAction, "rename");
+      assert.strictEqual(result.suggestedAction, "update");
       assert.ok(result.error!.includes(homePath), `error should name the home copy: ${result.error}`);
-      assert.ok(result.error!.includes("wins over the home store"));
+      assert.ok(result.error!.includes("the home projects-memory store"), result.error);
+      assert.ok(result.error!.includes("would be invisible"), result.error);
 
       await assert.rejects(fs.access(path.join(repoDir, "shared-flow", "SKILL.md")));
       await fs.access(path.join(GLOBAL_SKILLS_DIR, "shared-flow", "SKILL.md"));

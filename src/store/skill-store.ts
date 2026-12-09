@@ -6,6 +6,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import type { Stats } from "node:fs";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.js";
 import {
@@ -15,6 +16,7 @@ import {
   jaccardSimilarity,
   parseFrontmatter,
   parseSkillId,
+  rewriteFrontmatter,
   slugify,
   today,
   tokenizeForSimilarity,
@@ -33,6 +35,22 @@ interface SkillStoreOptions {
   projectName?: string | null;
   legacySkillsDir?: string;
   migrationSentinelPath?: string;
+}
+
+/** Extra context for the project roots bound by `setProjectContext`. */
+export interface ProjectContextOptions {
+  /**
+   * Human labels for project roots, keyed by `path.resolve(root)`. Used in
+   * conflict messages so a repo copy and a home-store copy of the same slug are
+   * distinguishable.
+   */
+  rootLabels?: Record<string, string>;
+  /**
+   * Whether `ensureDiscoveredRoots` may create the write root at session start.
+   * False for the repo root: its mere existence makes Pi ask to trust the
+   * project, and an empty `<repo>/.pi/skills` gives the user nothing to trust.
+   */
+  createWriteRootOnStart?: boolean;
 }
 
 interface SkillLocation {
@@ -60,6 +78,14 @@ function isExactSectionHeader(line: string, section: string): boolean {
   const heading = line.trim().match(/^##\s+(.+?)\s*$/);
   if (!heading) return false;
   return heading[1].trim().toLowerCase() === section.trim().toLowerCase();
+}
+
+async function lstatOrNull(target: string): Promise<Stats | null> {
+  try {
+    return await fs.lstat(target);
+  } catch {
+    return null;
+  }
 }
 
 function looksLikeJsonArray(content: string): boolean {
@@ -161,6 +187,8 @@ export class SkillStore {
   private projectSkillsDir: string | null;
   private projectReadDirs: string[];
   private projectName: string | null;
+  private projectRootLabels: Record<string, string>;
+  private createProjectWriteRootOnStart: boolean;
   private legacySkillsDir: string;
   private migrationSentinelPath: string;
 
@@ -171,6 +199,8 @@ export class SkillStore {
     this.projectSkillsDir = options.projectSkillsDir ?? null;
     this.projectReadDirs = options.projectReadDirs ?? [];
     this.projectName = options.projectName ?? null;
+    this.projectRootLabels = {};
+    this.createProjectWriteRootOnStart = true;
     this.legacySkillsDir = options.legacySkillsDir ?? path.join(agentRoot, "memory", "skills");
     this.migrationSentinelPath = options.migrationSentinelPath
       ?? path.join(agentRoot, "pi-hermes-memory", ".skills-migrated-to-extension-storage");
@@ -205,15 +235,22 @@ export class SkillStore {
    * stay manageable without a forced migration. The write root is always
    * scanned first, so on a same-slug conflict its copy wins.
    */
-  setProjectContext(projectName: string | null, projectSkillsDir: string | null, projectReadDirs: string[] = []): void {
+  setProjectContext(
+    projectName: string | null,
+    projectSkillsDir: string | null,
+    projectReadDirs: string[] = [],
+    options: ProjectContextOptions = {},
+  ): void {
     this.projectName = projectName;
     this.projectSkillsDir = projectSkillsDir;
     this.projectReadDirs = projectReadDirs;
+    this.projectRootLabels = options.rootLabels ?? {};
+    this.createProjectWriteRootOnStart = options.createWriteRootOnStart ?? true;
   }
 
   async ensureDiscoveredRoots(): Promise<void> {
     await fs.mkdir(this.globalSkillsDir, { recursive: true });
-    if (this.projectSkillsDir) {
+    if (this.projectSkillsDir && this.createProjectWriteRootOnStart) {
       await fs.mkdir(this.projectSkillsDir, { recursive: true });
     }
   }
@@ -447,9 +484,19 @@ export class SkillStore {
       }
     }
 
-    const filePath = path.join(root, slug, "SKILL.md");
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // Anything already sitting at `<root>/<slug>` claims the destination. Only
+    // a discoverable SKILL.md used to block the write, so a symlink or a stale
+    // directory made `create` write through it (potentially outside the repo).
+    const prepared = await this.prepareWriteDirectory(root, slug);
+    if ("error" in prepared) {
+      return {
+        success: false,
+        error: `Cannot create '${slug}' as a ${resolvedScope} skill: ${prepared.error}. Remove or rename it before saving a skill there.`,
+        conflictType: "duplicate",
+      };
+    }
 
+    const filePath = path.join(prepared.dir, "SKILL.md");
     const displayName = name;
     const storedName = slug;
     const stamp = today();
@@ -471,6 +518,53 @@ export class SkillStore {
       scope: resolvedScope,
       path: filePath,
     };
+  }
+
+  /**
+   * Rewrite a skill file in place, changing only the named frontmatter keys and
+   * the body.
+   *
+   * A skill can be hand-written, so keys this extension does not model
+   * (`license`, `allowed-tools`, nested `metadata`, `disable-model-invocation`)
+   * must survive an edit. Re-serializing the whole frontmatter from the parsed
+   * fields dropped them; this rewrites only the keys that change and keeps the
+   * rest byte-identical. Files whose frontmatter cannot be parsed are refused
+   * instead of silently flattened.
+   */
+  private async rewriteSkillFile(
+    doc: SkillDocument,
+    updates: Record<string, string | number | undefined>,
+    body: string,
+  ): Promise<{ path: string } | { error: string }> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(doc.path, "utf-8");
+    } catch (error) {
+      return { error: `Cannot read ${doc.path}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+
+    const rewritten = rewriteFrontmatter(raw, { created: doc.created, ...updates }, body);
+    if ("error" in rewritten) {
+      // No frontmatter block at all: there is no metadata to lose, so give the
+      // file the store's own block. A block that never closes is ambiguous and
+      // refused instead.
+      if (raw.replace(/^\uFEFF/, "").trimStart().startsWith("---")) {
+        return { error: `${rewritten.error} Refusing to rewrite ${doc.path}.` };
+      }
+      await this.atomicWrite(doc.path, formatFrontmatter({
+        name: doc.name,
+        displayName: doc.displayName,
+        description: typeof updates.description === "string" ? updates.description : doc.description,
+        version: typeof updates.version === "number" ? updates.version : doc.version,
+        created: doc.created,
+        updated: typeof updates.updated === "string" ? updates.updated : doc.updated,
+        body,
+      }));
+      return { path: doc.path };
+    }
+
+    await this.atomicWrite(doc.path, rewritten.raw);
+    return { path: doc.path };
   }
 
   async patch(skillId: string, section: string, newContent: string): Promise<SkillResult> {
@@ -516,15 +610,11 @@ export class SkillStore {
       }
     }
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
-      name: doc.name,
-      displayName: doc.displayName,
-      description: doc.description,
+    const written = await this.rewriteSkillFile(doc, {
       version: doc.version + 1,
-      created: doc.created,
       updated: today(),
-      body: result.join("\n").trim(),
-    }));
+    }, result.join("\n").trim());
+    if ("error" in written) return { success: false, error: written.error };
 
     return {
       success: true,
@@ -552,15 +642,12 @@ export class SkillStore {
     const scanError = scanContent(`${newDescription} ${newBody}`);
     if (scanError) return { success: false, error: scanError };
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
-      name: doc.name,
-      displayName: doc.displayName,
+    const written = await this.rewriteSkillFile(doc, {
       description: newDescription,
       version: doc.version + 1,
-      created: doc.created,
       updated: today(),
-      body: newBody,
-    }));
+    }, newBody);
+    if ("error" in written) return { success: false, error: written.error };
 
     return {
       success: true,
@@ -606,18 +693,21 @@ export class SkillStore {
     if (existingTarget && path.resolve(existingTarget.path) !== path.resolve(doc.path)) {
       const writeRoot = path.resolve(targetRoot);
       const existingRoot = path.resolve(this.rootContaining(existingTarget.path) ?? path.dirname(existingTarget.path));
-      const rootLabel = existingRoot === writeRoot
-        ? `the project write root ${writeRoot}`
-        : `a read-only project root ${existingRoot} (write root: ${writeRoot})`;
+      const existingWhere = this.labelForRoot(existingRoot) ?? `the project skills root ${existingRoot}`;
+      const writeWhere = this.labelForRoot(writeRoot) ?? `the write root ${writeRoot}`;
+      const advice = existingRoot === writeRoot
+        ? (this.projectReadDirs.length > 0
+          ? `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over the other project roots for the same slug, so update or delete the existing skill instead of moving a second copy.`
+          : "New skills of that scope are written there, so update or delete the existing skill instead of moving a second copy.")
+        : `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over ${existingWhere} for the same slug, so a copy moved there would be invisible — update or delete the existing skill instead.`;
       return {
         success: false,
-        // Naming the root makes repo copy vs home copy distinguishable; the
-        // trailing clause explains why the move cannot just overwrite it.
-        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${rootLabel}. `
-          + `The project write root wins over the home store for the same slug, so a copy moved there would be invisible — patch or rename the existing skill instead.`,
+        // Naming the root makes a repo copy distinguishable from a home-store
+        // copy; the advice names only actions this store actually offers.
+        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${existingWhere}. ${advice}`,
         conflictType: "scope-conflict",
         similarSkillIds: [targetSkillId],
-        suggestedAction: "rename",
+        suggestedAction: "update",
       };
     }
 
@@ -647,7 +737,14 @@ export class SkillStore {
       }
     }
 
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const prepared = await this.prepareWriteDirectory(targetRoot, parsed.slug);
+    if ("error" in prepared) {
+      return {
+        success: false,
+        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${prepared.error}. Remove or rename it first.`,
+        conflictType: "scope-conflict",
+      };
+    }
 
     // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
     try {
@@ -676,16 +773,10 @@ export class SkillStore {
       // Cross-device fallback below.
     }
 
-    // Cross-device fallback: copy then remove source.
-    await this.atomicWrite(targetPath, formatFrontmatter({
-      name: parsed.slug,
-      displayName: doc.displayName,
-      description: doc.description,
-      version: doc.version,
-      created: doc.created,
-      updated: doc.updated,
-      body: doc.body,
-    }));
+    // Cross-device fallback: copy then remove source. Copy the bytes rather
+    // than re-formatting, so a hand-written skill keeps its frontmatter.
+    const sourceRaw = await fs.readFile(doc.path, "utf-8");
+    await this.atomicWrite(targetPath, sourceRaw);
 
     try {
       await fs.unlink(doc.path);
@@ -964,6 +1055,53 @@ export class SkillStore {
 
     await fs.writeFile(tempFile, content, "utf-8");
     await fs.rename(tempFile, filePath);
+  }
+
+  /**
+   * Prepare the `<root>/<slug>` directory for a write, refusing anything that
+   * would leave the root.
+   *
+   * An existing entry at the destination is how a repo-local write escapes its
+   * root: `.pi/skills/<slug>` can be a symlink to a directory elsewhere, and a
+   * plain `mkdir -p` + write would land SKILL.md outside the repository. Any
+   * existing entry therefore blocks the write (lstat, so a symlink is seen as a
+   * link instead of as its target), and the resolved directory must stay inside
+   * the resolved root.
+   */
+  private async prepareWriteDirectory(root: string, slug: string): Promise<{ dir: string } | { error: string }> {
+    const targetDir = path.join(root, slug);
+    const existing = await lstatOrNull(targetDir);
+    if (existing) {
+      const kind = existing.isSymbolicLink()
+        ? "a symbolic link"
+        : existing.isDirectory() ? "a directory" : "a file";
+      return { error: `${targetDir} already exists as ${kind}` };
+    }
+
+    await fs.mkdir(root, { recursive: true });
+    const rootReal = await fs.realpath(root);
+
+    try {
+      await fs.mkdir(targetDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") return { error: `${targetDir} already exists` };
+      throw error;
+    }
+
+    const dirReal = await fs.realpath(targetDir);
+    if (dirReal !== rootReal && !dirReal.startsWith(rootReal + path.sep)) {
+      // Best effort: do not leave the directory we just created behind.
+      await fs.rmdir(targetDir).catch(() => {});
+      return { error: `${targetDir} resolves to ${dirReal}, outside ${rootReal}` };
+    }
+
+    return { dir: targetDir };
+  }
+
+  /** Human label for a project root, as supplied by the caller. */
+  private labelForRoot(root: string): string | null {
+    return this.projectRootLabels[path.resolve(root)] ?? null;
   }
 
   /**

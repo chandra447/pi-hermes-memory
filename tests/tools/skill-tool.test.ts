@@ -526,4 +526,18 @@ describe("skill discovery wording (issue #244)", () => {
 
     await cleanup();
   });
+
+  it("scope docs do not promise that project skills are private", async () => {
+    const captured = await captureTool();
+    const text: string = captured.description;
+
+    // projectSkillsLocation: "repo" writes into the repository, so the scope
+    // docs must name both locations instead of equating project scope with the
+    // personal home store.
+    assert.match(text, /projectSkillsLocation/);
+    assert.match(text, /<repoRoot>\/\.pi\/skills/);
+    assert.match(text, /committable, team-shared/);
+
+    await cleanup();
+  });
 });

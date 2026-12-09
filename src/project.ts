@@ -19,10 +19,10 @@ export interface ProjectSkillInfo extends ProjectInfo {
   /** Path to the project-scoped skills directory under the home memory store, or null. */
   skillsDir: string | null;
   /**
-   * Path to the repository's own skills directory (`<repoRoot>/.pi/skills`),
-   * or null when the cwd is not inside a Git repository (or the repo root is
-   * the home directory). Worktree-aware: every linked worktree of a repo
-   * resolves to the same shared root (#120).
+   * Path to the repository's own skills directory (`<worktreeRoot>/.pi/skills`),
+   * or null when the cwd is not inside a Git worktree (or the root is the home
+   * directory). Anchored on the worktree's own top folder, not the shared repo
+   * root: a linked worktree must not write into the main checkout.
    */
   repoSkillsDir: string | null;
 }
@@ -87,6 +87,36 @@ function resolveWorktreeCommonDir(worktreeRoot: string, dotGitFile: string): str
 }
 
 const repoRootCache = new Map<string, string | null>();
+
+/**
+ * Resolve the working-tree top for `dir`: the nearest ancestor that carries a
+ * `.git` entry (file or directory).
+ *
+ * Deliberately *not* what `findGitRepoRoot` reports. For a linked worktree that
+ * function returns the main checkout (via `.git` -> `gitdir:` -> `commondir`),
+ * and for a worktree of a bare repo it returns the bare directory itself. Writing
+ * repo-mode skills through that root would put one worktree's skills in the main
+ * checkout, inside `.git`, or — for a hand-crafted `gitdir:` pointer — in an
+ * unrelated repository. The worktree's own top folder is the only root whose
+ * `.pi/skills` belongs to the checkout the user is working in.
+ */
+function findWorktreeTop(dir: string): string | null {
+  let current = path.resolve(dir);
+
+  while (true) {
+    const dotGit = path.join(current, ".git");
+    try {
+      fs.lstatSync(dotGit);
+      return current;
+    } catch {
+      // No .git here; keep walking up.
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
 
 /**
  * Detect project from the current working directory.
@@ -159,9 +189,9 @@ export function detectProjectSkills(projectsMemoryDir = "projects-memory", cwd?:
   const project = detectProject(projectsMemoryDir, cwd);
   let repoSkillsDir: string | null = null;
   if (project.name) {
-    const repoRoot = findGitRepoRoot(path.resolve(cwd ?? process.cwd()));
-    if (repoRoot && repoRoot !== path.resolve(os.homedir())) {
-      repoSkillsDir = path.join(repoRoot, ".pi", "skills");
+    const worktreeRoot = findWorktreeTop(path.resolve(cwd ?? process.cwd()));
+    if (worktreeRoot && worktreeRoot !== path.resolve(os.homedir())) {
+      repoSkillsDir = path.join(worktreeRoot, ".pi", "skills");
     }
   }
   return {

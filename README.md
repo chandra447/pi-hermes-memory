@@ -271,13 +271,16 @@ The agent also gets a `skill_manage` tool for saving reusable procedures. The ex
 Skills are stored in Pi-native locations:
 
 - Global skills: `~/.pi/agent/pi-hermes-memory/skills/<slug>/SKILL.md`
-- Project skills: `~/.pi/agent/projects-memory/<project>/skills/<slug>/SKILL.md` (default), or `<repoRoot>/.pi/skills/<slug>/SKILL.md` when `projectSkillsLocation` is `"repo"`
+- Project skills: `~/.pi/agent/projects-memory/<project>/skills/<slug>/SKILL.md` (default), or `<worktreeRoot>/.pi/skills/<slug>/SKILL.md` when `projectSkillsLocation` is `"repo"`
 
 By default project skills live in your home directory — personal, like the rest of the memory store. Set `"projectSkillsLocation": "repo"` to write them into the repository's own `.pi/skills/` directory instead, so they can be committed and shared with your team (Pi loads `<cwd>/.pi/skills/` natively). In `"repo"` mode:
 
-- New project skills are written to `<repoRoot>/.pi/skills/` (worktree-aware: linked worktrees resolve to the shared repo root).
+- New project skills are written to `<worktreeRoot>/.pi/skills/` — the top folder of the checkout you are working in, so a linked worktree writes into its own tree and never into the main checkout. The directory is created on the first skill you save, not at session start.
+- The repo root is only used in a project Pi has trusted. Untrusted projects (including headless runs and runs started from a subfolder, which never see a trust prompt) stay on the home store, matching Pi's own `.pi/skills` loading.
 - Skills already stored under `projects-memory/<project>/skills/` stay readable and manageable — both roots are scanned, and the repo copy wins on a same-name conflict. Nothing is migrated automatically; `patch`/`update` edit the skill where it currently lives.
-- Outside a Git repository (or when the repo root is your home directory), project skills fall back to the home location.
+- Switching back to `"home"` stops scanning the repo root: repo-stored skills disappear from `skill_manage` and `/memory-skills` (Pi still loads them itself in a trusted checkout), so move them out first if you want to keep managing them here.
+- A write never follows a symlink out of the root: if `<root>/<slug>` already exists (as a symlink, file, or directory), saving is refused instead of overwriting through it.
+- Outside a Git worktree (or when the root is your home directory), project skills fall back to the home location.
 - Review what you commit: agent-generated skills can contain machine-specific paths or details you may not want in a shared repo.
 
 New skills must choose scope explicitly:
@@ -571,7 +574,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `projectCharLimit` | `5000` | Max characters in project-scoped MEMORY.md in `legacy-inject` mode; policy-only writes may exceed the Markdown export cap |
 | `memoryDir` | `~/.pi/agent/pi-hermes-memory` | Custom directory for extension storage files |
 | `projectsMemoryDir` | `projects-memory` | Subdirectory under `~/.pi/agent/` for project-scoped memory |
-| `projectSkillsLocation` | `"home"` | Where new project-scoped skills are written: `"home"` keeps them personal under `projects-memory/<project>/skills/`; `"repo"` writes them to `<repoRoot>/.pi/skills/` so they can be committed and shared with a team. `"repo"` falls back to `"home"` outside a Git repository. Both roots stay readable, so switching does not orphan or migrate existing skills |
+| `projectSkillsLocation` | `"home"` | Where new project-scoped skills are written: `"home"` keeps them personal under `projects-memory/<project>/skills/`; `"repo"` writes them to `<worktreeRoot>/.pi/skills/` so they can be committed and shared with a team (only in a trusted project, and only while the directory exists or once a skill is saved). `"repo"` falls back to `"home"` outside a Git worktree or in an untrusted project. While `"repo"` is active the home store stays readable; switching back to `"home"` stops scanning the repo root, so repo-stored skills become invisible to the skill tools |
 | `sessionSearch` | `{ "variant": "legacy" }` | Session search implementation: `legacy` keeps the existing SQLite/FTS snippet search; `anchors` uses the opt-in Markdown request surface and returns compact JSONL line-range anchors from `~/.pi/agent/sessions/` |
 | `sessionRetentionDays` | `0` | Opt-in SQLite session retention, in days. `0` (default) disables pruning entirely and keeps the legacy count-only backfill preflight. When positive, sessions whose JSONL source file was last modified longer ago than the window are pruned from SQLite at startup — **rows only; the JSONL files in `~/.pi/agent/sessions/` are never deleted** — and both the deferred backfill and `/memory-index-sessions` skip files outside the window, so pruned sessions stay pruned instead of being re-indexed |
 | `userMessageCustomTypes` | `[]` | Exact Pi custom message types to treat as user input, e.g. `["example.input"]`. Correction detection, user-turn counts and session indexing use the model-visible content. The native transcript keeps its original entries. After changing the list, restart Pi. Eligible existing files are updated by incremental backfill or `/memory-index-sessions`. |

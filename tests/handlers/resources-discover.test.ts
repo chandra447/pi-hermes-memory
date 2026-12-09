@@ -93,13 +93,19 @@ describe("projectSkillsLocation repo mode", () => {
     return { root, repo, name };
   }
 
-  it("writes to <repoRoot>/.pi/skills and keeps the home store readable", () => {
+  it("writes to <worktreeRoot>/.pi/skills and keeps the home store readable once the root exists", () => {
     const { root, repo, name } = makeRepo();
     try {
       const store = makeStore();
-      const resource = resolveProjectSkillDiscovery(store, "projects-memory", repo, "repo");
       const repoDir = path.join(repo, ".pi", "skills");
       const homeDir = path.join(AGENT_ROOT, "projects-memory", name, "skills");
+      // Contributed only when it exists: a missing repo root adds nothing, and
+      // creating it here would trigger Pi's project-trust prompt early.
+      const before = resolveProjectSkillDiscovery(store, "projects-memory", repo, "repo");
+      assert.deepStrictEqual(before, { skillPaths: ["/tmp/global-skills", homeDir] });
+
+      fs.mkdirSync(repoDir, { recursive: true });
+      const resource = resolveProjectSkillDiscovery(store, "projects-memory", repo, "repo");
 
       assert.deepStrictEqual(resource, { skillPaths: ["/tmp/global-skills", repoDir, homeDir] });
       assert.strictEqual(store.getProjectName(), name);
@@ -109,14 +115,35 @@ describe("projectSkillsLocation repo mode", () => {
     }
   });
 
-  it("resolves the shared repo root from a subdirectory", () => {
+  it("keeps the repo root out of an untrusted project", () => {
+    const { root, repo, name } = makeRepo();
+    try {
+      const repoDir = path.join(repo, ".pi", "skills");
+      fs.mkdirSync(repoDir, { recursive: true });
+      const store = makeStore();
+
+      const resource = resolveProjectSkillDiscovery(store, "projects-memory", repo, "repo", false);
+      const homeDir = path.join(AGENT_ROOT, "projects-memory", name, "skills");
+
+      // Pi loads `.pi/skills` only after the project is trusted, so an
+      // untrusted repository must not see its skills load through us either —
+      // and writes fall back to the home store rather than a root Pi ignores.
+      assert.deepStrictEqual(resource, { skillPaths: ["/tmp/global-skills", homeDir] });
+      assert.strictEqual(store.getProjectSkillsDir(), homeDir);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the worktree top from a subdirectory", () => {
     const { root, repo, name } = makeRepo();
     try {
       const subdir = path.join(repo, "packages", "api");
       fs.mkdirSync(subdir, { recursive: true });
+      const repoDir = path.join(repo, ".pi", "skills");
+      fs.mkdirSync(repoDir, { recursive: true });
       const store = makeStore();
       const resource = resolveProjectSkillDiscovery(store, "projects-memory", subdir, "repo");
-      const repoDir = path.join(repo, ".pi", "skills");
       const homeDir = path.join(AGENT_ROOT, "projects-memory", name, "skills");
 
       assert.deepStrictEqual(resource, { skillPaths: ["/tmp/global-skills", repoDir, homeDir] });
@@ -158,23 +185,27 @@ describe("projectSkillsLocation repo mode", () => {
     }
   });
 
-  it("handler forwards the configured location", async () => {
+  it("handler forwards the configured location and Pi's trust decision", async () => {
     const { root, repo, name } = makeRepo();
     try {
-      const store = makeStore();
-      const handlers: Record<string, Function> = {};
-      const pi = {
-        on: (event: string, handler: Function) => {
-          handlers[event] = handler;
-        },
-      } as any;
-
-      registerProjectSkillDiscoveryHandler(pi, store, "projects-memory", "repo");
-      const result = await handlers.resources_discover({ cwd: repo }, {});
       const repoDir = path.join(repo, ".pi", "skills");
+      fs.mkdirSync(repoDir, { recursive: true });
       const homeDir = path.join(AGENT_ROOT, "projects-memory", name, "skills");
 
-      assert.deepStrictEqual(result, { skillPaths: ["/tmp/global-skills", repoDir, homeDir] });
+      const run = async (trusted: boolean): Promise<unknown> => {
+        const store = makeStore();
+        const handlers: Record<string, Function> = {};
+        const pi = {
+          on: (event: string, handler: Function) => {
+            handlers[event] = handler;
+          },
+        } as any;
+        registerProjectSkillDiscoveryHandler(pi, store, "projects-memory", "repo");
+        return handlers.resources_discover({ cwd: repo }, { isProjectTrusted: () => trusted });
+      };
+
+      assert.deepStrictEqual(await run(true), { skillPaths: ["/tmp/global-skills", repoDir, homeDir] });
+      assert.deepStrictEqual(await run(false), { skillPaths: ["/tmp/global-skills", homeDir] });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

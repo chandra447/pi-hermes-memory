@@ -63,30 +63,72 @@ import { isDatabaseMigrationPending } from "./extension-root-migration.js";
 import { measureLifecycle, measureLifecycleSync } from "./lifecycle-timing.js";
 import { createMemoryInitializer, withMemoryInitialization, type EnsureMemoryReady } from "./memory-initialization.js";
 
+/**
+ * Whether Pi has trusted the current project.
+ *
+ * Pi loads project-local resources (including `.pi/skills/`) only after the
+ * project is trusted: an untrusted repo gets no trust prompt in headless runs,
+ * and a run started in a subfolder never shows one. Contributing the repo's
+ * skill directory regardless would hand an untrusted repository's skills to the
+ * model, so the repo root follows Pi's decision.
+ *
+ * Falls back to `true` when the handler context lacks the probe (older SDKs),
+ * which preserves the pre-existing behaviour instead of silently dropping the
+ * repo root everywhere.
+ */
+function isProjectTrusted(ctx: unknown): boolean {
+  const probe = (ctx as { isProjectTrusted?: unknown } | undefined)?.isProjectTrusted;
+  return typeof probe === "function" ? Boolean((probe as () => boolean).call(ctx)) : true;
+}
+
 export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
   cwd?: string,
   location: ProjectSkillsLocation = "home",
+  trusted = true,
 ): { skillPaths: string[] } {
   const detected = detectProjectSkills(projectsMemoryDir, cwd);
 
   // Ordered project roots: the write root first (its copy wins on a same-slug
   // conflict), then any read-only fallbacks. In "repo" mode new project skills
-  // land in `<repoRoot>/.pi/skills` (committable/team-shared) while the home
+  // land in `<worktreeRoot>/.pi/skills` (committable/team-shared) while the home
   // store stays readable so skills written before the switch keep working.
+  //
+  // The repo root is only eligible in a trusted project: Pi itself loads
+  // `.pi/skills` only after trust, so writing there would be invisible (write
+  // loss) and reading it would load untrusted skills. An untrusted project
+  // therefore falls back to the home store, trusting nothing extra.
+  const repoSkillsDir = location === "repo" && trusted ? detected.repoSkillsDir : null;
   const projectRoots: string[] = [];
-  if (location === "repo" && detected.repoSkillsDir) projectRoots.push(detected.repoSkillsDir);
+  if (repoSkillsDir) projectRoots.push(repoSkillsDir);
   if (detected.skillsDir) projectRoots.push(detected.skillsDir);
   const writeDir = projectRoots[0] ?? null;
   const readDirs = projectRoots.slice(1);
-  skillStore.setProjectContext(detected.name, writeDir, readDirs);
+
+  // Name the roots in skill-store conflict messages so a repo copy is
+  // distinguishable from a home-store copy of the same slug.
+  const rootLabels: Record<string, string> = {};
+  if (repoSkillsDir) rootLabels[path.resolve(repoSkillsDir)] = "the repo's .pi/skills root";
+  if (detected.skillsDir) rootLabels[path.resolve(detected.skillsDir)] = "the home projects-memory store";
+
+  skillStore.setProjectContext(detected.name, writeDir, readDirs, {
+    rootLabels,
+    // `<repo>/.pi/skills` is created on first create instead of at session
+    // start: its mere existence makes Pi prompt to trust the project, and an
+    // empty directory gives the user nothing to trust.
+    createWriteRootOnStart: !repoSkillsDir,
+  });
 
   // Pi auto-discovers its own `~/.pi/agent/skills/`, but this extension keeps
   // its generated skills in a directory of its own so users can audit, wipe, or
   // ignore them without touching skills they installed themselves (#126). Both
   // of ours must therefore be contributed here.
-  const skillPaths = [skillStore.getGlobalSkillsDir(), ...projectRoots];
+  const skillPaths = [skillStore.getGlobalSkillsDir()];
+  // Contribute the repo root only when it already exists: a missing path adds
+  // nothing, and creating it here would trigger Pi's trust prompt early.
+  if (repoSkillsDir && fs.existsSync(repoSkillsDir)) skillPaths.push(repoSkillsDir);
+  if (detected.skillsDir) skillPaths.push(detected.skillsDir);
   return { skillPaths };
 }
 
@@ -96,8 +138,14 @@ export function registerProjectSkillDiscoveryHandler(
   projectsMemoryDir: string | undefined,
   location: ProjectSkillsLocation = "home",
 ): void {
-  pi.on("resources_discover", async (event, _ctx) => {
-    return resolveProjectSkillDiscovery(skillStore, projectsMemoryDir, (event as { cwd?: string }).cwd, location);
+  pi.on("resources_discover", async (event, ctx) => {
+    return resolveProjectSkillDiscovery(
+      skillStore,
+      projectsMemoryDir,
+      (event as { cwd?: string }).cwd,
+      location,
+      isProjectTrusted(ctx),
+    );
   });
 }
 
@@ -152,8 +200,8 @@ export default function (pi: ExtensionAPI) {
   });
   const sessionsDir = path.join(agentRoot, "sessions");
 
-  const refreshSkillProjectContext = (cwd?: string) => {
-    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd, config.projectSkillsLocation);
+  const refreshSkillProjectContext = (cwd?: string, trusted = true) => {
+    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd, config.projectSkillsLocation, trusted);
     return {
       name: skillStore.getProjectName(),
       skillsDir: skillStore.getProjectSkillsDir(),
@@ -310,7 +358,7 @@ export default function (pi: ExtensionAPI) {
     // Pinned directives must not depend on migration/SQLite being healthy.
     if (standingStore) await standingStore.load();
     if (!lazy) await ensureMemoryReady(ctx);
-    refreshSkillProjectContext(ctx.cwd);
+    refreshSkillProjectContext(ctx.cwd, isProjectTrusted(ctx));
     if (config.skillsEnabled) {
       await skillStore.migrateLegacySkills();
       await skillStore.ensureDiscoveredRoots();

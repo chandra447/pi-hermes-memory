@@ -15,9 +15,12 @@ export type ReviewTransport = "direct" | "subprocess";
 /**
  * Where project-scoped skills are written.
  * - "home": ~/.pi/agent/projects-memory/<project>/skills (personal, default)
- * - "repo": <repoRoot>/.pi/skills (committable, team-shared); falls back to
- *   "home" when the cwd is not inside a Git repository.
- * Reads always cover both roots so existing home-stored skills keep working.
+ * - "repo": <worktreeRoot>/.pi/skills (committable, team-shared) in a trusted
+ *   project; falls back to "home" outside a Git worktree or in an untrusted
+ *   project (Pi itself loads `.pi/skills` only after the project is trusted).
+ * While "repo" is active the home store stays readable as a fallback. The
+ * reverse is not true: switching back to "home" makes repo skills invisible to
+ * this store (Pi still loads them itself in a trusted checkout).
  */
 export type ProjectSkillsLocation = "home" | "repo";
 
@@ -144,8 +147,11 @@ export interface MemoryConfig {
   skillsEnabled: boolean;
   /**
    * Where project-scoped skills are written: "home" (personal, default) or
-   * "repo" (<repoRoot>/.pi/skills, committable/team-shared). "repo" falls back
-   * to "home" outside a Git repository. Both roots stay readable. Default: "home".
+   * "repo" (<worktreeRoot>/.pi/skills in a trusted project, committable and
+   * team-shared). "repo" falls back to "home" outside a Git worktree or when
+   * the project is untrusted. While "repo" is active the home store stays
+   * readable; switching back to "home" hides repo-stored skills from this
+   * store (Pi still loads them itself where it is trusted). Default: "home".
    */
   projectSkillsLocation?: ProjectSkillsLocation;
   /**

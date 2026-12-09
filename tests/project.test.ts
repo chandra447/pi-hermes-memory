@@ -134,12 +134,68 @@ describe("repo skills directory (projectSkillsLocation)", () => {
     }
   });
 
-  it("gives a linked worktree the shared repo root's skills directory (#120)", () => {
+  it("anchors a linked worktree on its own top folder, not the main checkout", () => {
     const { root, repo, worktree } = makeRepoWithWorktree();
     try {
+      // Writing into the main checkout from a linked worktree would commit one
+      // branch's skills onto another; the worktree's own `.pi/skills` is the
+      // root that belongs to the checkout the user is in.
       assert.strictEqual(
         detectProjectSkills("projects-memory", worktree).repoSkillsDir,
+        path.join(worktree, ".pi", "skills"),
+      );
+      assert.notStrictEqual(
+        detectProjectSkills("projects-memory", worktree).repoSkillsDir,
         path.join(repo, ".pi", "skills"),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("anchors a bare-repo worktree on the worktree, never on the bare repo", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bare-")));
+    const worktree = path.join(root, "wt");
+    try {
+      const seed = path.join(root, "seed");
+      fs.mkdirSync(seed, { recursive: true });
+      git(root, "init", "-q", "-b", "main", "seed");
+      fs.writeFileSync(path.join(seed, "README.md"), "x\n");
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "init");
+      const bare = path.join(root, "bare.git");
+      git(root, "clone", "-q", "--bare", "seed", "bare.git");
+      git(root, "--git-dir", bare, "worktree", "add", "-q", worktree, "main");
+
+      // A bare repo has no working tree of its own: writing under it would put
+      // skills inside the git directory, invisible to every checkout.
+      assert.strictEqual(
+        detectProjectSkills("projects-memory", worktree).repoSkillsDir,
+        path.join(worktree, ".pi", "skills"),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores a crafted gitdir pointer instead of writing into the repo it names", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hermes-crafted-")));
+    try {
+      const other = path.join(root, "other-repo");
+      fs.mkdirSync(path.join(other, ".git", "worktrees", "fake"), { recursive: true });
+      const crafted = path.join(root, "crafted");
+      fs.mkdirSync(crafted, { recursive: true });
+      fs.writeFileSync(
+        path.join(crafted, ".git"),
+        `gitdir: ../other-repo/.git/worktrees/fake\n`,
+        "utf-8",
+      );
+
+      // Following the pointer would redirect this checkout's writes into
+      // another repository entirely.
+      assert.strictEqual(
+        detectProjectSkills("projects-memory", crafted).repoSkillsDir,
+        path.join(crafted, ".pi", "skills"),
       );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
