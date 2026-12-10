@@ -66,18 +66,18 @@ export function registerStandingPinCommand(pi: ExtensionAPI, store: StandingInst
       const [head, ...rest] = input.split(/\s+/);
       const subcommand = head?.toLowerCase();
 
-      if (input === "" || subcommand === "list") {
+      if (input === "" || (subcommand === "list" && rest.length === 0)) {
         ctx.ui.notify(formatList(store).join("\n"), "info");
         return;
       }
 
-      if (subcommand === "clear") {
+      if (subcommand === "clear" && rest.length === 0) {
         const result = await store.clear();
         ctx.ui.notify(result.success ? `📌 ${result.message}` : `❌ ${result.error}`, result.success ? "info" : "warning");
         return;
       }
 
-      if (subcommand === "remove") {
+      if (subcommand === "remove" && (rest.length === 0 || (rest.length === 1 && /^[+-]?\d+$/.test(rest[0])))) {
         const position = Number(rest[0]);
         const result = await store.remove(position);
         if (!result.success) {
