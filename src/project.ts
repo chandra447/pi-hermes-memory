@@ -19,12 +19,19 @@ export interface ProjectSkillInfo extends ProjectInfo {
   /** Path to the project-scoped skills directory under the home memory store, or null. */
   skillsDir: string | null;
   /**
-   * Path to the repository's own skills directory (`<worktreeRoot>/.pi/skills`),
+   * Path to the repository's own skills directory (`<worktreeTop>/.agents/skills`),
    * or null when the cwd is not inside a Git worktree (or the root is the home
    * directory). Anchored on the worktree's own top folder, not the shared repo
-   * root: a linked worktree must not write into the main checkout.
+   * root: a linked worktree must not write into the main checkout. Pi discovers
+   * `.agents/skills` itself (cwd plus ancestors up to the git root, after the
+   * project is trusted), so this directory is never contributed to Pi.
    */
   repoSkillsDir: string | null;
+  /**
+   * The worktree top that `repoSkillsDir` belongs to, used as the containment
+   * boundary for repo-mode writes, or null when there is no Git worktree.
+   */
+  worktreeTop: string | null;
 }
 
 /**
@@ -98,7 +105,7 @@ const repoRootCache = new Map<string, string | null>();
  * repo-mode skills through that root would put one worktree's skills in the main
  * checkout, inside `.git`, or — for a hand-crafted `gitdir:` pointer — in an
  * unrelated repository. The worktree's own top folder is the only root whose
- * `.pi/skills` belongs to the checkout the user is working in.
+ * `.agents/skills` belongs to the checkout the user is working in.
  */
 function findWorktreeTop(dir: string): string | null {
   let current = path.resolve(dir);
@@ -188,15 +195,18 @@ function resolveProjectName(
 export function detectProjectSkills(projectsMemoryDir = "projects-memory", cwd?: string): ProjectSkillInfo {
   const project = detectProject(projectsMemoryDir, cwd);
   let repoSkillsDir: string | null = null;
+  let worktreeTop: string | null = null;
   if (project.name) {
-    const worktreeRoot = findWorktreeTop(path.resolve(cwd ?? process.cwd()));
-    if (worktreeRoot && worktreeRoot !== path.resolve(os.homedir())) {
-      repoSkillsDir = path.join(worktreeRoot, ".pi", "skills");
+    const found = findWorktreeTop(path.resolve(cwd ?? process.cwd()));
+    if (found && found !== path.resolve(os.homedir())) {
+      worktreeTop = found;
+      repoSkillsDir = path.join(found, ".agents", "skills");
     }
   }
   return {
     ...project,
     skillsDir: project.memoryDir ? path.join(project.memoryDir, "skills") : null,
     repoSkillsDir,
+    worktreeTop,
   };
 }

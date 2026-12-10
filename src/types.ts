@@ -15,9 +15,12 @@ export type ReviewTransport = "direct" | "subprocess";
 /**
  * Where project-scoped skills are written.
  * - "home": ~/.pi/agent/projects-memory/<project>/skills (personal, default)
- * - "repo": <worktreeRoot>/.pi/skills (committable, team-shared) in a trusted
- *   project; falls back to "home" outside a Git worktree or in an untrusted
- *   project (Pi itself loads `.pi/skills` only after the project is trusted).
+ * - "repo": <worktreeTop>/.agents/skills (committable, team-shared). Pi
+ *   discovers `.agents/skills` itself from the cwd and its ancestors up to the
+ *   git root, and asks for project trust from any subfolder, so this extension
+ *   never contributes that directory to Pi. Writes there are refused unless
+ *   `ctx.isProjectTrusted()` reports trust; outside a Git worktree repo mode
+ *   stays on the home store.
  * While "repo" is active the home store stays readable as a fallback. The
  * reverse is not true: switching back to "home" makes repo skills invisible to
  * this store (Pi still loads them itself in a trusted checkout).
@@ -147,9 +150,10 @@ export interface MemoryConfig {
   skillsEnabled: boolean;
   /**
    * Where project-scoped skills are written: "home" (personal, default) or
-   * "repo" (<worktreeRoot>/.pi/skills in a trusted project, committable and
-   * team-shared). "repo" falls back to "home" outside a Git worktree or when
-   * the project is untrusted. While "repo" is active the home store stays
+   * "repo" (<worktreeTop>/.agents/skills, committable and team-shared). Pi
+   * loads that directory natively after the project is trusted, so repo mode
+   * only writes when Pi reports the project as trusted; outside a Git worktree
+   * it stays on the home store. While "repo" is active the home store stays
    * readable; switching back to "home" hides repo-stored skills from this
    * store (Pi still loads them itself where it is trusted). Default: "home".
    */

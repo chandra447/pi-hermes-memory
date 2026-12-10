@@ -66,40 +66,42 @@ import { createMemoryInitializer, withMemoryInitialization, type EnsureMemoryRea
 /**
  * Whether Pi has trusted the current project.
  *
- * Pi loads project-local resources (including `.pi/skills/`) only after the
- * project is trusted: an untrusted repo gets no trust prompt in headless runs,
- * and a run started in a subfolder never shows one. Contributing the repo's
- * skill directory regardless would hand an untrusted repository's skills to the
- * model, so the repo root follows Pi's decision.
- *
- * Falls back to `true` when the handler context lacks the probe (older SDKs),
- * which preserves the pre-existing behaviour instead of silently dropping the
- * repo root everywhere.
+ * The probe exists on every supported SDK (`ExtensionContext.isProjectTrusted`),
+ * so a missing one is treated as *untrusted*: a trust check must not fail open.
  */
 function isProjectTrusted(ctx: unknown): boolean {
   const probe = (ctx as { isProjectTrusted?: unknown } | undefined)?.isProjectTrusted;
-  return typeof probe === "function" ? Boolean((probe as () => boolean).call(ctx)) : true;
+  return typeof probe === "function" ? Boolean((probe as () => boolean).call(ctx)) : false;
 }
 
+/**
+ * Resolve the project skill roots and the paths this extension contributes to Pi.
+ *
+ * In "repo" mode the write root is `<worktreeTop>/.agents/skills` — a location
+ * Pi discovers by itself from the cwd and its ancestors up to the git root, and
+ * that makes Pi ask for trust from any subfolder. Because Pi owns discovery and
+ * trust for that directory, this function contributes nothing for it: an
+ * untrusted project must not see repository skills through us, and Pi's own
+ * discovery already handles the trusted case.
+ *
+ * `trusted` is `ctx.isProjectTrusted()`, and is used for one thing only: whether
+ * the repo root may be written. It never changes what is read or contributed —
+ * that is Pi's call, not ours.
+ */
 export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
   cwd?: string,
   location: ProjectSkillsLocation = "home",
-  trusted = true,
+  trusted = false,
 ): { skillPaths: string[] } {
   const detected = detectProjectSkills(projectsMemoryDir, cwd);
 
   // Ordered project roots: the write root first (its copy wins on a same-slug
   // conflict), then any read-only fallbacks. In "repo" mode new project skills
-  // land in `<worktreeRoot>/.pi/skills` (committable/team-shared) while the home
-  // store stays readable so skills written before the switch keep working.
-  //
-  // The repo root is only eligible in a trusted project: Pi itself loads
-  // `.pi/skills` only after trust, so writing there would be invisible (write
-  // loss) and reading it would load untrusted skills. An untrusted project
-  // therefore falls back to the home store, trusting nothing extra.
-  const repoSkillsDir = location === "repo" && trusted ? detected.repoSkillsDir : null;
+  // land in `<worktreeTop>/.agents/skills` (committable/team-shared) while the
+  // home store stays readable so skills written before the switch keep working.
+  const repoSkillsDir = location === "repo" ? detected.repoSkillsDir : null;
   const projectRoots: string[] = [];
   if (repoSkillsDir) projectRoots.push(repoSkillsDir);
   if (detected.skillsDir) projectRoots.push(detected.skillsDir);
@@ -109,15 +111,17 @@ export function resolveProjectSkillDiscovery(
   // Name the roots in skill-store conflict messages so a repo copy is
   // distinguishable from a home-store copy of the same slug.
   const rootLabels: Record<string, string> = {};
-  if (repoSkillsDir) rootLabels[path.resolve(repoSkillsDir)] = "the repo's .pi/skills root";
+  if (repoSkillsDir) rootLabels[path.resolve(repoSkillsDir)] = "the repo's .agents/skills root";
   if (detected.skillsDir) rootLabels[path.resolve(detected.skillsDir)] = "the home projects-memory store";
 
   skillStore.setProjectContext(detected.name, writeDir, readDirs, {
     rootLabels,
-    // `<repo>/.pi/skills` is created on first create instead of at session
-    // start: its mere existence makes Pi prompt to trust the project, and an
-    // empty directory gives the user nothing to trust.
+    // Created on first create instead of at session start: an empty
+    // `.agents/skills` only makes Pi ask to trust a project with nothing in it.
     createWriteRootOnStart: !repoSkillsDir,
+    repoWriteRoot: repoSkillsDir && detected.worktreeTop
+      ? { boundary: detected.worktreeTop, trusted }
+      : null,
   });
 
   // Pi auto-discovers its own `~/.pi/agent/skills/`, but this extension keeps
@@ -125,9 +129,6 @@ export function resolveProjectSkillDiscovery(
   // ignore them without touching skills they installed themselves (#126). Both
   // of ours must therefore be contributed here.
   const skillPaths = [skillStore.getGlobalSkillsDir()];
-  // Contribute the repo root only when it already exists: a missing path adds
-  // nothing, and creating it here would trigger Pi's trust prompt early.
-  if (repoSkillsDir && fs.existsSync(repoSkillsDir)) skillPaths.push(repoSkillsDir);
   if (detected.skillsDir) skillPaths.push(detected.skillsDir);
   return { skillPaths };
 }

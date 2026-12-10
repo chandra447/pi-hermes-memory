@@ -30,15 +30,19 @@ interface FrontmatterEntry {
 
 const TOP_LEVEL_KEY = /^([A-Za-z0-9_.-]+)\s*:([\s\S]*)$/;
 const BLOCK_SCALAR_HEADER = /^[|>][+-]?[0-9]?$/;
+const INDENTED_LINE = /^\s/;
 
 /**
  * Split a frontmatter block into top-level entries.
  *
  * An entry owns the lines of its value: a block scalar (`>` folded, `|`
  * literal, with optional chomping/indent indicators) continues over every
- * following indented or blank line, and nested mappings (`metadata:` with
- * indented `key: value` children) stay attached to their parent. Tracking the
- * span is what lets a rewrite replace one key without touching the rest.
+ * following indented or blank line, a plain scalar continues over its indented
+ * lines (`description: first line` / `  continues here`), and nested mappings
+ * (`metadata:` with indented `key: value` children) stay attached to their
+ * parent. Tracking the span is what lets a rewrite replace one key without
+ * touching the rest — and without leaving a dangling continuation line behind,
+ * which used to produce invalid YAML.
  */
 function parseFrontmatterEntries(lines: string[]): FrontmatterEntry[] {
   const entries: FrontmatterEntry[] = [];
@@ -52,7 +56,7 @@ function parseFrontmatterEntries(lines: string[]): FrontmatterEntry[] {
     let end = i + 1;
 
     if (BLOCK_SCALAR_HEADER.test(rawValue)) {
-      while (end < lines.length && (lines[end].trim() === "" || /^\s/.test(lines[end]))) end++;
+      while (end < lines.length && (lines[end].trim() === "" || INDENTED_LINE.test(lines[end]))) end++;
       entries.push({ key, start: i, end, value: readBlockScalar(lines.slice(i + 1, end), rawValue) });
       i = end - 1;
       continue;
@@ -60,10 +64,23 @@ function parseFrontmatterEntries(lines: string[]): FrontmatterEntry[] {
 
     if (rawValue === "") {
       // Nested mapping: keep indented children with the parent.
-      while (end < lines.length && (lines[end].trim() === "" || /^\s/.test(lines[end]))) end++;
+      while (end < lines.length && (lines[end].trim() === "" || INDENTED_LINE.test(lines[end]))) end++;
+      entries.push({ key, start: i, end, value: "" });
+      i = end - 1;
+      continue;
     }
 
-    entries.push({ key, start: i, end, value: parseScalar(rawValue) });
+    // Plain scalar with indented continuation lines.
+    const continuation: string[] = [];
+    while (end < lines.length && INDENTED_LINE.test(lines[end])) {
+      continuation.push(lines[end].trim());
+      end++;
+    }
+
+    const value = continuation.length > 0
+      ? foldLines([rawValue, ...continuation])
+      : parseScalar(rawValue);
+    entries.push({ key, start: i, end, value });
     i = end - 1;
   }
 
@@ -104,16 +121,24 @@ function foldLines(lines: string[]): string {
   return paragraphs.join("\n");
 }
 
+/** Split a frontmatter block into lines, keeping the file's line-ending style. */
+function splitLines(block: string): { lines: string[]; eol: string } {
+  const eol = block.includes("\r\n") ? "\r\n" : "\n";
+  return { lines: block.split(eol), eol };
+}
+
 export function parseFrontmatter(raw: string): ParsedSkillFile {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)([\s\S]*)$/);
-  if (!match) return { meta: {}, body: raw.trim() };
+  if (!match) return { meta: {}, body: raw.replace(/\r\n/g, "\n").trim() };
 
   const meta: Record<string, string> = {};
-  for (const entry of parseFrontmatterEntries(match[1].split("\n"))) {
+  for (const entry of parseFrontmatterEntries(splitLines(match[1]).lines)) {
     meta[entry.key] = entry.value;
   }
 
-  return { meta, body: match[3].trim() };
+  // Bodies are handled as LF in memory; rewriteFrontmatter restores the file's
+  // own line endings so a CRLF file does not come back with mixed endings.
+  return { meta, body: match[3].replace(/\r\n/g, "\n").trim() };
 }
 
 function yamlDoubleQuoted(value: string): string {
@@ -129,8 +154,10 @@ export type FrontmatterUpdate = string | number | undefined;
  * `license`, `allowed-tools`, nested `metadata`, `disable-model-invocation` —
  * and it must not turn a folded `description: >-` into the literal string
  * `">-"`. Everything outside the requested keys therefore stays byte-identical
- * (including key order and block scalars); only the edited keys are re-emitted
- * as quoted one-liners. Passing `undefined` deletes a key.
+ * (including key order, block scalars, plain-scalar continuation lines, the
+ * file's CRLF/LF style, and keys whose value is already what was asked for);
+ * only the edited keys are re-emitted as quoted one-liners. Passing `undefined`
+ * deletes a key.
  *
  * Returns an error instead of a lossy write when the file has no frontmatter
  * block or the block never closes.
@@ -150,7 +177,7 @@ export function rewriteFrontmatter(
     return { error: "Skill file's YAML frontmatter block never closes, so it cannot be rewritten without guessing." };
   }
 
-  const lines = match[1].split("\n");
+  const { lines, eol } = splitLines(match[1]);
   const entries = parseFrontmatterEntries(lines);
   const replacements = new Map<number, { end: number; text: string }>();
   const appended: string[] = [];
@@ -161,6 +188,9 @@ export function rewriteFrontmatter(
       if (entry) replacements.set(entry.start, { end: entry.end, text: "" });
       continue;
     }
+    // Already what was asked for: leave the original line (and its quoting)
+    // alone instead of re-emitting an equivalent value in another style.
+    if (entry && entry.value === String(value)) continue;
     const text = typeof value === "number" ? `${key}: ${value}` : `${key}: ${yamlDoubleQuoted(value)}`;
     if (entry) replacements.set(entry.start, { end: entry.end, text });
     else appended.push(text);
@@ -177,8 +207,11 @@ export function rewriteFrontmatter(
     i = replacement.end - 1;
   }
 
-  const frontmatter = [...rewritten, ...appended].join("\n");
-  return { raw: `---\n${frontmatter}\n---${match[2] || "\n"}${body ?? match[3]}` };
+  const frontmatter = [...rewritten, ...appended].join(eol);
+  const newBody = body === undefined ? match[3] : body.replace(/\r?\n/g, eol);
+  // Keep an empty tail empty instead of adding a newline the file never had.
+  const closingEol = match[2] === "" && newBody === "" ? "" : eol;
+  return { raw: `---${eol}${frontmatter}${eol}---${closingEol}${newBody}` };
 }
 
 export function formatFrontmatter(doc: Pick<SkillDocument, "name" | "displayName" | "description" | "version" | "created" | "updated" | "body">): string {

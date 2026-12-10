@@ -535,6 +535,112 @@ describe("SkillStore", { concurrency: 1 }, () => {
       await assert.rejects(fs.access(path.join(outside, "SKILL.md")));
       await fs.access(path.join(GLOBAL_SKILLS_DIR, "move-me", "SKILL.md"));
     });
+
+    it("refuses a symlinked write root that resolves outside the worktree", async () => {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      await fs.mkdir(worktree, { recursive: true });
+      const outside = path.join(ROOT_DIR, "outside-repo");
+      await fs.mkdir(outside, { recursive: true });
+      // `.agents/skills` itself is the symlink: containment must be checked
+      // against the worktree, not against the link's own target.
+      const repoDir = path.join(worktree, ".agents", "skills");
+      await fs.mkdir(path.dirname(repoDir), { recursive: true });
+      await fs.symlink(outside, repoDir);
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted: true },
+      });
+
+      const result = await store.create("Outside", "Escapes the worktree", "body", "project");
+
+      assert.strictEqual(result.success, false);
+      assert.ok(result.error!.includes(`resolves to ${await fs.realpath(outside)}`), result.error);
+      await assert.rejects(fs.access(path.join(outside, "outside", "SKILL.md")));
+    });
+
+    it("cleans up the destination directory when the rename fails", async () => {
+      const store = await makeStore();
+      const created = await store.create("stuck", "Reusable process", "## Procedure\n1. Do it", "global");
+      const sourceDir = path.join(GLOBAL_SKILLS_DIR, "stuck");
+      // Removing the source file needs write permission on its directory, so a
+      // read-only source directory makes the same-filesystem rename fail.
+      await fs.chmod(sourceDir, 0o555);
+      let result;
+      try {
+        result = await store.move(created.skillId!, "project");
+      } finally {
+        await fs.chmod(sourceDir, 0o755);
+      }
+
+      assert.strictEqual(result.success, false);
+      assert.ok(result.error!.includes("failed before copy"), result.error);
+      // The directory prepareWriteDirectory created must not survive: a retry
+      // would otherwise fail "already exists" on an empty directory.
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "stuck")));
+
+      const retried = await store.move(created.skillId!, "project");
+      assert.ok(retried.success, `retry failed: ${retried.error}`);
+      await fs.access(path.join(PROJECT_SKILLS_DIR, "stuck", "SKILL.md"));
+    });
+  });
+
+  describe("repo write trust gate", () => {
+    it("refuses every write into an untrusted repo root", async () => {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      await fs.mkdir(worktree, { recursive: true });
+      const repoDir = path.join(worktree, ".agents", "skills");
+      await fs.mkdir(repoDir, { recursive: true });
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted: false },
+      });
+
+      const created = await store.create("Blocked", "Untrusted write", "body", "project");
+
+      assert.strictEqual(created.success, false);
+      assert.match(created.error!, /has not trusted this project/);
+      // Nothing is written, and nothing silently lands in the home store.
+      await assert.rejects(fs.access(path.join(repoDir, "blocked")));
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "blocked")));
+    });
+
+    it("refuses to move into an untrusted repo root", async () => {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      await fs.mkdir(worktree, { recursive: true });
+      const repoDir = path.join(worktree, ".agents", "skills");
+      await fs.mkdir(repoDir, { recursive: true });
+      const globalSkill = await store.create("move-me", "Reusable process", "## Procedure\n1. Do it", "global");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted: false },
+      });
+
+      const result = await store.move(globalSkill.skillId!, "project");
+
+      assert.strictEqual(result.success, false);
+      assert.match(result.error!, /has not trusted this project/);
+      await fs.access(path.join(GLOBAL_SKILLS_DIR, "move-me", "SKILL.md"));
+      await assert.rejects(fs.access(path.join(repoDir, "move-me")));
+    });
+
+    it("allows writes into a trusted repo root", async () => {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      await fs.mkdir(worktree, { recursive: true });
+      const repoDir = path.join(worktree, ".agents", "skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted: true },
+      });
+
+      const created = await store.create("Allowed", "Trusted write", "## Procedure\n1. New", "project");
+
+      assert.ok(created.success, `create failed: ${created.error}`);
+      await fs.access(path.join(repoDir, "allowed", "SKILL.md"));
+    });
   });
 
   describe("lazy project write root", () => {
@@ -660,6 +766,89 @@ describe("SkillStore", { concurrency: 1 }, () => {
         await readFile(file),
         "---\nname: broken\n## Procedure\n1. No closing delimiter",
       );
+    });
+
+    it("keeps a plain scalar's indented continuation lines from being orphaned", async () => {
+      const dir = path.join(PROJECT_SKILLS_DIR, "plain-multiline");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      await fs.writeFile(file, [
+        "---",
+        "name: plain-multiline",
+        "description: first line",
+        "  continues here",
+        "license: MIT",
+        "---",
+        "## Procedure",
+        "1. Old",
+      ].join("\n"), "utf-8");
+      const store = await makeStore();
+
+      const patched = await store.patch("project:demo-project:plain-multiline", "Procedure", "1. New");
+      assert.ok(patched.success, `patch failed: ${patched.error}`);
+      // An unchanged description keeps its YAML plain multi-line form.
+      assert.ok((await readFile(file)).includes("description: first line\n  continues here"));
+
+      const doc = await store.loadSkill("project:demo-project:plain-multiline");
+      assert.strictEqual(doc!.description, "first line continues here");
+
+      const updated = await store.edit("project:demo-project:plain-multiline", "second line", "");
+      assert.ok(updated.success, `update failed: ${updated.error}`);
+      const raw = await readFile(file);
+      // Replacing the key must take its continuation lines with it, or the file
+      // becomes invalid YAML (`description: "second line"` + dangling indent).
+      assert.ok(raw.includes('description: "second line"'), raw);
+      assert.ok(!raw.includes("  continues here"), raw);
+      assert.ok(raw.includes("license: MIT"), raw);
+    });
+
+    it("leaves an unchanged created key exactly as written", async () => {
+      const dir = path.join(PROJECT_SKILLS_DIR, "dated");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      await fs.writeFile(file, [
+        "---",
+        "name: dated",
+        "description: dated skill",
+        "created: 2026-01-05",
+        "---",
+        "## Procedure",
+        "1. Old",
+      ].join("\n"), "utf-8");
+      const store = await makeStore();
+
+      const result = await store.patch("project:demo-project:dated", "Procedure", "1. New");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+
+      const raw = await readFile(file);
+      assert.ok(raw.includes("created: 2026-01-05"), raw);
+      assert.ok(!raw.includes('created: "2026-01-05"'), raw);
+    });
+
+    it("preserves CRLF line endings", async () => {
+      const dir = path.join(PROJECT_SKILLS_DIR, "crlf");
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "SKILL.md");
+      const source = [
+        "---",
+        "name: crlf",
+        "description: crlf skill",
+        "license: MIT",
+        "---",
+        "## Procedure",
+        "1. Old",
+      ].join("\r\n");
+      await fs.writeFile(file, source, "utf-8");
+      const store = await makeStore();
+
+      const result = await store.patch("project:demo-project:crlf", "Procedure", "1. New\n2. Then");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+
+      const raw = await readFile(file);
+      assert.ok(raw.endsWith("## Procedure\r\n1. New\r\n2. Then"), JSON.stringify(raw));
+      assert.ok(raw.includes("license: MIT\r\n"), JSON.stringify(raw));
+      // No mixed endings: every newline in the file is part of a CRLF pair.
+      assert.strictEqual(raw.split("\r\n").length - 1, raw.split("\n").length - 1, JSON.stringify(raw));
     });
   });
 

@@ -535,7 +535,7 @@ describe("skill discovery wording (issue #244)", () => {
     // docs must name both locations instead of equating project scope with the
     // personal home store.
     assert.match(text, /projectSkillsLocation/);
-    assert.match(text, /<repoRoot>\/\.pi\/skills/);
+    assert.match(text, /<worktreeTop>\/\.agents\/skills/);
     assert.match(text, /committable, team-shared/);
 
     await cleanup();

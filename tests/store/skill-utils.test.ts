@@ -41,6 +41,23 @@ describe("parseFrontmatter", () => {
 
     assert.strictEqual(meta.when.trimEnd(), "first line\nsecond line");
   });
+
+  it("folds a plain scalar's indented continuation lines", () => {
+    const { meta, body } = parseFrontmatter([
+      "---",
+      "name: plain",
+      "description: first line",
+      "  continues here",
+      "license: MIT",
+      "---",
+      "## Procedure",
+      "1. Step",
+    ].join("\n"));
+
+    assert.strictEqual(meta.description, "first line continues here");
+    assert.strictEqual(meta.license, "MIT");
+    assert.strictEqual(body, "## Procedure\n1. Step");
+  });
 });
 
 describe("rewriteFrontmatter", () => {
@@ -100,6 +117,55 @@ describe("rewriteFrontmatter", () => {
 
     assert.ok(result.raw.endsWith("---\n## Procedure\n1. New"));
     assert.ok(result.raw.includes("custom: keep me"));
+  });
+
+  it("replaces a plain scalar together with its continuation lines", () => {
+    const raw = [
+      "---",
+      "name: plain",
+      "description: first line",
+      "  continues here",
+      "license: MIT",
+      "---",
+      "body",
+    ].join("\n");
+
+    const result = rewriteFrontmatter(raw, { description: "replacement" });
+    assert.ok("raw" in result);
+
+    assert.ok(result.raw.includes('description: "replacement"'));
+    assert.ok(!result.raw.includes("continues here"), result.raw);
+    assert.ok(result.raw.includes("license: MIT"));
+  });
+
+  it("leaves a key alone when its value is already what was asked for", () => {
+    const raw = [
+      "---",
+      "name: dated",
+      "version: 2",
+      "created: 2026-01-05",
+      "---",
+      "body",
+    ].join("\n");
+
+    const result = rewriteFrontmatter(raw, { created: "2026-01-05", version: 2 });
+    assert.ok("raw" in result);
+
+    assert.ok(result.raw.includes("created: 2026-01-05"), result.raw);
+    assert.ok(!result.raw.includes('created: "2026-01-05"'), result.raw);
+    assert.strictEqual(result.raw, raw);
+  });
+
+  it("preserves CRLF line endings in frontmatter and body", () => {
+    const raw = ["---", "name: crlf", "version: 1", "---", "## Procedure", "1. Old"].join("\r\n");
+
+    const result = rewriteFrontmatter(raw, { version: 2 }, "## Procedure\n1. New");
+    assert.ok("raw" in result);
+
+    assert.strictEqual(
+      result.raw,
+      ["---", "name: crlf", "version: 2", "---", "## Procedure", "1. New"].join("\r\n"),
+    );
   });
 
   it("refuses files without frontmatter or with an unclosed block", () => {

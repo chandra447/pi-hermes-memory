@@ -120,10 +120,10 @@ describe("git worktree project identity (#120)", () => {
 });
 
 describe("repo skills directory (projectSkillsLocation)", () => {
-  it("resolves <repoRoot>/.pi/skills from the repo root and its subdirectories", () => {
+  it("resolves <worktreeTop>/.agents/skills from the repo root and its subdirectories", () => {
     const { root, repo } = makeRepoWithWorktree();
     try {
-      const expected = path.join(repo, ".pi", "skills");
+      const expected = path.join(repo, ".agents", "skills");
       assert.strictEqual(detectProjectSkills("projects-memory", repo).repoSkillsDir, expected);
       assert.strictEqual(
         detectProjectSkills("projects-memory", path.join(repo, "packages", "api")).repoSkillsDir,
@@ -138,15 +138,15 @@ describe("repo skills directory (projectSkillsLocation)", () => {
     const { root, repo, worktree } = makeRepoWithWorktree();
     try {
       // Writing into the main checkout from a linked worktree would commit one
-      // branch's skills onto another; the worktree's own `.pi/skills` is the
+      // branch's skills onto another; the worktree's own `.agents/skills` is the
       // root that belongs to the checkout the user is in.
       assert.strictEqual(
         detectProjectSkills("projects-memory", worktree).repoSkillsDir,
-        path.join(worktree, ".pi", "skills"),
+        path.join(worktree, ".agents", "skills"),
       );
       assert.notStrictEqual(
         detectProjectSkills("projects-memory", worktree).repoSkillsDir,
-        path.join(repo, ".pi", "skills"),
+        path.join(repo, ".agents", "skills"),
       );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -171,7 +171,7 @@ describe("repo skills directory (projectSkillsLocation)", () => {
       // skills inside the git directory, invisible to every checkout.
       assert.strictEqual(
         detectProjectSkills("projects-memory", worktree).repoSkillsDir,
-        path.join(worktree, ".pi", "skills"),
+        path.join(worktree, ".agents", "skills"),
       );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -195,7 +195,7 @@ describe("repo skills directory (projectSkillsLocation)", () => {
       // another repository entirely.
       assert.strictEqual(
         detectProjectSkills("projects-memory", crafted).repoSkillsDir,
-        path.join(crafted, ".pi", "skills"),
+        path.join(crafted, ".agents", "skills"),
       );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
