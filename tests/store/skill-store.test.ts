@@ -559,6 +559,31 @@ describe("SkillStore", { concurrency: 1 }, () => {
       await assert.rejects(fs.access(path.join(outside, "outside", "SKILL.md")));
     });
 
+    it("checks containment before creating anything under a symlinked ancestor", async () => {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      await fs.mkdir(worktree, { recursive: true });
+      const outside = path.join(ROOT_DIR, "outside-repo");
+      await fs.mkdir(outside, { recursive: true });
+      // `.agents` is the symlink and `skills` does not exist yet: a mkdir -p
+      // before the boundary check would refuse the write but leave an empty
+      // skills/ folder at the link's target. The nearest existing ancestor
+      // must be resolved instead, before anything is created.
+      await fs.symlink(outside, path.join(worktree, ".agents"));
+      const repoDir = path.join(worktree, ".agents", "skills");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted: true },
+      });
+
+      const result = await store.create("Outside", "Escapes the worktree", "body", "project");
+
+      assert.strictEqual(result.success, false);
+      assert.ok(result.error!.includes(`resolves to ${path.join(await fs.realpath(outside), "skills")}`), result.error);
+      await assert.rejects(fs.access(path.join(outside, "skills")));
+      assert.deepStrictEqual(await fs.readdir(outside), [], "nothing may be created at the link target");
+    });
+
     it("cleans up the destination directory when the rename fails", async () => {
       const store = await makeStore();
       const created = await store.create("stuck", "Reusable process", "## Procedure\n1. Do it", "global");
@@ -640,6 +665,107 @@ describe("SkillStore", { concurrency: 1 }, () => {
 
       assert.ok(created.success, `create failed: ${created.error}`);
       await fs.access(path.join(repoDir, "allowed", "SKILL.md"));
+    });
+  });
+
+  describe("repo read trust gate", () => {
+    /**
+     * A repo write root holding one skill on disk, plus a home-store project
+     * skill and a global skill that must stay visible regardless of trust.
+     */
+    async function makeRepoStore(trusted: boolean): Promise<{ store: SkillStore; repoDir: string }> {
+      const store = await makeStore();
+      const worktree = path.join(ROOT_DIR, "worktree");
+      const repoDir = path.join(worktree, ".agents", "skills");
+      await fs.mkdir(path.join(repoDir, "repo-skill"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, "repo-skill", "SKILL.md"),
+        "---\nname: repo-skill\ndescription: Repo flow\n---\n\n## Procedure\n1. Repo step\n",
+        "utf-8",
+      );
+      await store.create("Home Skill", "Home flow", "## Procedure\n1. Home step", "project");
+      await store.create("Global Skill", "Global flow", "## Procedure\n1. Global step", "global");
+      store.setProjectContext("demo-project", repoDir, [PROJECT_SKILLS_DIR], {
+        createWriteRootOnStart: false,
+        repoWriteRoot: { boundary: worktree, trusted },
+      });
+      return { store, repoDir };
+    }
+
+    it("loadIndex() hides repo skills in an untrusted project but keeps home and global skills", async () => {
+      const { store, repoDir } = await makeRepoStore(false);
+
+      for (const scope of [undefined, "project" as const]) {
+        const index = await store.loadIndex(scope);
+        const ids = index.map((skill) => skill.skillId);
+        assert.ok(!ids.includes("project:demo-project:repo-skill"), `repo skill listed (scope=${scope})`);
+        assert.ok(index.every((skill) => !skill.path.startsWith(repoDir + path.sep)), `repo path listed (scope=${scope})`);
+        assert.ok(ids.includes("project:demo-project:home-skill"), "home-store skill must stay visible");
+        if (!scope) assert.ok(ids.includes("global:global-skill"), "global skill must stay visible");
+      }
+    });
+
+    it("loadSkill() returns null for a repo skill in an untrusted project", async () => {
+      const { store } = await makeRepoStore(false);
+
+      assert.strictEqual(await store.loadSkill("project:demo-project:repo-skill"), null);
+      const home = await store.loadSkill("project:demo-project:home-skill");
+      assert.ok(home, "home-store skill must stay readable");
+      assert.ok(home!.body.includes("Home step"));
+    });
+
+    it("loadIndex() and loadSkill() still return repo skills when the project is trusted", async () => {
+      const { store } = await makeRepoStore(true);
+
+      const index = await store.loadIndex();
+      assert.ok(index.map((skill) => skill.skillId).includes("project:demo-project:repo-skill"));
+      const doc = await store.loadSkill("project:demo-project:repo-skill");
+      assert.ok(doc, "trusted repo skill must be readable");
+      assert.ok(doc!.body.includes("Repo step"));
+    });
+
+    it("edits, deletes and moves of a hidden repo skill keep the actionable trust error", async () => {
+      const { store, repoDir } = await makeRepoStore(false);
+      const skillId = "project:demo-project:repo-skill";
+      const filePath = path.join(repoDir, "repo-skill", "SKILL.md");
+      const before = await readFile(filePath);
+
+      const patched = await store.patch(skillId, "Procedure", "1. Tampered");
+      assert.strictEqual(patched.success, false);
+      assert.match(patched.error!, /has not trusted this project/);
+
+      const edited = await store.edit(skillId, "Tampered", "## Procedure\n1. Tampered");
+      assert.strictEqual(edited.success, false);
+      assert.match(edited.error!, /has not trusted this project/);
+
+      const moved = await store.move(skillId, "global");
+      assert.strictEqual(moved.success, false);
+      assert.match(moved.error!, /has not trusted this project/);
+
+      const deleted = await store.delete(skillId);
+      assert.strictEqual(deleted.success, false);
+      assert.match(deleted.error!, /has not trusted this project/);
+
+      assert.strictEqual(await readFile(filePath), before, "the hidden repo skill must be untouched");
+    });
+
+    it("create does not report a hidden repo skill as a duplicate", async () => {
+      const { store } = await makeRepoStore(false);
+
+      const created = await store.create("Repo Skill", "Same slug as the hidden repo skill", "body", "project");
+
+      assert.strictEqual(created.success, false);
+      assert.match(created.error!, /has not trusted this project/);
+    });
+
+    it("home-store project skills stay editable while the repo root is untrusted", async () => {
+      const { store } = await makeRepoStore(false);
+
+      const patched = await store.patch("project:demo-project:home-skill", "Procedure", "1. Updated home step");
+
+      assert.ok(patched.success, `home-store patch failed: ${patched.error}`);
+      const doc = await store.loadSkill("project:demo-project:home-skill");
+      assert.ok(doc!.body.includes("Updated home step"));
     });
   });
 

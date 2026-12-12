@@ -84,9 +84,11 @@ function isProjectTrusted(ctx: unknown): boolean {
  * untrusted project must not see repository skills through us, and Pi's own
  * discovery already handles the trusted case.
  *
- * `trusted` is `ctx.isProjectTrusted()`, and is used for one thing only: whether
- * the repo root may be written. It never changes what is read or contributed —
- * that is Pi's call, not ours.
+ * `trusted` is `ctx.isProjectTrusted()`. It gates the repo root for both writes
+ * and reads: while the project is untrusted the store neither writes nor scans
+ * that root, so repository skills cannot reach the model through `skill_manage`
+ * view/list or `/skills` either. What is *contributed* to Pi never depends on
+ * trust — that is Pi's call, not ours.
  */
 export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,

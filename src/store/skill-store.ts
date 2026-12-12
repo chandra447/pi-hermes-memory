@@ -4,7 +4,7 @@
  * Global skills live in ~/.pi/agent/pi-hermes-memory/skills/<slug>/SKILL.md.
  * Project skills live in ~/.pi/agent/<projectsMemoryDir>/<project>/skills/<slug>/SKILL.md,
  * or in <worktreeTop>/.agents/skills/<slug>/SKILL.md when projectSkillsLocation
- * is "repo" (written only while Pi trusts the project).
+ * is "repo" (read and written only while Pi trusts the project).
  */
 
 import * as fs from "node:fs/promises";
@@ -57,7 +57,9 @@ export interface ProjectContextOptions {
    * Repo mode only (the write root is the repo's `.agents/skills`): the worktree
    * top writes must stay inside, and whether Pi has trusted the project. A
    * project Pi has not trusted may not be written at all, because the skills
-   * would neither load nor be approved by the user.
+   * would neither load nor be approved by the user — and the repo root is
+   * withheld from reads too, so its skills cannot reach the model through
+   * `skill_manage` view/list or `/skills` either.
    */
   repoWriteRoot?: { boundary: string; trusted: boolean } | null;
 }
@@ -97,11 +99,27 @@ async function lstatOrNull(target: string): Promise<Stats | null> {
   }
 }
 
-async function realpathOrResolve(target: string): Promise<string> {
-  try {
-    return await fs.realpath(target);
-  } catch {
-    return path.resolve(target);
+/**
+ * realpath of the nearest existing ancestor of `target`, with the not-yet-
+ * existing segments appended. Lets a containment check run *before* anything
+ * is created: a symlinked ancestor (`.agents -> ../outside`) is resolved even
+ * when the root itself does not exist yet, which a plain `path.resolve`
+ * would miss.
+ */
+async function realpathNearestExisting(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  const missing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = await fs.realpath(current);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.push(path.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -258,7 +276,9 @@ export class SkillStore {
    * scanned for view/patch/update/delete/list (e.g. the home store when the
    * write root is the repository), so skills written under a previous location
    * stay manageable without a forced migration. The write root is always
-   * scanned first, so on a same-slug conflict its copy wins.
+   * scanned first, so on a same-slug conflict its copy wins — except in repo
+   * mode while the project is untrusted, when the repo write root is not
+   * scanned at all (see `collectLocations`).
    */
   setProjectContext(
     projectName: string | null,
@@ -613,7 +633,10 @@ export class SkillStore {
     if (scanError) return { success: false, error: scanError };
 
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
 
     const untrusted = this.repoRootMutationRefusal(doc.path);
     if (untrusted) return { success: false, error: untrusted };
@@ -672,7 +695,10 @@ export class SkillStore {
     }
 
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
 
     const untrusted = this.repoRootMutationRefusal(doc.path);
     if (untrusted) return { success: false, error: untrusted };
@@ -701,7 +727,10 @@ export class SkillStore {
 
   async move(skillId: string, targetScope: SkillScope): Promise<SkillResult> {
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
 
     const parsed = parseSkillId(skillId);
     if (!parsed) return { success: false, error: `Skill '${skillId}' is invalid.` };
@@ -874,7 +903,10 @@ export class SkillStore {
 
   async delete(skillId: string): Promise<SkillResult> {
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
 
     const untrusted = this.repoRootMutationRefusal(doc.path);
     if (untrusted) return { success: false, error: untrusted };
@@ -987,7 +1019,12 @@ export class SkillStore {
     }
 
     if ((!scope || scope === "project") && this.projectName) {
-      const roots = [this.projectSkillsDir, ...this.projectReadDirs].filter((dir): dir is string => !!dir);
+      // An untrusted repo root is withheld from reads as well as writes: Pi
+      // would not load its skills, so listing or viewing them through the
+      // store would hand the model repository content the user never
+      // approved. Same trust source as the write gate (`repoWriteRoot`).
+      const writeRoot = this.repoRootUntrusted() ? null : this.projectSkillsDir;
+      const roots = [writeRoot, ...this.projectReadDirs].filter((dir): dir is string => !!dir);
       const seenRoots = new Set<string>();
       for (const root of roots) {
         const resolvedRoot = path.resolve(root);
@@ -1129,6 +1166,12 @@ export class SkillStore {
    * link instead of as its target). The boundary itself is resolved through
    * realpath, so a symlinked root (`.agents/skills -> ../outside`) is refused
    * against the worktree top rather than accepted against its own target.
+   *
+   * Containment is checked BEFORE anything is created: `mkdir -p` follows a
+   * symlinked ancestor, so checking only after the mkdir would refuse the
+   * write but leave an empty `skills/` folder at the link's target. The
+   * nearest existing ancestor resolves symlinks even when the root itself
+   * does not exist yet.
    */
   private async prepareWriteDirectory(root: string, slug: string): Promise<{ dir: string } | { error: string }> {
     const targetDir = path.join(root, slug);
@@ -1140,11 +1183,24 @@ export class SkillStore {
       return { error: `${targetDir} already exists as ${kind}` };
     }
 
-    await fs.mkdir(root, { recursive: true });
-    const boundaryReal = await realpathOrResolve(this.writeBoundaryFor(root));
-    const rootReal = await fs.realpath(root);
+    // Both sides resolve through the nearest existing ancestor so a missing
+    // root and a missing boundary compare on the same real base (on macOS
+    // even os.tmpdir() sits behind /var -> /private/var).
+    const boundaryReal = await realpathNearestExisting(this.writeBoundaryFor(root));
+    const rootReal = await realpathNearestExisting(root);
     if (!isPathInside(rootReal, boundaryReal)) {
       return { error: `${root} resolves to ${rootReal}, outside ${boundaryReal}` };
+    }
+
+    await fs.mkdir(root, { recursive: true });
+    // Backstop against a symlink swapped in between the check and the mkdir:
+    // the root now exists, so this resolves the full path. Do not leave the
+    // directory we just created behind (best effort; rmdir only removes it
+    // when empty).
+    const rootRealAfter = await fs.realpath(root);
+    if (!isPathInside(rootRealAfter, boundaryReal)) {
+      await fs.rmdir(root).catch(() => {});
+      return { error: `${root} resolves to ${rootRealAfter}, outside ${boundaryReal}` };
     }
 
     try {
@@ -1175,6 +1231,15 @@ export class SkillStore {
   }
 
   /**
+   * Whether the repo write root is withheld because Pi has not trusted the
+   * project. The single trust notion shared by the write gate and the read
+   * gate in `collectLocations`.
+   */
+  private repoRootUntrusted(): boolean {
+    return Boolean(this.repoWriteBoundary) && !this.repoWriteTrusted;
+  }
+
+  /**
    * Why a repo-mode write is refused, or null when it may proceed.
    *
    * Pi loads a project's `.agents/skills` only after the project is trusted.
@@ -1183,7 +1248,7 @@ export class SkillStore {
    * with an actionable error instead of quietly landing in the home store.
    */
   private untrustedRepoRefusal(): string | null {
-    if (!this.repoWriteBoundary || this.repoWriteTrusted) return null;
+    if (!this.repoRootUntrusted()) return null;
     return `Refusing to write to ${this.projectSkillsDir}: Pi has not trusted this project, so a skill saved there would not load. `
       + `Trust the project (Pi asks on launch, /trust saves the answer) or set projectSkillsLocation to "home".`;
   }
@@ -1191,6 +1256,20 @@ export class SkillStore {
   /** Refusal for mutating a file that already lives in the repo write root. */
   private repoRootMutationRefusal(filePath: string): string | null {
     return this.isInRepoWriteRoot(filePath) ? this.untrustedRepoRefusal() : null;
+  }
+
+  /**
+   * A repo skill hidden from reads by the trust gate must still refuse
+   * edits/deletes/moves with the actionable trust error instead of a bare
+   * "not found". Existence-only probe at the repo root — no skill content is
+   * read, so this cannot leak repository content to the model.
+   */
+  private async hiddenRepoSkillRefusal(skillId: string): Promise<string | null> {
+    if (!this.repoRootUntrusted() || !this.projectSkillsDir) return null;
+    const parsed = parseSkillId(skillId);
+    if (!parsed || parsed.scope !== "project" || parsed.projectName !== (this.projectName ?? "")) return null;
+    const candidate = path.join(this.projectSkillsDir, parsed.slug, "SKILL.md");
+    return (await exists(candidate)) ? this.untrustedRepoRefusal() : null;
   }
 
   private isInRepoWriteRoot(filePath: string): boolean {

@@ -128,11 +128,42 @@ describe("projectSkillsLocation repo mode", () => {
       const trusted = resolveProjectSkillDiscovery(trustedStore, "projects-memory", repo, "repo", true);
       const untrusted = resolveProjectSkillDiscovery(untrustedStore, "projects-memory", repo, "repo", false);
 
-      // Trust never changes what is read or contributed; it only gates writes.
+      // Trust never changes what is contributed; it gates writes and reads of
+      // the repo root (the read gate lives in SkillStore.collectLocations).
       assert.deepStrictEqual(trusted, untrusted);
       assert.ok(!trusted.skillPaths.includes(repoDir), "repo root must not be contributed");
       assert.strictEqual(trustedStore.getProjectSkillsDir(), repoDir);
       assert.strictEqual(untrustedStore.getProjectSkillsDir(), repoDir);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hides repo skills from reads while untrusted and shows them once trusted", async () => {
+    const { root, repo, name } = makeRepo();
+    try {
+      const repoDir = path.join(repo, ".agents", "skills");
+      fs.mkdirSync(path.join(repoDir, "repo-skill"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, "repo-skill", "SKILL.md"),
+        "---\nname: repo-skill\ndescription: Repo flow\n---\n\n## Procedure\n1. Repo step\n",
+        "utf-8",
+      );
+      const skillId = `project:${name}:repo-skill`;
+
+      const untrustedStore = makeStore(root);
+      resolveProjectSkillDiscovery(untrustedStore, "projects-memory", repo, "repo", false);
+      assert.strictEqual(await untrustedStore.loadSkill(skillId), null, "untrusted repo skill must not be readable");
+      const untrustedIndex = await untrustedStore.loadIndex();
+      assert.ok(!untrustedIndex.some((skill) => skill.skillId === skillId), "untrusted repo skill must not be listed");
+
+      const trustedStore = makeStore(root);
+      resolveProjectSkillDiscovery(trustedStore, "projects-memory", repo, "repo", true);
+      const doc = await trustedStore.loadSkill(skillId);
+      assert.ok(doc, "trusted repo skill must be readable");
+      assert.ok(doc!.body.includes("Repo step"));
+      const trustedIndex = await trustedStore.loadIndex();
+      assert.ok(trustedIndex.some((skill) => skill.skillId === skillId), "trusted repo skill must be listed");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
