@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { MemoryConfig, MemoryOverflowStrategy, ReviewTransport, SessionSearchVariant, ThinkingLevel } from "./types.js";
+import type { MemoryConfig, MemoryOverflowStrategy, ProjectSkillsLocation, ReviewTransport, SessionSearchVariant, ThinkingLevel } from "./types.js";
 import {
   DEFAULT_MEMORY_CHAR_LIMIT,
   DEFAULT_USER_CHAR_LIMIT,
@@ -26,6 +26,7 @@ import { AGENT_ROOT, normalizeConfiguredMemoryDir, normalizeProjectsMemoryDir } 
 const MEMORY_OVERFLOW_STRATEGIES: readonly MemoryOverflowStrategy[] = ["auto-consolidate", "reject", "fifo-evict"];
 const SESSION_SEARCH_VARIANTS: readonly SessionSearchVariant[] = ["legacy", "anchors"];
 const REVIEW_TRANSPORTS: readonly ReviewTransport[] = ["direct", "subprocess"];
+const PROJECT_SKILLS_LOCATIONS: readonly ProjectSkillsLocation[] = ["home", "repo"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** Path separators that cannot appear in a first-level directory name. */
@@ -67,6 +68,10 @@ function sanitizeSessionIndexExclude(value: string[]): string[] {
 
 function isReviewTransport(value: unknown): value is ReviewTransport {
   return typeof value === "string" && REVIEW_TRANSPORTS.includes(value as ReviewTransport);
+}
+
+function isProjectSkillsLocation(value: unknown): value is ProjectSkillsLocation {
+  return typeof value === "string" && PROJECT_SKILLS_LOCATIONS.includes(value as ProjectSkillsLocation);
 }
 
 function isMemoryOverflowStrategy(value: unknown): value is MemoryOverflowStrategy {
@@ -113,6 +118,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   nudgeToolCalls: DEFAULT_NUDGE_TOOL_CALLS,
   standingInstructionsEnabled: true,
   skillsEnabled: true,
+  projectSkillsLocation: "home",
   projectsMemoryDir: DEFAULT_PROJECTS_MEMORY_DIR,
   sessionSearch: { variant: "legacy" },
   quickCheckOnOpen: true,
@@ -226,6 +232,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       if (isStringArray(customTypes)) {
         config.userMessageCustomTypes = [...new Set(customTypes.filter(type => type.trim().length > 0))].sort();
       }
+      if (isProjectSkillsLocation(parsed.projectSkillsLocation)) config.projectSkillsLocation = parsed.projectSkillsLocation;
       if (isStringArray(parsed.sessionIndexExclude)) {
         config.sessionIndexExclude = sanitizeSessionIndexExclude(parsed.sessionIndexExclude);
       }

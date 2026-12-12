@@ -25,6 +25,7 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ProjectSkillsLocation } from "./types.js";
 import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.js";
@@ -62,13 +63,68 @@ import { isDatabaseMigrationPending } from "./extension-root-migration.js";
 import { measureLifecycle, measureLifecycleSync } from "./lifecycle-timing.js";
 import { createMemoryInitializer, withMemoryInitialization, type EnsureMemoryReady } from "./memory-initialization.js";
 
+/**
+ * Whether Pi has trusted the current project.
+ *
+ * The probe exists on every supported SDK (`ExtensionContext.isProjectTrusted`),
+ * so a missing one is treated as *untrusted*: a trust check must not fail open.
+ */
+function isProjectTrusted(ctx: unknown): boolean {
+  const probe = (ctx as { isProjectTrusted?: unknown } | undefined)?.isProjectTrusted;
+  return typeof probe === "function" ? Boolean((probe as () => boolean).call(ctx)) : false;
+}
+
+/**
+ * Resolve the project skill roots and the paths this extension contributes to Pi.
+ *
+ * In "repo" mode the write root is `<worktreeTop>/.agents/skills` — a location
+ * Pi discovers by itself from the cwd and its ancestors up to the git root, and
+ * that makes Pi ask for trust from any subfolder. Because Pi owns discovery and
+ * trust for that directory, this function contributes nothing for it: an
+ * untrusted project must not see repository skills through us, and Pi's own
+ * discovery already handles the trusted case.
+ *
+ * `trusted` is `ctx.isProjectTrusted()`. It gates the repo root for both writes
+ * and reads: while the project is untrusted the store neither writes nor scans
+ * that root, so repository skills cannot reach the model through `skill_manage`
+ * view/list or `/skills` either. What is *contributed* to Pi never depends on
+ * trust — that is Pi's call, not ours.
+ */
 export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
   cwd?: string,
+  location: ProjectSkillsLocation = "home",
+  trusted = false,
 ): { skillPaths: string[] } {
   const detected = detectProjectSkills(projectsMemoryDir, cwd);
-  skillStore.setProjectContext(detected.name, detected.skillsDir);
+
+  // Ordered project roots: the write root first (its copy wins on a same-slug
+  // conflict), then any read-only fallbacks. In "repo" mode new project skills
+  // land in `<worktreeTop>/.agents/skills` (committable/team-shared) while the
+  // home store stays readable so skills written before the switch keep working.
+  const repoSkillsDir = location === "repo" ? detected.repoSkillsDir : null;
+  const projectRoots: string[] = [];
+  if (repoSkillsDir) projectRoots.push(repoSkillsDir);
+  if (detected.skillsDir) projectRoots.push(detected.skillsDir);
+  const writeDir = projectRoots[0] ?? null;
+  const readDirs = projectRoots.slice(1);
+
+  // Name the roots in skill-store conflict messages so a repo copy is
+  // distinguishable from a home-store copy of the same slug.
+  const rootLabels: Record<string, string> = {};
+  if (repoSkillsDir) rootLabels[path.resolve(repoSkillsDir)] = "the repo's .agents/skills root";
+  if (detected.skillsDir) rootLabels[path.resolve(detected.skillsDir)] = "the home projects-memory store";
+
+  skillStore.setProjectContext(detected.name, writeDir, readDirs, {
+    rootLabels,
+    // Created on first create instead of at session start: an empty
+    // `.agents/skills` only makes Pi ask to trust a project with nothing in it.
+    createWriteRootOnStart: !repoSkillsDir,
+    repoWriteRoot: repoSkillsDir && detected.worktreeTop
+      ? { boundary: detected.worktreeTop, trusted }
+      : null,
+  });
 
   // Pi auto-discovers its own `~/.pi/agent/skills/`, but this extension keeps
   // its generated skills in a directory of its own so users can audit, wipe, or
@@ -83,9 +139,16 @@ export function registerProjectSkillDiscoveryHandler(
   pi: Pick<ExtensionAPI, "on">,
   skillStore: SkillStore,
   projectsMemoryDir: string | undefined,
+  location: ProjectSkillsLocation = "home",
 ): void {
-  pi.on("resources_discover", async (event, _ctx) => {
-    return resolveProjectSkillDiscovery(skillStore, projectsMemoryDir, (event as { cwd?: string }).cwd);
+  pi.on("resources_discover", async (event, ctx) => {
+    return resolveProjectSkillDiscovery(
+      skillStore,
+      projectsMemoryDir,
+      (event as { cwd?: string }).cwd,
+      location,
+      isProjectTrusted(ctx),
+    );
   });
 }
 
@@ -140,8 +203,8 @@ export default function (pi: ExtensionAPI) {
   });
   const sessionsDir = path.join(agentRoot, "sessions");
 
-  const refreshSkillProjectContext = (cwd?: string) => {
-    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd);
+  const refreshSkillProjectContext = (cwd?: string, trusted = true) => {
+    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd, config.projectSkillsLocation, trusted);
     return {
       name: skillStore.getProjectName(),
       skillsDir: skillStore.getProjectSkillsDir(),
@@ -298,14 +361,14 @@ export default function (pi: ExtensionAPI) {
     // Pinned directives must not depend on migration/SQLite being healthy.
     if (standingStore) await standingStore.load();
     if (!lazy) await ensureMemoryReady(ctx);
-    refreshSkillProjectContext(ctx.cwd);
+    refreshSkillProjectContext(ctx.cwd, isProjectTrusted(ctx));
     if (config.skillsEnabled) {
       await skillStore.migrateLegacySkills();
       await skillStore.ensureDiscoveredRoots();
     }
   });
 
-  if (config.skillsEnabled) registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  if (config.skillsEnabled) registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir, config.projectSkillsLocation);
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {
