@@ -135,7 +135,7 @@ dsh web
 ```
 
 If pnpm requests build approval, run `dsh plugin --profile web approve-builds`,
-approve `better-sqlite3` and `esbuild` when listed, then restart `dsh web`.
+approve `esbuild` when listed, then restart `dsh web`.
 
 In one conversation, ask:
 
@@ -150,22 +150,9 @@ The package manages its own memory files and SQLite store under
 `$DSH_HOME/pi2dsh/agent/` (with the default DSH home when `DSH_HOME` is unset).
 For the headless CLI, install into `--profile headless` instead of `web`.
 
-### Homebrew / Node ABI mismatches
+### SQLite runtime
 
-`better-sqlite3` is a native addon. If Pi is installed via Homebrew and the extension was compiled for a different Node ABI, session search may warn:
-
-```text
-was compiled against a different Node.js version using NODE_MODULE_VERSION ...
-```
-
-The extension attempts one automatic `npm rebuild better-sqlite3` against the Node that is running Pi. If that still fails:
-
-```bash
-cd ~/.pi/agent/npm/node_modules/better-sqlite3
-npm rebuild better-sqlite3
-```
-
-Or install Pi with npm so the host runtime and extension install share one Node toolchain.
+The SQLite store uses the runtime's built-in `node:sqlite` module, so there is no native addon to install or rebuild: it works with `npm install --ignore-scripts`, with Homebrew Node, and under Bun. It needs Node 22.19 or newer; under Bun it is tested on 1.4.5. Node 22 marks `node:sqlite` as experimental; the extension hides that one warning.
 
 ## Two-Tier Memory Architecture
 

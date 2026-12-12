@@ -4,6 +4,9 @@
   "description": "🧠 Persistent memory + 🔍 session search + 🛡️ secret scanning for Pi. Token-aware policy-only memory by default, SQLite FTS5 search, auto-consolidation, procedural skills. 732 tests. Ported from Hermes agent.",
   "type": "module",
   "main": "src/index.ts",
+  "imports": {
+    "#sqlite": "./src/store/sqlite/index.ts"
+  },
   "files": [
     "src",
     "scripts",
@@ -47,6 +50,9 @@
     "type": "git",
     "url": "git+https://github.com/chandra447/pi-hermes-memory.git"
   },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.80.6",
     "@earendil-works/pi-coding-agent": ">=0.80.6",
@@ -56,13 +62,11 @@
     "@earendil-works/pi-ai": "^0.80.2",
     "@earendil-works/pi-coding-agent": "^0.80.2",
     "@earendil-works/pi-tui": "^0.80.2",
-    "@types/better-sqlite3": "^7.6.13",
     "tsx": "^4.21.0",
     "typebox": "^1.1.33",
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "better-sqlite3": "^13.0.3",
     "strip-ansi": "7.2.0"
   }
 }
