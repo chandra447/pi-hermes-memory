@@ -40,7 +40,12 @@ import type { EnsureMemoryReady } from "../memory-initialization.js";
 import { measureLifecycle } from "../lifecycle-timing.js";
 import { collectMessageParts } from "./message-parts.js";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
-import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
+import {
+  allowsSubprocessFallback,
+  reportSkippedSubprocessFallback,
+  runDirectMemoryCompletion,
+  usesDirectTransport,
+} from "./review-memory-ops.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
 
 /** Do not spawn pi -p when leftover time is below this, floored by the budget itself. */
@@ -194,6 +199,7 @@ export function setupSessionFlush(
       const budget = linkBudget(signal, timeoutMs);
       try {
         if (usesDirectTransport(config)) {
+          let directFailure: string | undefined;
           try {
             const directResult = await runDirect(
               ctx,
@@ -214,8 +220,17 @@ export function setupSessionFlush(
               activeProjectName,
             );
             if (directResult.ok) return;
-          } catch {
+            directFailure = [directResult.fallbackReason, directResult.error].filter(Boolean).join(": ");
+          } catch (error) {
+            directFailure = error instanceof Error ? error.message : String(error);
             // Fall through with leftover, not a copied ceiling.
+          }
+          if (!allowsSubprocessFallback(config)) {
+            if (!signal?.aborted) {
+              reportSkippedSubprocessFallback(`${kind} flush`, directFailure);
+              notifyCompactFailure(ctx, kind, `direct completion failed: ${directFailure || "no reason reported"}`);
+            }
+            return;
           }
         }
 

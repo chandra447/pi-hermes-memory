@@ -52,7 +52,8 @@ import { registerStandingPinCommand } from "./handlers/standing-pin.js";
 import { isMemoryChildProcess } from "./handlers/pi-child-process.js";
 import { StandingInstructions } from "./store/standing-instructions.js";
 import { STANDING_FILE } from "./constants.js";
-import { loadConfig } from "./config.js";
+import { applyConfigOverrides, loadConfig } from "./config.js";
+import type { MemoryConfig, MemoryModelResolver } from "./types.js";
 import { shouldWarnAutoConsolidationFailure } from "./auto-consolidation-warning.js";
 import { detectProject, detectProjectSkills } from "./project.js";
 import { buildPromptContext } from "./prompt-context.js";
@@ -89,8 +90,29 @@ export function registerProjectSkillDiscoveryHandler(
   });
 }
 
-export default function (pi: ExtensionAPI) {
-  const config = loadConfig();
+export type { MemoryConfig, MemoryModelReference, MemoryModelResolver } from "./types.js";
+
+/** Second factory argument for hosts that load this extension themselves.
+ * Pi passes only `pi`, so a plain `pi install` is unaffected. */
+export interface HermesMemoryOptions {
+  /** Laid over hermes-memory-config.json; `undefined` values are ignored. */
+  config?: Partial<Omit<MemoryConfig, "memoryModel">>;
+  /** Model for hermes' own completions; see MemoryConfig.memoryModel. */
+  model?: MemoryModelResolver;
+  /** Retry a failed direct completion in a `pi -p` child. Default: true */
+  subprocessFallback?: boolean;
+}
+
+export function resolveFactoryConfig(base: MemoryConfig, options: HermesMemoryOptions): MemoryConfig {
+  return applyConfigOverrides(base, {
+    ...options.config,
+    memoryModel: options.model,
+    subprocessFallback: options.subprocessFallback ?? options.config?.subprocessFallback,
+  });
+}
+
+export default function (pi: ExtensionAPI, options: HermesMemoryOptions = {}) {
+  const config = resolveFactoryConfig(loadConfig(), options);
   const lazy = config.lazyInitialization === true && config.memoryMode === "policy-only";
   let sessionContext: ExtensionContext | undefined;
 
@@ -370,7 +392,10 @@ export default function (pi: ExtensionAPI) {
       config.consolidationTimeoutMs,
       toolTarget,
       config,
-      null,
+      // The latest session ctx lets the over-capacity path use the direct
+      // transport too; a stale one throws inside the direct attempt, which
+      // then falls back like any other direct failure.
+      sessionContext ?? null,
       dbManager,
       toolTarget === "project" ? projectNameRef() : null,
     );

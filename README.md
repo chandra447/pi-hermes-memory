@@ -576,6 +576,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `reviewRecentMessages` | `0` | Recent messages included in background review (`0` = all) |
 | `reviewEnabled` | `true` | Enable/disable background learning loop |
 | `reviewTransport` | `direct` | LLM transport for background review, session flush, correction save, and manual consolidation: `direct` uses in-process `completeSimple()` with subprocess fallback; `subprocess` forces legacy `pi -p` only |
+| `subprocessFallback` | `true` | Retry a failed direct completion in a `pi -p` child. With `false`, a failed review, flush, correction save, or consolidation is skipped and logged with the direct failure reason; consolidation reports the failure to the memory write that triggered it. Does not affect `reviewTransport: "subprocess"` |
 | `memoryOverflowStrategy` | `auto-consolidate` | Legacy-inject behavior when a Markdown memory file reaches its character limit: `auto-consolidate` runs the existing consolidation flow; `reject` returns an error; `fifo-evict` rotates older entries in file order until the new entry fits |
 | `autoConsolidate` | `true` | Legacy alias for `memoryOverflowStrategy` when `memoryOverflowStrategy` is not set (`true` = `auto-consolidate`, `false` = `reject`) |
 | `consolidationTimeoutMs` | `180000` | Maximum time in milliseconds for a consolidation run (auto and `/memory-consolidate` alike). Also bounds the TOTAL time of a chunked consolidation trigger, so a trigger never blocks longer than the single call it replaced. Configured values are used verbatim; a consolidation pays child-process boot plus a full LLM turn, so values below the default are frequently killed mid-run and log a warning at startup |
@@ -643,6 +644,41 @@ Important boundaries:
   deferred data-loading cost; this is not a guarantee of faster searches.
 
 The default remains `false`, so existing installations keep eager initialization.
+
+### Embedding in another extension
+
+An extension that loads this one itself can pass a second argument to the
+factory. Pi passes only `pi`, so a regular install is unaffected.
+
+```ts
+import hermesMemory, { type HermesMemoryOptions } from "pi-hermes-memory";
+
+const options: HermesMemoryOptions = {
+  // Laid over hermes-memory-config.json; undefined values are ignored.
+  config: { correctionDetection: false },
+  // Called before every direct completion. Return a Model, a "provider/id"
+  // reference from the model registry, or undefined to skip the completion.
+  model: async (signal) => resolveMemoryModel(signal),
+  subprocessFallback: false,
+};
+
+export default function (pi: ExtensionAPI) {
+  hermesMemory(pi, options);
+}
+```
+
+When `model` is set it replaces `llmModelOverride` and `llmFallbackModels` on
+the direct transport, and thinking defaults to `off` unless
+`llmThinkingOverride` is set. If the function returns `undefined`, throws, or
+does not settle within 10 seconds, the completion is skipped with
+`no_model`; it never falls back to the session model. The `pi -p` child does
+not see `model`, so pair it with `subprocessFallback: false` unless the child
+can resolve the same model through `llmModelOverride` and
+`childExtensionPaths`.
+
+Automatic consolidation on overflow uses the latest session context for the
+direct transport, so it keeps working with `subprocessFallback: false` once a
+session has started.
 
 ## Diagnosing lifecycle latency
 

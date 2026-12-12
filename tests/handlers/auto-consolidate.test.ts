@@ -700,6 +700,50 @@ it("returns { consolidated: false } when pi.exec throws", async () => {
       assert.strictEqual(directCalls.length, 0, "direct path must be skipped without directCtx");
       assert.strictEqual(execCalls.length, 1, "subprocess-only path must still consolidate");
     });
+
+    it("reports a failed direct consolidation instead of spawning a child when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const result = await triggerConsolidation(
+        pi,
+        mockStore,
+        "memory",
+        undefined,
+        60000,
+        "memory",
+        { ...directTransportLlmConfig, subprocessFallback: false },
+        createDirectCtx(),
+        null,
+        null,
+        makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason: "no_model", error: "not signed in" }),
+      );
+
+      assert.strictEqual(result.consolidated, false);
+      assert.match(result.error ?? "", /no_model: not signed in; subprocessFallback is off/);
+      assert.strictEqual(directCalls.length, 1);
+      assert.strictEqual(execCalls.length, 0);
+    });
+
+    it("does not spawn a child without directCtx when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const result = await triggerConsolidation(
+        pi,
+        mockStore,
+        "memory",
+        undefined,
+        60000,
+        "memory",
+        { ...directTransportLlmConfig, subprocessFallback: false },
+        null,
+        null,
+        null,
+        makeDirectDeps({ ok: true, appliedCount: 3 }),
+      );
+
+      assert.strictEqual(result.consolidated, false);
+      assert.match(result.error ?? "", /no session context/);
+      assert.strictEqual(directCalls.length, 0);
+      assert.strictEqual(execCalls.length, 0);
+    });
   });
 });
 

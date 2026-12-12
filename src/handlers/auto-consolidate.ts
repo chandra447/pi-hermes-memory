@@ -5,10 +5,10 @@
  * Default transport: in-process direct completion (same mechanism as
  * background review — see review-memory-ops.ts), used only when a caller
  * supplies model/modelRegistry access (the manual `/memory-consolidate`
- * command has it; the automatic over-capacity consolidator registered on
- * MemoryStore does not, since MemoryStore itself has no extension-runtime
- * access, so that path stays subprocess-only). Falls back to a `pi -p`
- * subprocess when direct mode is unavailable, declines, or fails.
+ * command passes its ctx; the automatic over-capacity consolidator passes the
+ * latest session ctx, and has none before the first session starts). Falls
+ * back to a `pi -p` subprocess when direct mode is unavailable, declines, or
+ * fails, unless `subprocessFallback` is off.
  *
  * The subprocess child process modifies files on disk, so the parent MUST
  * reload from disk after a subprocess-based consolidation completes.
@@ -34,14 +34,20 @@ import {
 import type { ConsolidationResult, MemoryConfig } from "../types.js";
 import { AGENT_ROOT } from "../paths.js";
 import { cleanChildStderr, execChildPrompt } from "./pi-child-process.js";
-import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext } from "./review-memory-ops.js";
+import {
+  allowsSubprocessFallback,
+  reportSkippedSubprocessFallback,
+  runDirectMemoryCompletion,
+  usesDirectTransport,
+  type DirectReviewContext,
+} from "./review-memory-ops.js";
 import { AtomicLockCoordinator } from "../store/atomic-lock-coordinator.js";
 
 type MemoryTarget = "memory" | "user" | "failure";
 type ToolMemoryTarget = MemoryTarget | "project";
 type ConsolidationLlmConfig = Pick<
   MemoryConfig,
-  "llmModelOverride" | "llmThinkingOverride" | "reviewTransport"
+  "llmModelOverride" | "llmThinkingOverride" | "reviewTransport" | "memoryModel" | "subprocessFallback"
   | "consolidationChunking" | "consolidationChunkChars" | "consolidationUsageSignals"
 >;
 
@@ -336,6 +342,7 @@ export async function triggerConsolidation(
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
   const usageSignals = loadUsageSignals(dbManager, llmConfig, target, toolTarget, projectName);
 
+  let directFailure: string | undefined = directCtx ? undefined : "no session context for a direct completion";
   if (directCtx && usesDirectTransport(llmConfig)) {
     try {
       const directEntriesHeader = `--- Current ${labelForTarget(target, toolTarget)} Entries (target: '${toolTarget}') ---`;
@@ -375,7 +382,8 @@ export async function triggerConsolidation(
       // must actually shrink — but this case reports instead of acquiring
       // the consolidation lock and spawning the child.
       if (directResult.ok && directResult.fallbackReason === "empty_response") {
-        const modelRef = directCtx.model?.provider
+        // With a host memoryModel the session model was not the one called.
+        const modelRef = !llmConfig.memoryModel && directCtx.model?.provider
           ? `${directCtx.model.provider}/${directCtx.model.id}`
           : "model";
         return {
@@ -383,9 +391,21 @@ export async function triggerConsolidation(
           error: `${modelRef} returned an empty completion; no consolidation attempted`,
         };
       }
-    } catch {
+      directFailure = directResult.ok
+        ? "the completion freed no space"
+        : [directResult.fallbackReason, directResult.error].filter(Boolean).join(": ");
+    } catch (err) {
+      directFailure = err instanceof Error ? err.message : String(err);
       // Fall through to subprocess below.
     }
+  }
+
+  if (usesDirectTransport(llmConfig) && !allowsSubprocessFallback(llmConfig)) {
+    if (!signal?.aborted) reportSkippedSubprocessFallback(`consolidation of '${toolTarget}'`, directFailure);
+    return {
+      consolidated: false,
+      error: `Consolidation failed: ${directFailure || "direct completion failed"}; subprocessFallback is off`,
+    };
   }
 
     const chunkChars = chunkCharsFor(llmConfig);
