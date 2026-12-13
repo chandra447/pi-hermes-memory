@@ -40,6 +40,8 @@ export interface MemoryConfig {
   reviewEnabled: boolean;
   /** How background review invokes the LLM. Default: direct */
   reviewTransport?: ReviewTransport;
+  /** Optional guidance for background review, session flush, and correction saves (not consolidation). */
+  reviewCustomInstructions?: string;
   /** Flush memories before compaction. Default: true */
   flushOnCompact: boolean;
   /** Flush memories on session shutdown. Default: true */

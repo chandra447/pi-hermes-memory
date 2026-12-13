@@ -213,12 +213,13 @@ export function setupCorrectionDetector(
       );
 
       let savedViaLlm = false;
+      const guidance = buildMemoryTargetRoutingGuidance(activeProjectStore !== null, config.reviewCustomInstructions);
 
       const runSubprocessCorrection = async (): Promise<void> => {
         const subprocessPrompt = [
           CORRECTION_SAVE_PROMPT,
           "",
-          buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+          guidance,
           "",
           ...promptBody,
         ].join("\n");
@@ -245,7 +246,7 @@ export function setupCorrectionDetector(
               systemPrompt: [
                 DIRECT_CORRECTION_SYSTEM_PROMPT,
                 "",
-                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+                guidance,
               ].join("\n"),
               userPrompt: promptBody.join("\n"),
               config,

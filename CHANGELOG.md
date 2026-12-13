@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Set `reviewCustomInstructions` to guide background review, session flush, and correction saves on both transports ([#229](https://github.com/chandra447/pi-hermes-memory/issues/229)).
+
 ## [0.13.0] - 2026-12-12
 
 ### Added

@@ -429,6 +429,18 @@ Set `reviewTransport` in config only when you need to override this:
 | `direct` (default) | Try in-process `completeSimple()` first; fall back to subprocess on failure |
 | `subprocess` | Always use `pi -p` subprocess for every LLM-driven memory operation (pre-PR #92 behavior) |
 
+### Custom memory instructions
+
+Set `reviewCustomInstructions` in `~/.pi/agent/hermes-memory-config.json` to tell the background writer how to phrase and select memories. For example, if you keep detailed notes in a wiki:
+
+```json
+{
+  "reviewCustomInstructions": "Keep entries to one line. Reuse existing [[wiki links]] and update related entries rather than adding duplicates."
+}
+```
+
+Both transports append this guidance after the target routing rules for review, flush, and correction saves. It does not grant access to your wiki or change the main agent's prompt or consolidation. Use plain prose: after trimming, values over 2,000 characters or containing non-empty JSON `operations` arrays are ignored with a warning.
+
 ### Skill Auto-Extraction
 
 After a complex task (8+ tool calls using 2+ different tools in a single turn), the extension automatically asks the agent:
@@ -576,6 +588,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `reviewRecentMessages` | `0` | Recent messages included in background review (`0` = all) |
 | `reviewEnabled` | `true` | Enable/disable background learning loop |
 | `reviewTransport` | `direct` | LLM transport for background review, session flush, correction save, and manual consolidation: `direct` uses in-process `completeSimple()` with subprocess fallback; `subprocess` forces legacy `pi -p` only |
+| `reviewCustomInstructions` | unset | Optional [custom memory instructions](#custom-memory-instructions) for review, flush, and correction saves |
 | `memoryOverflowStrategy` | `auto-consolidate` | Legacy-inject behavior when a Markdown memory file reaches its character limit: `auto-consolidate` runs the existing consolidation flow; `reject` returns an error; `fifo-evict` rotates older entries in file order until the new entry fits |
 | `autoConsolidate` | `true` | Legacy alias for `memoryOverflowStrategy` when `memoryOverflowStrategy` is not set (`true` = `auto-consolidate`, `false` = `reject`) |
 | `consolidationTimeoutMs` | `180000` | Maximum time in milliseconds for a consolidation run (auto and `/memory-consolidate` alike). Also bounds the TOTAL time of a chunked consolidation trigger, so a trigger never blocks longer than the single call it replaced. Configured values are used verbatim; a consolidation pays child-process boot plus a full LLM turn, so values below the default are frequently killed mid-run and log a warning at startup |

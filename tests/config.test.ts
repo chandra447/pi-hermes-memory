@@ -25,6 +25,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.reviewRecentMessages, 0);
     assert.strictEqual(config.reviewEnabled, true);
     assert.strictEqual(config.reviewTransport, "direct");
+    assert.strictEqual(config.reviewCustomInstructions, undefined);
     assert.strictEqual(config.flushOnCompact, true);
     assert.strictEqual(config.flushOnShutdown, true);
     assert.strictEqual(config.flushMinTurns, 6);
@@ -485,6 +486,34 @@ describe("loadConfig", () => {
       fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ sessionSearch: { variant } }));
       const config = loadConfig(TEST_CONFIG_PATH);
       assert.deepStrictEqual(config.sessionSearch, { variant });
+    }
+  });
+
+  it("trims reviewCustomInstructions and ignores blank or non-string values", () => {
+    for (const value of [null, false, 42, ["text"], " \n  "]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCustomInstructions: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCustomInstructions, undefined);
+    }
+
+    const instructions = "Prefer [[links]].\nKeep entries short.";
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCustomInstructions: `  ${instructions}  ` }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCustomInstructions, instructions);
+  });
+
+  it("rejects oversized instructions and operation examples (#197) without logging their content", (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    const limit = "x".repeat(2000);
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCustomInstructions: limit }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCustomInstructions, limit);
+
+    for (const value of [limit + "x", 'Example: {"operations": [ {"action":"add","target":"memory","content":"example"} ]}']) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCustomInstructions: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCustomInstructions, undefined);
+    }
+    assert.strictEqual(warn.mock.callCount(), 2);
+    for (const call of warn.mock.calls) {
+      assert.match(String(call.arguments[0]), /reviewCustomInstructions/);
+      assert.doesNotMatch(String(call.arguments[0]), /example|xxx/);
     }
   });
 

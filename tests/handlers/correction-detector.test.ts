@@ -238,7 +238,11 @@ describe("setupCorrectionDetector handler", () => {
         handlers[event].push(handler);
       },
       exec: async (...args: any[]) => {
-        execCalls.push(args);
+        // Capture the prompt before the child runner removes its temporary file.
+        const childArgs = [...args[1]];
+        const reference = childArgs.at(-1);
+        if (reference?.startsWith("@")) childArgs[childArgs.length - 1] = fs.readFileSync(reference.slice(1), "utf8");
+        execCalls.push([args[0], childArgs, args[2]]);
         return ret;
       },
       registerTool: () => {},
@@ -619,14 +623,15 @@ describe("setupCorrectionDetector handler", () => {
       );
     });
 
-    it("falls back to subprocess when direct returns ok false", async () => {
+    it("preserves custom instructions when direct correction falls back to subprocess", async () => {
+      const reviewCustomInstructions = "Prefer one-line [[wiki]] links.";
       const pi = createMockPi();
       const { store } = storeWithFailureTracking();
       setupCorrectionDetector(
         pi,
         store as unknown as MemoryStore,
         null,
-        directTransportConfig,
+        { ...directTransportConfig, reviewCustomInstructions },
         null,
         null,
         makeDirectDeps({ ok: false, appliedCount: 0 }),
@@ -637,6 +642,11 @@ describe("setupCorrectionDetector handler", () => {
 
       assert.strictEqual(directCalls.length, 1);
       assert.ok(execCalls.length >= 1, "failed direct result must fall back to subprocess");
+
+      const { systemPrompt, userPrompt } = directCalls[0][3] as { systemPrompt: string; userPrompt: string };
+      assert.ok(systemPrompt.endsWith(reviewCustomInstructions));
+      assert.ok(!userPrompt.includes(reviewCustomInstructions));
+      assert.ok(logicalChildArgs(execCalls[0]).at(-1)!.includes(reviewCustomInstructions));
     });
 
     it("falls back to subprocess when direct throws without propagating", async () => {

@@ -668,8 +668,9 @@ describe("direct transport", () => {
     assert.match(options.userPrompt, /--- Current Project Memory ---/);
   });
 
-  it("falls back to subprocess with flush message shape when direct returns ok false", async () => {
-    const config = defaultConfig({ reviewTransport: "direct" });
+  it("preserves the flush message and custom instructions on subprocess fallback", async () => {
+    const reviewCustomInstructions = "Prefer one-line [[wiki]] links.";
+    const config = defaultConfig({ reviewTransport: "direct", reviewCustomInstructions });
     setupSessionFlush(
       mockPi.pi,
       mockStore,
@@ -691,6 +692,11 @@ describe("direct transport", () => {
     assert.ok(message.includes("--- Conversation ---"));
     assert.ok(message.includes("[USER]"));
     assert.ok(message.includes("msg 0"));
+
+    const { systemPrompt, userPrompt } = directCalls[0][3] as { systemPrompt: string; userPrompt: string };
+    assert.ok(systemPrompt.endsWith(reviewCustomInstructions));
+    assert.ok(!userPrompt.includes(reviewCustomInstructions));
+    assert.ok(message.includes(reviewCustomInstructions));
   });
 
   it("falls back to subprocess when direct throws without propagating on compact", async () => {

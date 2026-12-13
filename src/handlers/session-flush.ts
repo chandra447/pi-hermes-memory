@@ -190,6 +190,7 @@ export function setupSessionFlush(
       if (timeoutMs <= 0) return; // explicit disable or degenerate config: silent
 
       const started = now();
+      const guidance = buildMemoryTargetRoutingGuidance(activeProjectStore !== null, config.reviewCustomInstructions);
 
       const budget = linkBudget(signal, timeoutMs);
       try {
@@ -203,7 +204,7 @@ export function setupSessionFlush(
                 systemPrompt: [
                   DIRECT_FLUSH_SYSTEM_PROMPT,
                   "",
-                  buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+                  guidance,
                 ].join("\n"),
                 userPrompt: buildDirectFlushUserPrompt(store, activeProjectStore, parts),
                 config,
@@ -237,7 +238,7 @@ export function setupSessionFlush(
         const flushMessage = [
           FLUSH_PROMPT,
           "",
-          buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+          guidance,
           "",
           "--- Conversation ---",
           parts.join("\n\n"),
