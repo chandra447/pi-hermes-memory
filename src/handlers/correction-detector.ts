@@ -240,6 +240,7 @@ export function setupCorrectionDetector(
       };
 
       let handledDirect = false;
+      let directAborted = false;
       let directFailure: string | undefined;
       if (usesDirectTransport(config)) {
         try {
@@ -265,9 +266,11 @@ export function setupCorrectionDetector(
             savedViaLlm = directResult.appliedCount > 0;
             handledDirect = true;
           } else {
+            directAborted = directResult.fallbackReason === "aborted";
             directFailure = [directResult.fallbackReason, directResult.error].filter(Boolean).join(": ");
           }
         } catch (error) {
+          directAborted = Boolean(ctx.signal?.aborted);
           directFailure = error instanceof Error ? error.message : String(error);
           // Fall through to subprocess below.
         }
@@ -275,7 +278,8 @@ export function setupCorrectionDetector(
 
       if (!handledDirect) {
         if (usesDirectTransport(config) && !allowsSubprocessFallback(config)) {
-          reportSkippedSubprocessFallback("correction save", directFailure);
+          // A cancelled save is not a failure worth reporting, as in background review.
+          if (!directAborted) reportSkippedSubprocessFallback("correction save", directFailure);
         } else {
           await runSubprocessCorrection();
         }

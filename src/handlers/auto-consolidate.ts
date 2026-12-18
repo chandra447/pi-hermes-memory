@@ -335,8 +335,12 @@ export async function triggerConsolidation(
   directCtx: DirectReviewContext | null = null,
   dbManager: DatabaseManager | null = null,
   projectName?: string | null,
-  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion; now?: () => number } = {},
 ): Promise<ConsolidationResult> {
+  const now = deps.now ?? Date.now;
+  // One budget for the whole trigger: the direct attempt, the lock wait and
+  // the subprocess fallback (single-shot or chunked) all draw from it.
+  const deadline = now() + timeoutMs;
   const entries = entriesForTarget(store, target);
   const currentContent = entries.join(ENTRY_DELIMITER);
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
@@ -361,7 +365,7 @@ export async function triggerConsolidation(
             `Only emit operations with "target": "${toolTarget}".`,
           ].join("\n"),
           config: llmConfig,
-          timeoutMs,
+          timeoutMs: Math.max(0, deadline - now()),
           signal,
           requireAtomicShrink: true,
           expectedTarget: toolTarget,
@@ -405,6 +409,18 @@ export async function triggerConsolidation(
     return {
       consolidated: false,
       error: `Consolidation failed: ${directFailure || "direct completion failed"}; subprocessFallback is off`,
+    };
+  }
+
+  // The fallback gets only what the direct attempt left. Below the floor a
+  // child cannot boot and merge anything, so report instead of spawning one.
+  // A configured budget under MIN_ROUND_MS is its own floor, as before.
+  if (deadline - now() < Math.min(MIN_ROUND_MS, timeoutMs)) {
+    return {
+      consolidated: false,
+      error: `Consolidation time budget (${timeoutMs}ms) was spent by the direct attempt`
+        + `${directFailure ? ` (${directFailure})` : ""}; no subprocess fallback started.`
+        + " Retrigger consolidation or raise consolidationTimeoutMs.",
     };
   }
 
@@ -455,15 +471,17 @@ export async function triggerConsolidation(
         // one additive prompt section, and only once tracking data exists).
         // When an oversized store times out, the error below names the remedy
         // keys so the failure teaches the fix.
+        const childTimeoutMs = Math.max(1, deadline - now());
         const result = await execChildPrompt(pi, buildConsolidationPrompt(target, toolTarget, promptEntries, false, usageSignals), llmConfig, {
           signal,
-          timeoutMs,
+          timeoutMs: childTimeoutMs,
           retryWithoutOverrides: true,
         }) as { code: number; stdout?: string; stderr?: string; killed?: boolean };
 
         if (result.code === 0) {
           return { consolidated: true };
         }
+        // Name the configured budget: it is the knob the message tells users to raise.
         let error = describeConsolidationFailure(result, timeoutMs);
         const terminated = result.killed || result.code === 124 || result.code === 143;
         if (terminated && promptEntries.join(ENTRY_DELIMITER).length > chunkChars) {
@@ -480,12 +498,11 @@ export async function triggerConsolidation(
         return { consolidated: true, rounds: 0 };
       }
 
-      const deadline = Date.now() + timeoutMs;
-
       // Chunked path — the store exceeds one child run's prompt budget, and a
       // single whole-store LLM merge is what produced the observed "subprocess
       // terminated (likely timeout)" failures at cap scale. Rounds share the
-      // overall budget (deadline): each consolidates a slice, then reloads from
+      // overall budget (the trigger's deadline, minus whatever the direct
+      // attempt and the lock wait used): each consolidates a slice, then reloads from
       // disk (the child modified files) and re-evaluates. A store that fits one
       // prompt runs a single UNSCOPED decisive round — the legacy single-shot
       // call, same prompt, same timeout, one invocation. Resume needs no
@@ -503,7 +520,7 @@ export async function triggerConsolidation(
           notes.push("aborted between consolidation rounds");
           break;
         }
-        const remaining = deadline - Date.now();
+        const remaining = deadline - now();
         if (remaining < MIN_ROUND_MS) {
           notes.push(`consolidation time budget (${timeoutMs}ms) exhausted; retrigger consolidation to continue from current state`);
           break;

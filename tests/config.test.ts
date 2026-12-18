@@ -682,4 +682,47 @@ describe("applyConfigOverrides", () => {
     const byAlias = applyConfigOverrides(base, { autoConsolidate: false });
     assert.strictEqual(byAlias.memoryOverflowStrategy, "reject");
   });
+
+  it("normalises memory paths the same way the config file does", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+
+    const home = applyConfigOverrides(base, { memoryDir: "~/hermes-memory" });
+    assert.strictEqual(home.memoryDir, path.join(os.homedir(), "hermes-memory"));
+
+    const relative = applyConfigOverrides(base, { memoryDir: "custom-memory-root" });
+    assert.strictEqual(relative.memoryDir, path.join(AGENT_ROOT, "custom-memory-root"));
+
+    const projects = applyConfigOverrides(base, { projectsMemoryDir: "../outside" });
+    assert.strictEqual(projects.projectsMemoryDir, base.projectsMemoryDir, "an unsafe projectsMemoryDir is ignored");
+  });
+
+  it("ignores invalid values and sanitises lists", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const config = applyConfigOverrides(base, {
+        reviewRecentMessages: -1,
+        reviewTransport: "bogus" as never,
+        sessionIndexExclude: [" keep ", "a/b", "..", ""],
+        llmModelOverride: "  provider/model  ",
+      });
+      assert.strictEqual(config.reviewRecentMessages, base.reviewRecentMessages);
+      assert.strictEqual(config.reviewTransport, "direct");
+      assert.deepStrictEqual(config.sessionIndexExclude, ["keep"]);
+      assert.strictEqual(config.llmModelOverride, "provider/model");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("replaces the file's fallback models instead of extending them", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ llmFallbackModels: ["file/a", "file/b"] }));
+    const base = loadConfig(TEST_CONFIG_PATH);
+    assert.deepStrictEqual(base.llmFallbackModels, ["file/a", "file/b"]);
+
+    assert.deepStrictEqual(applyConfigOverrides(base, { llmFallbackModels: ["host/x"] }).llmFallbackModels, ["host/x"]);
+    assert.deepStrictEqual(applyConfigOverrides(base, {}).llmFallbackModels, ["file/a", "file/b"]);
+  });
 });
