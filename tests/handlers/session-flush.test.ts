@@ -748,6 +748,67 @@ describe("direct transport", () => {
     assert.equal(directCalls.length, 0, "subprocess transport must not invoke direct completion");
     assert.equal(mockPi.execCalls.length, 1);
   });
+
+  it("does not spawn a subprocess after a failed direct flush when subprocessFallback is off", async () => {
+    const { ctx, notifications } = flushCtxWithNotify();
+    const config = defaultConfig({ reviewTransport: "direct", subprocessFallback: false });
+    setupSessionFlush(
+      mockPi.pi,
+      mockStore,
+      null,
+      config,
+      null,
+      null,
+      makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason: "no_model", error: "not signed in" }),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, ctx);
+
+    assert.equal(directCalls.length, 1);
+    assert.equal(mockPi.execCalls.length, 0, "a disabled fallback must not spawn pi -p");
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].message, /no_model: not signed in/);
+  });
+
+  it("does not spawn a subprocess after a thrown direct flush when subprocessFallback is off", async () => {
+    const config = defaultConfig({ reviewTransport: "direct", subprocessFallback: false });
+    setupSessionFlush(
+      mockPi.pi,
+      mockStore,
+      null,
+      config,
+      null,
+      null,
+      makeDirectDeps("throw"),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    // The shutdown handler awaits the flush; there is no child to wait for.
+    await emit(mockPi.handlers, "session_shutdown", { type: "session_shutdown", reason: "quit" }, defaultFlushCtx());
+
+    assert.equal(directCalls.length, 1);
+    assert.equal(mockPi.execCalls.length, 0);
+  });
+
+  it("keeps a forced subprocess transport when subprocessFallback is off", async () => {
+    const config = defaultConfig({ reviewTransport: "subprocess", subprocessFallback: false });
+    setupSessionFlush(
+      mockPi.pi,
+      mockStore,
+      null,
+      config,
+      null,
+      null,
+      makeDirectDeps({ ok: true, appliedCount: 1 }),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, defaultFlushCtx());
+
+    assert.equal(directCalls.length, 0);
+    assert.equal(mockPi.execCalls.length, 1);
+  });
 });
 
 describe("compact flush budget", () => {

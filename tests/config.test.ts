@@ -3,7 +3,7 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { loadConfig } from "../src/config.js";
+import { applyConfigOverrides, loadConfig } from "../src/config.js";
 import { AGENT_ROOT } from "../src/paths.js";
 
 const TEST_CONFIG_PATH = path.join(os.tmpdir(), `hermes-memory-config-test-${process.pid}.json`);
@@ -638,5 +638,91 @@ describe("loadConfig", () => {
     const config = loadConfig(TEST_CONFIG_PATH);
     assert.strictEqual(config.usageHitTrackingEnabled, true);
     assert.strictEqual(config.consolidationUsageSignals, true);
+  });
+
+  it("reads a boolean subprocessFallback and leaves it unset otherwise", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ subprocessFallback: false }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).subprocessFallback, false);
+
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ subprocessFallback: "no" }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).subprocessFallback, undefined);
+  });
+
+  it("never reads memoryModel from the file", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ memoryModel: "jetbrains-ai/memory" }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).memoryModel, undefined);
+  });
+});
+
+describe("applyConfigOverrides", () => {
+  it("lays defined values over the loaded config and skips undefined ones", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+    const resolver = () => "jetbrains-ai/memory";
+    const config = applyConfigOverrides(base, {
+      correctionDetection: false,
+      llmThinkingOverride: "low",
+      memoryModel: resolver,
+      reviewTransport: undefined,
+    });
+
+    assert.strictEqual(config.correctionDetection, false);
+    assert.strictEqual(config.llmThinkingOverride, "low");
+    assert.strictEqual(config.memoryModel, resolver);
+    assert.strictEqual(config.reviewTransport, "direct", "undefined must not erase the loaded value");
+    assert.strictEqual(base.correctionDetection, true, "the loaded config is not mutated");
+  });
+
+  it("keeps the overflow strategy and its legacy alias in step", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+    const byStrategy = applyConfigOverrides(base, { memoryOverflowStrategy: "reject" });
+    assert.strictEqual(byStrategy.autoConsolidate, false);
+
+    const byAlias = applyConfigOverrides(base, { autoConsolidate: false });
+    assert.strictEqual(byAlias.memoryOverflowStrategy, "reject");
+  });
+
+  it("normalises memory paths the same way the config file does", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+
+    const home = applyConfigOverrides(base, { memoryDir: "~/hermes-memory" });
+    assert.strictEqual(home.memoryDir, path.join(os.homedir(), "hermes-memory"));
+
+    const relative = applyConfigOverrides(base, { memoryDir: "custom-memory-root" });
+    assert.strictEqual(relative.memoryDir, path.join(AGENT_ROOT, "custom-memory-root"));
+
+    const projects = applyConfigOverrides(base, { projectsMemoryDir: "../outside" });
+    assert.strictEqual(projects.projectsMemoryDir, base.projectsMemoryDir, "an unsafe projectsMemoryDir is ignored");
+  });
+
+  it("ignores invalid values and sanitises lists", () => {
+    const base = loadConfig(TEST_CONFIG_PATH);
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const config = applyConfigOverrides(base, {
+        reviewRecentMessages: -1,
+        reviewTransport: "bogus" as never,
+        sessionIndexExclude: [" keep ", "a/b", "..", ""],
+        llmModelOverride: "  provider/model  ",
+      });
+      assert.strictEqual(config.reviewRecentMessages, base.reviewRecentMessages);
+      assert.strictEqual(config.reviewTransport, "direct");
+      assert.deepStrictEqual(config.sessionIndexExclude, ["keep"]);
+      assert.strictEqual(config.llmModelOverride, "provider/model");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("replaces the file's fallback models instead of extending them", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ llmFallbackModels: ["file/a", "file/b"] }));
+    const base = loadConfig(TEST_CONFIG_PATH);
+    assert.deepStrictEqual(base.llmFallbackModels, ["file/a", "file/b"]);
+
+    assert.deepStrictEqual(applyConfigOverrides(base, { llmFallbackModels: ["host/x"] }).llmFallbackModels, ["host/x"]);
+    assert.deepStrictEqual(applyConfigOverrides(base, {}).llmFallbackModels, ["file/a", "file/b"]);
   });
 });

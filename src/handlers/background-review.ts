@@ -20,7 +20,14 @@ import type { MemoryConfig } from "../types.js";
 import type { EnsureMemoryReady } from "../memory-initialization.js";
 import { applyRecentMessageLimit, collectMessageParts } from "./message-parts.js";
 import { cleanChildStderr, execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
-import { REVIEW_COMPLETION_TIMEOUT_MS, runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.js";
+import {
+  allowsSubprocessFallback,
+  REVIEW_COMPLETION_TIMEOUT_MS,
+  reportSkippedSubprocessFallback,
+  runDirectMemoryCompletion,
+  usesDirectTransport,
+  type DirectReviewResult,
+} from "./review-memory-ops.js";
 
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
 export interface BackgroundReviewOptions {
@@ -312,6 +319,10 @@ export function setupBackgroundReview(
         } catch (error) {
           if (sessionCancelled()) return;
           directFailure = diagnosticDetail(error);
+        }
+        if (!allowsSubprocessFallback(config)) {
+          reportSkippedSubprocessFallback("review", directFailure);
+          return;
         }
       }
 

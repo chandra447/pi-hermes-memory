@@ -128,6 +128,19 @@ async function withLockWait(waitMs: string, run: () => Promise<void>): Promise<v
   }
 }
 
+/**
+ * The child gets what is left of the trigger's budget, so a few milliseconds
+ * may already be spent by the time it is spawned.
+ */
+function assertChildTimeoutWithin(call: any[], budgetMs: number): number {
+  const childTimeoutMs = Number(call[1][1]);
+  assert.ok(
+    childTimeoutMs <= budgetMs && childTimeoutMs > budgetMs - 1000,
+    `child timeout ${childTimeoutMs}ms should be the remainder of the ${budgetMs}ms budget`,
+  );
+  return childTimeoutMs;
+}
+
 type ManualCommandHandler = (args: unknown, ctx: unknown) => Promise<void>;
 
 async function runManualConsolidate(timeoutMs?: number): Promise<void> {
@@ -700,6 +713,131 @@ it("returns { consolidated: false } when pi.exec throws", async () => {
       assert.strictEqual(directCalls.length, 0, "direct path must be skipped without directCtx");
       assert.strictEqual(execCalls.length, 1, "subprocess-only path must still consolidate");
     });
+
+    it("reports a failed direct consolidation instead of spawning a child when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const result = await triggerConsolidation(
+        pi,
+        mockStore,
+        "memory",
+        undefined,
+        60000,
+        "memory",
+        { ...directTransportLlmConfig, subprocessFallback: false },
+        createDirectCtx(),
+        null,
+        null,
+        makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason: "no_model", error: "not signed in" }),
+      );
+
+      assert.strictEqual(result.consolidated, false);
+      assert.match(result.error ?? "", /no_model: not signed in; subprocessFallback is off/);
+      assert.strictEqual(directCalls.length, 1);
+      assert.strictEqual(execCalls.length, 0);
+    });
+
+    it("does not spawn a child without directCtx when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const result = await triggerConsolidation(
+        pi,
+        mockStore,
+        "memory",
+        undefined,
+        60000,
+        "memory",
+        { ...directTransportLlmConfig, subprocessFallback: false },
+        null,
+        null,
+        null,
+        makeDirectDeps({ ok: true, appliedCount: 3 }),
+      );
+
+      assert.strictEqual(result.consolidated, false);
+      assert.match(result.error ?? "", /no session context/);
+      assert.strictEqual(directCalls.length, 0);
+      assert.strictEqual(execCalls.length, 0);
+    });
+
+    describe("one time budget for the direct attempt and the fallback", () => {
+      /** A direct attempt that fails after `spentMs` of a fake clock. */
+      function directDepsSpending(spentMs: number) {
+        let clock = 1_000_000;
+        return {
+          now: () => clock,
+          runDirectMemoryCompletion: async (...args: unknown[]) => {
+            directCalls.push(args);
+            clock += spentMs;
+            return { ok: false, appliedCount: 0, fallbackReason: "provider_error", error: "overloaded" };
+          },
+        };
+      }
+
+      for (const consolidationChunking of [false, true]) {
+        const shape = consolidationChunking ? "chunked" : "single-shot";
+
+        it(`gives the ${shape} fallback only what the direct attempt left`, async () => {
+          const pi = createMockPi();
+          await triggerConsolidation(
+            pi,
+            mockStore,
+            "memory",
+            undefined,
+            60000,
+            "memory",
+            { reviewTransport: "direct", consolidationChunking },
+            createDirectCtx(),
+            null,
+            null,
+            directDepsSpending(20000) as any,
+          );
+
+          assert.strictEqual((directCalls[0][3] as { timeoutMs: number }).timeoutMs, 60000, "the direct attempt starts with the whole budget");
+          assert.ok(execCalls.length >= 1, "the fallback child runs");
+          assert.strictEqual(Number(execCalls[0][1][1]), 40000, "the child gets the remaining 40 s, not a fresh 60 s");
+        });
+
+        it(`starts no ${shape} child when the direct attempt spent the budget`, async () => {
+          const pi = createMockPi();
+          const result = await triggerConsolidation(
+            pi,
+            mockStore,
+            "memory",
+            undefined,
+            60000,
+            "memory",
+            { reviewTransport: "direct", consolidationChunking },
+            createDirectCtx(),
+            null,
+            null,
+            directDepsSpending(55000) as any,
+          );
+
+          assert.strictEqual(result.consolidated, false);
+          assert.match(result.error ?? "", /budget \(60000ms\) was spent by the direct attempt \(provider_error: overloaded\); no subprocess fallback started/);
+          assert.strictEqual(execCalls.length, 0);
+        });
+      }
+
+      it("keeps a configured budget below the round floor usable", async () => {
+        const pi = createMockPi();
+        await triggerConsolidation(
+          pi,
+          mockStore,
+          "memory",
+          undefined,
+          5000,
+          "memory",
+          { reviewTransport: "subprocess", consolidationChunking: false },
+          null,
+          null,
+          null,
+          { now: () => 0 },
+        );
+
+        assert.strictEqual(execCalls.length, 1, "a 5 s budget still spawns the child, as before");
+        assert.strictEqual(Number(execCalls[0][1][1]), 5000);
+      });
+    });
   });
 });
 
@@ -762,8 +900,8 @@ describe("registerConsolidateCommand", () => {
 
     assert.ok(execCalls.length > 0, "manual consolidation should spawn children");
     for (const call of execCalls) {
-      assert.strictEqual(call[1][1], "240000");
-      assert.strictEqual(call[2]?.timeout, 245000);
+      const childTimeoutMs = assertChildTimeoutWithin(call, 240000);
+      assert.strictEqual(call[2]?.timeout, childTimeoutMs + 5000);
     }
   });
 
@@ -772,7 +910,7 @@ describe("registerConsolidateCommand", () => {
 
     assert.ok(execCalls.length > 0, "manual consolidation should spawn children");
     for (const call of execCalls) {
-      assert.strictEqual(call[1][1], String(DEFAULT_CONSOLIDATION_TIMEOUT_MS));
+      assertChildTimeoutWithin(call, DEFAULT_CONSOLIDATION_TIMEOUT_MS);
     }
   });
 

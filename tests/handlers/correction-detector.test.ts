@@ -552,6 +552,58 @@ describe("setupCorrectionDetector handler", () => {
       );
     });
 
+    it("skips the subprocess after a failed direct correction when subprocessFallback is off", async () => {
+      const pi = createMockPi();
+      const { store } = storeWithFailureTracking();
+      setupCorrectionDetector(
+        pi,
+        store as unknown as MemoryStore,
+        null,
+        { ...directTransportConfig, subprocessFallback: false },
+        null,
+        null,
+        makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason: "no_model" }),
+      );
+
+      fireMessageEnd("user", "don't do that");
+      await fireTurnEnd(correctionBranch());
+
+      assert.strictEqual(directCalls.length, 1);
+      assert.strictEqual(execCalls.length, 0, "a disabled fallback must not spawn pi -p");
+    });
+
+    for (const { fallbackReason, reported } of [
+      { fallbackReason: "no_model", reported: true },
+      { fallbackReason: "aborted", reported: false },
+    ]) {
+      it(`${reported ? "reports" : "stays quiet about"} a skipped correction save after ${fallbackReason}`, async () => {
+        const warnings: string[] = [];
+        const originalWarn = console.warn;
+        console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+        try {
+          const { store } = storeWithFailureTracking();
+          setupCorrectionDetector(
+            createMockPi(),
+            store as unknown as MemoryStore,
+            null,
+            { ...directTransportConfig, subprocessFallback: false },
+            null,
+            null,
+            makeDirectDeps({ ok: false, appliedCount: 0, fallbackReason }),
+          );
+
+          fireMessageEnd("user", "don't do that");
+          await fireTurnEnd(correctionBranch());
+        } finally {
+          console.warn = originalWarn;
+        }
+
+        const skipped = warnings.filter((line) => line.includes("correction save skipped"));
+        assert.strictEqual(skipped.length, reported ? 1 : 0, warnings.join("\n"));
+        assert.strictEqual(execCalls.length, 0);
+      });
+    }
+
     it("uses configured native input for both the live correction signal and its branch context", async () => {
       const { store } = storeWithFailureTracking();
       setupCorrectionDetector(createMockPi(), store as unknown as MemoryStore, null,

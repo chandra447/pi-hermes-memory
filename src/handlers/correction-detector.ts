@@ -28,7 +28,12 @@ import type { EnsureMemoryReady } from "../memory-initialization.js";
 import { getMessageText } from "../types.js";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
-import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
+import {
+  allowsSubprocessFallback,
+  reportSkippedSubprocessFallback,
+  runDirectMemoryCompletion,
+  usesDirectTransport,
+} from "./review-memory-ops.js";
 
 /**
  * Extract the directive part from a correction message.
@@ -235,6 +240,8 @@ export function setupCorrectionDetector(
       };
 
       let handledDirect = false;
+      let directAborted = false;
+      let directFailure: string | undefined;
       if (usesDirectTransport(config)) {
         try {
           const directResult = await runDirect(
@@ -258,14 +265,24 @@ export function setupCorrectionDetector(
           if (directResult.ok) {
             savedViaLlm = directResult.appliedCount > 0;
             handledDirect = true;
+          } else {
+            directAborted = directResult.fallbackReason === "aborted";
+            directFailure = [directResult.fallbackReason, directResult.error].filter(Boolean).join(": ");
           }
-        } catch {
+        } catch (error) {
+          directAborted = Boolean(ctx.signal?.aborted);
+          directFailure = error instanceof Error ? error.message : String(error);
           // Fall through to subprocess below.
         }
       }
 
       if (!handledDirect) {
-        await runSubprocessCorrection();
+        if (usesDirectTransport(config) && !allowsSubprocessFallback(config)) {
+          // A cancelled save is not a failure worth reporting, as in background review.
+          if (!directAborted) reportSkippedSubprocessFallback("correction save", directFailure);
+        } else {
+          await runSubprocessCorrection();
+        }
       }
 
       if (savedViaLlm) {

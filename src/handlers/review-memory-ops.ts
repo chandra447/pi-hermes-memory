@@ -7,7 +7,7 @@ import { completeSimple, type Message, type SimpleStreamOptions } from "@earendi
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MemoryStore } from "../store/memory-store.js";
 import type { DatabaseManager } from "../store/db.js";
-import type { MemoryCategory, MemoryConfig, MemoryResult, ThinkingLevel } from "../types.js";
+import type { MemoryCategory, MemoryConfig, MemoryModelResolver, MemoryResult, ThinkingLevel } from "../types.js";
 
 export interface ReviewMemoryOperation {
   action: "add" | "replace" | "remove";
@@ -35,7 +35,7 @@ export interface DirectReviewResult {
 export interface RunDirectMemoryCompletionOptions {
   userPrompt: string;
   systemPrompt: string;
-  config: Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride">;
+  config: Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "memoryModel">;
   timeoutMs?: number;
   signal?: AbortSignal;
   requireAtomicShrink?: boolean;
@@ -49,6 +49,26 @@ export function usesDirectTransport(config: Pick<MemoryConfig, "reviewTransport"
   return (config.reviewTransport ?? "direct") === "direct";
 }
 
+/** Whether a failed direct completion may be retried in a `pi -p` child. A
+ * forced `reviewTransport: "subprocess"` is the primary transport, not a
+ * fallback, so this flag does not gate it. */
+export function allowsSubprocessFallback(config: Pick<MemoryConfig, "subprocessFallback">): boolean {
+  return config.subprocessFallback !== false;
+}
+
+/** Logs a completion that was dropped because the fallback is disabled, so a
+ * missing save has a visible cause. */
+export function reportSkippedSubprocessFallback(job: string, detail: string | undefined): void {
+  console.warn(
+    `[pi-hermes-memory] Memory ${job} skipped: the direct completion failed (${detail || "no reason reported"}) and subprocessFallback is off.`,
+  );
+}
+
+/** Upper bound on awaiting `memoryModel`. The completion timeout starts only
+ * after a model is chosen, so without this a resolver that never settles
+ * would hold the job (and the reviewInProgress guard) for the session. */
+export const MEMORY_MODEL_RESOLVE_TIMEOUT_MS = 10_000;
+
 /** One shared budget for a single review/flush/correction/consolidation
  * completion, on both the direct transport and the `pi -p` subprocess
  * fallback. Deliberately not configurable (#197): the bug was the double
@@ -58,7 +78,7 @@ export function usesDirectTransport(config: Pick<MemoryConfig, "reviewTransport"
  * shrink. */
 export const REVIEW_COMPLETION_TIMEOUT_MS = 120_000;
 
-type ReviewLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride">;
+type ReviewLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "memoryModel">;
 
 function findExactModelReferenceMatch(modelReference: string, availableModels: Model<Api>[]): Model<Api> | undefined {
   const trimmedReference = modelReference.trim();
@@ -110,7 +130,7 @@ function allModelOverrides(config: ReviewLlmConfig): string[] {
 }
 
 function effectiveThinkingOverride(config: ReviewLlmConfig): ThinkingLevel | undefined {
-  return config.llmThinkingOverride ?? (normalizedModelOverride(config) ? "off" : undefined);
+  return config.llmThinkingOverride ?? (config.memoryModel || normalizedModelOverride(config) ? "off" : undefined);
 }
 
 type ReviewModelRegistry = ExtensionContext["modelRegistry"];
@@ -235,6 +255,61 @@ export function resolveReviewModels(
   // If none of the chain resolved, fall back to active model so we still try something
   if (resolved.length === 0 && ctxModel) resolved.push(ctxModel);
   return resolved;
+}
+
+export type ResolvedMemoryModel = { ok: true; model: Model<Api> } | { ok: false; error: string };
+
+function isModelObject(value: unknown): value is Model<Api> {
+  return !!value && typeof value === "object"
+    && typeof (value as { provider?: unknown }).provider === "string"
+    && typeof (value as { id?: unknown }).id === "string";
+}
+
+/** Awaits the host's model choice under the caller's signal plus its own
+ * timeout. The race keeps a resolver that ignores its signal from holding the
+ * job past the timeout. */
+export async function resolveMemoryModel(
+  resolver: MemoryModelResolver,
+  modelRegistry: Pick<ReviewModelRegistry, "getAll">,
+  signal?: AbortSignal,
+  timeoutMs: number = MEMORY_MODEL_RESOLVE_TIMEOUT_MS,
+): Promise<ResolvedMemoryModel> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+  if (signal?.aborted) controller.abort();
+  try {
+    const stopped = new Promise<never>((_, reject) => {
+      const fail = () => reject(new Error(timedOut
+        ? `memoryModel did not resolve within ${timeoutMs}ms`
+        : "memoryModel resolution was aborted"));
+      if (controller.signal.aborted) fail();
+      else controller.signal.addEventListener("abort", fail, { once: true });
+    });
+    const reference = await Promise.race([
+      Promise.resolve().then(() => resolver(controller.signal)),
+      stopped,
+    ]);
+    if (reference === undefined) return { ok: false, error: "memoryModel returned no model" };
+    if (isModelObject(reference)) return { ok: true, model: reference };
+    if (typeof reference === "string") {
+      const matched = findExactModelReferenceMatch(reference, modelRegistry.getAll());
+      return matched
+        ? { ok: true, model: matched }
+        : { ok: false, error: `memoryModel "${reference}" is not in the model registry` };
+    }
+    return { ok: false, error: "memoryModel returned neither a model nor a model reference" };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 export function getReviewModelChain(config: ReviewLlmConfig): string[] {
@@ -781,7 +856,17 @@ export async function runDirectMemoryCompletion(
   const aborted = (): DirectReviewResult => ({ ok: false, appliedCount: 0, fallbackReason: "aborted" });
   if (options.signal?.aborted) return aborted();
 
-  const models = resolveReviewModels(ctx.model, ctx.modelRegistry, options.config);
+  let models: Model<Api>[];
+  if (options.config.memoryModel) {
+    // A host-supplied model is authoritative: when it cannot be resolved the
+    // job is skipped rather than sent to the session model nobody chose.
+    const resolved = await resolveMemoryModel(options.config.memoryModel, ctx.modelRegistry, options.signal);
+    if (options.signal?.aborted) return aborted();
+    if (!resolved.ok) return { ok: false, appliedCount: 0, fallbackReason: "no_model", error: resolved.error };
+    models = [resolved.model];
+  } else {
+    models = resolveReviewModels(ctx.model, ctx.modelRegistry, options.config);
+  }
   if (models.length === 0) {
     return { ok: false, appliedCount: 0, fallbackReason: "no_model" };
   }

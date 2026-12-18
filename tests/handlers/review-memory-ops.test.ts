@@ -11,6 +11,7 @@ import {
   buildDirectReviewCompletionOptions,
   isAuthRejection,
   parseReviewOperations,
+  resolveMemoryModel,
   runDirectMemoryCompletion,
 } from "../../src/handlers/review-memory-ops.js";
 import { DatabaseManager } from "../../src/store/db.js";
@@ -551,6 +552,119 @@ describe("fallback model chain", () => {
 
     assert.deepStrictEqual(attempted, ["m1", "m2"]);
     assert.strictEqual(result.ok, true);
+  });
+});
+
+describe("memoryModel resolver", () => {
+  const sessionModel = { id: "session", provider: "main", api: "openai-completions", reasoning: false } as Model<Api>;
+  const memoryModel = { id: "memory", provider: "jetbrains-ai", api: "openai-completions", reasoning: false } as Model<Api>;
+  const emptyReview = {
+    stopReason: "stop",
+    content: [{ type: "text", text: JSON.stringify({ operations: [] }) }],
+  };
+
+  function registry(models: Model<Api>[]) {
+    return {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "k" }),
+      getAll: () => models,
+      getAvailable: () => models,
+    };
+  }
+
+  async function run(
+    resolver: NonNullable<Parameters<typeof runDirectMemoryCompletion>[3]["config"]["memoryModel"]>,
+    models: Model<Api>[] = [sessionModel],
+    extraConfig: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ) {
+    const attempted: string[] = [];
+    const complete = async (model: Model<Api>) => {
+      attempted.push(`${model.provider}/${model.id}`);
+      return emptyReview;
+    };
+    const result = await runDirectMemoryCompletion(
+      { model: sessionModel, modelRegistry: registry(models) } as never,
+      null as never,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: { memoryModel: resolver, ...extraConfig },
+        ...(signal ? { signal } : {}),
+      },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+    return { result, attempted };
+  }
+
+  it("uses a returned model as is, without a registry lookup", async () => {
+    const { result, attempted } = await run(() => memoryModel, []);
+    assert.strictEqual(result.ok, true);
+    assert.deepStrictEqual(attempted, ["jetbrains-ai/memory"]);
+  });
+
+  it("looks a returned reference up in the registry and awaits async resolvers", async () => {
+    const { result, attempted } = await run(async () => "jetbrains-ai/memory", [sessionModel, memoryModel]);
+    assert.strictEqual(result.ok, true);
+    assert.deepStrictEqual(attempted, ["jetbrains-ai/memory"]);
+  });
+
+  it("takes precedence over llmModelOverride and its fallbacks", async () => {
+    const { attempted } = await run(() => memoryModel, [sessionModel], {
+      llmModelOverride: "main/session",
+      llmFallbackModels: ["main/session"],
+    });
+    assert.deepStrictEqual(attempted, ["jetbrains-ai/memory"]);
+  });
+
+  it("skips the completion instead of using the session model when no model is returned", async () => {
+    const { result, attempted } = await run(() => undefined);
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.fallbackReason, "no_model");
+    assert.match(result.error ?? "", /returned no model/);
+    assert.deepStrictEqual(attempted, []);
+  });
+
+  it("skips the completion when the reference is not registered", async () => {
+    const { result, attempted } = await run(() => "jetbrains-ai/missing");
+    assert.strictEqual(result.fallbackReason, "no_model");
+    assert.match(result.error ?? "", /jetbrains-ai\/missing.*not in the model registry/);
+    assert.deepStrictEqual(attempted, []);
+  });
+
+  it("reports a throwing resolver as no_model with its message", async () => {
+    const { result, attempted } = await run(async () => {
+      throw new Error("not signed in");
+    });
+    assert.strictEqual(result.fallbackReason, "no_model");
+    assert.strictEqual(result.error, "not signed in");
+    assert.deepStrictEqual(attempted, []);
+  });
+
+  it("returns aborted when the caller aborts while the resolver is pending", async () => {
+    const caller = new AbortController();
+    const pending = run(() => new Promise<undefined>(() => {}), [sessionModel], {}, caller.signal);
+    caller.abort();
+    const { result, attempted } = await pending;
+    assert.strictEqual(result.fallbackReason, "aborted");
+    assert.deepStrictEqual(attempted, []);
+  });
+
+  it("stops waiting for a resolver that ignores its signal and aborts that signal", async () => {
+    let seen: AbortSignal | undefined;
+    const resolved = await resolveMemoryModel(
+      (signal) => {
+        seen = signal;
+        return new Promise(() => {});
+      },
+      registry([]),
+      undefined,
+      20,
+    );
+    assert.deepStrictEqual(resolved, { ok: false, error: "memoryModel did not resolve within 20ms" });
+    assert.strictEqual(seen?.aborted, true);
   });
 });
 

@@ -2,7 +2,7 @@
  * Shared TypeScript types for the Hermes Memory extension.
  */
 
-import type { ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 
 export type MemoryOverflowStrategy = "auto-consolidate" | "reject" | "fifo-evict";
 
@@ -11,6 +11,22 @@ export type SessionSearchVariant = "legacy" | "anchors";
 export type ThinkingLevel = ModelThinkingLevel;
 
 export type ReviewTransport = "direct" | "subprocess";
+
+/** A resolved model, or a `provider/id` reference looked up in the session's model registry. */
+export type MemoryModelReference = Model<Api> | string;
+
+/**
+ * Picks the model for hermes' own completions (review, flush, correction,
+ * consolidation). Called before every direct completion. `signal` aborts when
+ * the caller gives up or the resolve timeout expires. Returning `undefined`
+ * skips the direct completion instead of falling back to the session model.
+ * With `subprocessFallback` on (the default), the work is then handed to a
+ * `pi -p` child, which runs on its own model (session or llmModelOverride);
+ * set `subprocessFallback: false` to rule that out.
+ */
+export type MemoryModelResolver = (
+  signal: AbortSignal,
+) => MemoryModelReference | undefined | Promise<MemoryModelReference | undefined>;
 
 export interface SessionSearchConfig {
   /** Session search implementation variant. Default: legacy */
@@ -67,6 +83,16 @@ export interface MemoryConfig {
   llmThinkingOverride?: ThinkingLevel;
   /** Trusted Pi extension sources required by child processes, such as custom providers or auth adapters. */
   childExtensionPaths?: string[];
+  /**
+   * Model for direct completions, supplied by a host that embeds this
+   * extension (factory options only, never read from the config file). When
+   * set, it replaces llmModelOverride/llmFallbackModels on the direct
+   * transport, and the session model is never used as a direct-transport
+   * fallback (a `pi -p` child under subprocessFallback still may). Default: unset
+   */
+  memoryModel?: MemoryModelResolver;
+  /** Hand a failed direct completion to a `pi -p` child. A forced `reviewTransport: "subprocess"` is unaffected. Default: true */
+  subprocessFallback?: boolean;
   /** Strategy when memory is full. Default: auto-consolidate */
   memoryOverflowStrategy?: MemoryOverflowStrategy;
   /** Wall-clock grace after overflow before automatic consolidation. Default: 180000 */

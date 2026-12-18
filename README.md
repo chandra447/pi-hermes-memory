@@ -418,7 +418,7 @@ Both counters reset after each review.
 
 By default, background review, session flush, correction save, and the manual `/memory-consolidate` command use an in-process `completeSimple()` side-channel: a small JSON-only prompt, no child `pi` process, and memory writes applied directly by the extension. This keeps the main session's system prompt, tools, and LLM prefix cache intact, and avoids the subprocess path's argv/`--no-extensions` concerns entirely on the common path.
 
-If direct mode fails (no model, no auth, provider error, unparseable response, or — for consolidation only — a result that didn't actually free any space), it automatically falls back to the legacy `pi -p --no-session` subprocess path. The automatic over-capacity consolidator triggered from `MemoryStore` itself always uses the subprocess path, since it runs without extension-runtime access.
+If direct mode fails (no model, no auth, provider error, unparseable response, or — for consolidation only — a result that didn't actually free any space), it automatically falls back to the legacy `pi -p --no-session` subprocess path, unless `subprocessFallback` is `false`. The automatic over-capacity consolidator triggered from `MemoryStore` works the same way: it tries the direct transport with the latest session context first, and spawns a child only if that fails. Before the first session starts it has no context and goes straight to the subprocess path. The direct attempt and the fallback share one `consolidationTimeoutMs` budget: the child gets only what the direct attempt left, and is not started when less than 10 seconds remain.
 
 The subprocess path is restricted to memory operations by construction. Child `pi -p` processes run with `--tools memory_add,memory_replace,memory_remove` and `--exclude-tools mcp__*`, so a background child cannot edit files, run commands, touch skills, or reach MCP tools even when the fallback model is a weak one. Children skip the injected memory policy, which describes tools a child cannot call, and they keep your project as their working directory because the memory tools bind the project store from it. With file and shell tools unreachable, they can only write memory entries.
 
@@ -575,10 +575,11 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `nudgeToolCalls` | `15` | Tool calls between auto-reviews (OR with turns) |
 | `reviewRecentMessages` | `0` | Recent messages included in background review (`0` = all) |
 | `reviewEnabled` | `true` | Enable/disable background learning loop |
-| `reviewTransport` | `direct` | LLM transport for background review, session flush, correction save, and manual consolidation: `direct` uses in-process `completeSimple()` with subprocess fallback; `subprocess` forces legacy `pi -p` only |
+| `reviewTransport` | `direct` | LLM transport for background review, session flush, correction save, and consolidation (automatic and manual): `direct` uses in-process `completeSimple()` with subprocess fallback; `subprocess` forces legacy `pi -p` only |
+| `subprocessFallback` | `true` | Retry a failed direct completion in a `pi -p` child. With `false`, a failed review, flush, correction save, or consolidation is skipped and logged with the direct failure reason; consolidation reports the failure to the memory write that triggered it. Does not affect `reviewTransport: "subprocess"` |
 | `memoryOverflowStrategy` | `auto-consolidate` | Legacy-inject behavior when a Markdown memory file reaches its character limit: `auto-consolidate` runs the existing consolidation flow; `reject` returns an error; `fifo-evict` rotates older entries in file order until the new entry fits |
 | `autoConsolidate` | `true` | Legacy alias for `memoryOverflowStrategy` when `memoryOverflowStrategy` is not set (`true` = `auto-consolidate`, `false` = `reject`) |
-| `consolidationTimeoutMs` | `180000` | Maximum time in milliseconds for a consolidation run (auto and `/memory-consolidate` alike). Also bounds the TOTAL time of a chunked consolidation trigger, so a trigger never blocks longer than the single call it replaced. Configured values are used verbatim; a consolidation pays child-process boot plus a full LLM turn, so values below the default are frequently killed mid-run and log a warning at startup |
+| `consolidationTimeoutMs` | `180000` | Maximum time in milliseconds for a consolidation run (auto and `/memory-consolidate` alike). Bounds the TOTAL time of a trigger: the direct attempt, the subprocess fallback, and every round of a chunked consolidation share it, so a failed direct attempt never earns the child a second full window. Configured values are used verbatim; a consolidation pays child-process boot plus a full LLM turn, so values below the default are frequently killed mid-run and log a warning at startup |
 | `consolidationChunking` | `false` | Enables chunked subprocess consolidation: stores whose entries exceed `consolidationChunkChars` are consolidated in bounded rounds with per-round timeouts and resume-from-disk, instead of one whole-store child call. Off by default — enable it if whole-store consolidations time out on your model. Has no effect on the direct in-process transport |
 | `consolidationChunkChars` | `4000` | Applies when `consolidationChunking` is enabled: entries above this many chars (joined) split the subprocess work into multiple child runs that share the `consolidationTimeoutMs` budget, reloading from disk between rounds. The loop stops at the target's capacity goal; a store that fits one prompt runs a single unscoped decisive round. Minimum 500 | When the entries to consolidate exceed this many chars, the subprocess path splits consolidation into multiple child runs (rounds) that share the `consolidationTimeoutMs` budget, reloading from disk between rounds so a killed run resumes from partial progress. The loop stops at the target's capacity goal (not the chunk size). A store that fits one prompt runs a single unscoped decisive round with the whole remaining store. Stores at or below the threshold keep the single-shot call shape — the only difference is that a child exiting 0 without shrinking now reports an honest partial result instead of silent success. Has no effect on the direct in-process transport. Minimum 500 |
 | `usageHitTrackingEnabled` | `true` | Record per-entry recall counts (`hit_count`, `last_hit_at`) every time `memory_search` returns an entry. Recording is invisible — it changes no prompt, ranking, or result — and the counters feed consolidation usage signals and the `/memory-insights` usage section. Set to `false` to stop recording |
@@ -643,6 +644,42 @@ Important boundaries:
   deferred data-loading cost; this is not a guarantee of faster searches.
 
 The default remains `false`, so existing installations keep eager initialization.
+
+### Embedding in another extension
+
+An extension that loads this one itself can pass a second argument to the
+factory. Pi passes only `pi`, so a regular install is unaffected.
+
+```ts
+import hermesMemory, { type HermesMemoryOptions } from "pi-hermes-memory";
+
+const options: HermesMemoryOptions = {
+  // Laid over hermes-memory-config.json and checked the same way: invalid
+  // and undefined values are ignored, "~" in memoryDir expands to home.
+  config: { correctionDetection: false },
+  // Called before every direct completion. Return a Model, a "provider/id"
+  // reference from the model registry, or undefined to skip the completion.
+  model: async (signal) => resolveMemoryModel(signal),
+  subprocessFallback: false,
+};
+
+export default function (pi: ExtensionAPI) {
+  hermesMemory(pi, options);
+}
+```
+
+When `model` is set it replaces `llmModelOverride` and `llmFallbackModels` on
+the direct transport, and thinking defaults to `off` unless
+`llmThinkingOverride` is set. If the function returns `undefined`, throws, or
+does not settle within 10 seconds, the completion is skipped with
+`no_model`; it never falls back to the session model. The `pi -p` child does
+not see `model`, so pair it with `subprocessFallback: false` unless the child
+can resolve the same model through `llmModelOverride` and
+`childExtensionPaths`.
+
+Automatic consolidation on overflow uses the latest session context for the
+direct transport, so it keeps working with `subprocessFallback: false` once a
+session has started.
 
 ## Diagnosing lifecycle latency
 
