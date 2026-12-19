@@ -1,4 +1,7 @@
 import * as path from "node:path";
+import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
+import { runAbortable } from "../effect/boundary.js";
 import { AtomicLockCoordinator, type AtomicLockLease } from "./atomic-lock-coordinator.js";
 import { canonicalStoragePath } from "./canonical-storage-path.js";
 
@@ -9,30 +12,29 @@ export async function canonicalMarkdownIdentity(filePath: string): Promise<strin
   return canonicalStoragePath(filePath);
 }
 
-export async function acquireMarkdownMutationLock(filePath: string): Promise<AtomicLockLease> {
-  const identity = await canonicalMarkdownIdentity(filePath);
-  const coordinatorDir = path.dirname(path.dirname(identity));
-  const coordinator = AtomicLockCoordinator.shared(path.join(coordinatorDir, ".pi-hermes-locks.sqlite"));
-  const lockKey = `mutation:${identity}`;
-  const deadline = Date.now() + MUTATION_WAIT_MS;
-  let lease = coordinator.tryAcquire(lockKey, { staleMs: MUTATION_STALE_MS });
-
-  while (!lease) {
-    if (Date.now() >= deadline) {
-      throw new Error(`Memory mutation already in progress for ${identity}`);
+const acquire = Effect.fn("markdown.acquire")(function* (filePath: string) {
+  const identity = yield* Effect.tryPromise({ try: () => canonicalMarkdownIdentity(filePath), catch: error => error });
+  const coordinator = AtomicLockCoordinator.shared(path.join(path.dirname(path.dirname(identity)), ".pi-hermes-locks.sqlite"));
+  const key = `mutation:${identity}`;
+  const deadline = (yield* Clock.currentTimeMillis) + MUTATION_WAIT_MS;
+  while (true) {
+    const lease = coordinator.tryAcquire(key, { staleMs: MUTATION_STALE_MS });
+    if (lease) return lease;
+    if ((yield* Clock.currentTimeMillis) >= deadline) {
+      return yield* Effect.fail(new Error(`Memory mutation already in progress for ${identity}`));
     }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    lease = coordinator.tryAcquire(lockKey, { staleMs: MUTATION_STALE_MS });
+    yield* Effect.sleep(10);
   }
+});
 
-  return lease;
+export function acquireMarkdownMutationLock(filePath: string): Promise<AtomicLockLease> {
+  return runAbortable(acquire(filePath));
 }
 
 export async function withMarkdownMutationLock<T>(filePath: string, operation: () => Promise<T> | T): Promise<T> {
-  const lease = await acquireMarkdownMutationLock(filePath);
-  try {
-    return await operation();
-  } finally {
-    lease.release();
-  }
+  return runAbortable(Effect.acquireUseRelease(
+    acquire(filePath),
+    () => Effect.tryPromise({ try: async () => operation(), catch: error => error }),
+    lease => Effect.sync(() => lease.release()),
+  ));
 }
