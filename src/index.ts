@@ -27,12 +27,11 @@ import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
-import { DatabaseManager } from "./store/db.js";
-import { indexSession, upsertSessionFileMetadata, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.js";
+import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.js";
+import { indexSessionFromFile, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.js";
 import { runRecoveryMaintenance } from "./store/recovery-maintenance.js";
 import { scheduleSessionBackfill, joinSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, type SessionBackfillState } from "./handlers/session-backfill.js";
-import { scheduleLiveSessionIndex, waitForLiveSessionIndex, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-live-index.js";
-import { parseSessionFile } from "./store/session-parser.js";
+import { scheduleLiveSessionIndex, waitForLiveSessionIndex, closeLiveSessionIndex, reportLiveSessionIndexError, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, type SessionLiveIndexState } from "./handlers/session-live-index.js";
 import { registerMemoryTool } from "./tools/memory-tool.js";
 import { registerSkillTool } from "./tools/skill-tool.js";
 import { registerSessionSearchTool } from "./tools/session-search-tool.js";
@@ -50,6 +49,7 @@ import { registerLearnMemoryCommand } from "./handlers/learn-memory.js";
 import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } from "./handlers/sync-markdown-memories.js";
 import { registerPreviewContextCommand } from "./handlers/preview-context.js";
 import { registerStandingPinCommand } from "./handlers/standing-pin.js";
+import { isMemoryChildProcess } from "./handlers/pi-child-process.js";
 import { StandingInstructions } from "./store/standing-instructions.js";
 import { STANDING_FILE } from "./constants.js";
 import { loadConfig } from "./config.js";
@@ -123,15 +123,19 @@ export default function (pi: ExtensionAPI) {
     legacySkillsDir: path.join(legacyGlobalDir, "skills"),
     migrationSentinelPath: path.join(globalDir, ".skills-migrated-to-extension-storage"),
   });
-  const dbManager = new DatabaseManager(globalDir);
+  const dbManager = new DatabaseManager(globalDir, { userMessageCustomTypes: config.userMessageCustomTypes });
   let databaseClosed = false;
   const backfillState: SessionBackfillState = { inProgress: false, promise: null };
+  // Per-session live-index state: closing it at shutdown stops a message_end
+  // that lands during teardown from queuing a timer that can only run into the
+  // closed database (#313).
+  const liveIndexState: SessionLiveIndexState = { inProgress: false, promise: null };
   dbManager.setQuickCheckOnOpen(config.quickCheckOnOpen ?? true);
   // No database may open before first-use migration has completed.
   let databaseMigrationPending = (lazy && shouldMigrateExtensionRoot) || (shouldMigrateExtensionRoot
     && isDatabaseMigrationPending(legacyGlobalDir, globalDir));
   dbManager.setOpenGuard(() => {
-    if (databaseClosed) throw new Error("Memory session has shut down");
+    if (databaseClosed) throw new Error(DATABASE_CLOSED_MESSAGE);
     if (databaseMigrationPending) throw new Error("Legacy sessions.db migration is pending");
   });
   const sessionsDir = path.join(agentRoot, "sessions");
@@ -293,6 +297,7 @@ export default function (pi: ExtensionAPI) {
         // Exclude files older than the retention cutoff so sessions pruned by
         // retention are never re-indexed and never schedule another backfill.
         retentionCutoffMs: retentionCutoffMs(config.sessionRetentionDays),
+        sessionIndexExclude: config.sessionIndexExclude,
       });
     }
   }, async (ctx) => {
@@ -314,15 +319,17 @@ export default function (pi: ExtensionAPI) {
     if (standingStore) await standingStore.load();
     if (!lazy) await ensureMemoryReady(ctx);
     refreshSkillProjectContext(ctx.cwd);
-    await skillStore.migrateLegacySkills();
-    await skillStore.ensureDiscoveredRoots();
+    if (config.skillsEnabled) {
+      await skillStore.migrateLegacySkills();
+      await skillStore.ensureDiscoveredRoots();
+    }
   });
 
-  registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  if (config.skillsEnabled) registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {
-    const promptContext = await buildPromptContext(config, store, projectStoreRef(), projectNameRef(), standingStore);
+    const promptContext = await buildPromptContext(config, store, projectStoreRef(), projectNameRef(), standingStore, isMemoryChildProcess());
     if (!promptContext) return;
 
     // pi 0.86+ hands handlers a normalized clone of these options and re-renders
@@ -354,7 +361,7 @@ export default function (pi: ExtensionAPI) {
   configureMemoryToolProjectStore = registerMemoryTool(memoryPi, store, projectStoreRef, dbManager, projectNameRef, bindProjectFromCwd);
 
   // ── 4. Register the skill tool ──
-  registerSkillTool(pi, skillStore);
+  if (config.skillsEnabled) registerSkillTool(pi, skillStore);
 
   // ── 5. Setup background learning loop (with tool-call-aware nudge) ──
   setupBackgroundReview(pi, store, projectStoreRef, config, {
@@ -423,7 +430,9 @@ export default function (pi: ExtensionAPI) {
     // Cold lazy sessions remain in Pi's JSONL files and are backfilled on use.
     if (lazy && !initialization.isReady()) return;
     scheduleLiveSessionIndex(dbManager, ctx.sessionManager, {
-      onError: (err) => console.warn(`⚠️ Live session indexing failed: ${err instanceof Error ? err.message : String(err)}`),
+      state: liveIndexState,
+      // A close is teardown noise, not a failure; real errors still warn.
+      onError: (err) => reportLiveSessionIndexError(err, (message) => console.warn(message)),
     });
   });
 
@@ -445,6 +454,9 @@ export default function (pi: ExtensionAPI) {
   // DB-writing session_shutdown handler after this block — it would run after
   // close() and silently no-op.
   pi.on("session_shutdown", async (_event, ctx) => {
+    // First, before anything is closed: no further live-index timer may be
+    // queued for this session (#313).
+    closeLiveSessionIndex(liveIndexState);
     await initialization.close();
     if (lazy && !initialization.isReady()) {
       databaseClosed = true;
@@ -455,17 +467,7 @@ export default function (pi: ExtensionAPI) {
       measureLifecycleSync("shutdown.active-index", () => {
         const sessionFile = ctx.sessionManager.getSessionFile();
         if (sessionFile && fs.existsSync(sessionFile)) {
-          const sessionData = parseSessionFile(sessionFile);
-          if (sessionData) {
-            dbManager.withCorruptionRecovery(() => {
-              indexSession(dbManager, sessionData);
-              // Keep session_files metadata in sync with the final on-disk state.
-              // Pi appends the closing session entry on shutdown after the last
-              // message_end, so without this upsert the stored size/mtime would be
-              // stale and the next startup would re-parse this file unnecessarily.
-              upsertSessionFileMetadata(dbManager, sessionFile, sessionData.id);
-            });
-          }
+          indexSessionFromFile(dbManager, sessionFile);
         }
       });
     } catch {
@@ -474,7 +476,7 @@ export default function (pi: ExtensionAPI) {
       try {
         await measureLifecycle("shutdown.index-waits", () => Promise.all([
           waitForSessionBackfill(SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, backfillState),
-          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS),
+          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, liveIndexState),
         ]));
       } catch {
         // Best effort only — shutdown should not be held up by indexing errors.

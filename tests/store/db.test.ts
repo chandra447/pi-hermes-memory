@@ -4,11 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import Database from 'better-sqlite3';
-import { DatabaseManager, SQLITE_BUSY_TIMEOUT_MS, SQLITE_WAL_AUTOCHECKPOINT_PAGES } from '../../src/store/db.js';
+import { openSqliteDatabase } from '#sqlite';
+import type { SqliteDatabase } from '#sqlite';
+import { DatabaseManager, DATABASE_CLOSED_MESSAGE, isDatabaseClosedError, SQLITE_BUSY_TIMEOUT_MS, SQLITE_WAL_AUTOCHECKPOINT_PAGES } from '../../src/store/db.js';
 import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.js';
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe('DatabaseManager', () => {
+  const testRuntimeExecutable = process.versions.bun ? 'node' : process.execPath;
   let tmpDir: string;
   let dbManager: DatabaseManager;
 
@@ -19,10 +22,10 @@ describe('DatabaseManager', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
-  function assertQuickCheckOk(db: InstanceType<typeof Database>): void {
+  function assertQuickCheckOk(db: SqliteDatabase): void {
     const rows = db.prepare('PRAGMA quick_check').all() as Array<Record<string, unknown>>;
     assert.deepStrictEqual(rows.map((row) => Object.values(row)[0]), ['ok']);
   }
@@ -34,7 +37,7 @@ describe('DatabaseManager', () => {
   }
 
   function corruptRecoverableIndexPage(dbPath: string, indexName: string): void {
-    const db = new Database(dbPath);
+    const db = openSqliteDatabase(dbPath);
     const pageSize = db.pragma('page_size', { simple: true }) as number;
     const row = db.prepare(`
       SELECT pageno
@@ -55,7 +58,7 @@ describe('DatabaseManager', () => {
     }
     fs.writeFileSync(dbPath, buffer);
 
-    const checkDb = new Database(dbPath);
+    const checkDb = openSqliteDatabase(dbPath);
     try {
       const rows = checkDb.prepare('PRAGMA quick_check').all() as Array<Record<string, unknown>>;
       const ok = rows.length === 1 && Object.values(rows[0])[0] === 'ok';
@@ -93,10 +96,10 @@ describe('DatabaseManager', () => {
 
     it('waits for a concurrent writer instead of failing immediately', async () => {
       const db = dbManager.getDb();
-      const child = spawn(process.execPath, [
+      const child = spawn(testRuntimeExecutable, [
         '-e',
-        `const Database = require('better-sqlite3');
-         const db = new Database(process.argv[1]);
+        `const { DatabaseSync } = require('node:sqlite');
+         const db = new DatabaseSync(process.argv[1], { timeout: 5000 });
          db.exec('BEGIN IMMEDIATE');
          process.stdout.write('locked');
          setTimeout(() => { db.exec('COMMIT'); db.close(); }, 100);`,
@@ -182,6 +185,19 @@ describe('DatabaseManager', () => {
       assert.ok(tableNames.includes('message_fts'), 'message_fts table missing');
       assert.ok(tableNames.includes('memory_fts'), 'memory_fts table missing');
     });
+
+    it('indexes exact-content lookups within a memory scope', () => {
+      const db = dbManager.getDb();
+      for (const project of ['project IS NULL', 'project = ?']) {
+        for (const category of ['category IS NULL', 'category = ?']) {
+          const sql = `SELECT * FROM memories WHERE target = ? AND ${project} AND ${category} AND content = ? ORDER BY id ASC LIMIT 1`;
+          const params = ['failure', ...(project.endsWith('?') ? ['p'] : []), ...(category.endsWith('?') ? ['failure'] : []), 'x'];
+          const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+          assert.match(plan.map((row) => row.detail).join('\n'), /idx_memories_scope_content \(target=\? AND project=\? AND category=\? AND content=\?\)/, sql);
+        }
+      }
+    });
+
     it('rebuilds existing unicode61 FTS tables and preserves indexed data', () => {
       const db = dbManager.getDb();
       db.prepare(`
@@ -351,7 +367,7 @@ describe('DatabaseManager', () => {
 
     it('should migrate legacy memories table without category column', () => {
       const dbPath = path.join(tmpDir, 'sessions.db');
-      const legacyDb = new Database(dbPath);
+      const legacyDb = openSqliteDatabase(dbPath);
 
       legacyDb.exec(`
         CREATE TABLE memories (
@@ -382,7 +398,7 @@ describe('DatabaseManager', () => {
 
     it('should migrate legacy sessions table without project column', () => {
       const dbPath = path.join(tmpDir, 'sessions.db');
-      const legacyDb = new Database(dbPath);
+      const legacyDb = openSqliteDatabase(dbPath);
 
       legacyDb.exec(`
         CREATE TABLE sessions (
@@ -421,7 +437,7 @@ describe('DatabaseManager', () => {
 
     it('should migrate legacy memories table without project column', () => {
       const dbPath = path.join(tmpDir, 'sessions.db');
-      const legacyDb = new Database(dbPath);
+      const legacyDb = openSqliteDatabase(dbPath);
 
       legacyDb.exec(`
         CREATE TABLE memories (
@@ -457,7 +473,7 @@ describe('DatabaseManager', () => {
 
     it('should migrate legacy target CHECK constraint to allow failure entries', () => {
       const dbPath = path.join(tmpDir, 'sessions.db');
-      const legacyDb = new Database(dbPath);
+      const legacyDb = openSqliteDatabase(dbPath);
 
       legacyDb.exec(`
         CREATE TABLE memories (
@@ -496,11 +512,11 @@ describe('DatabaseManager', () => {
 
       const indexes = migratedDb.prepare(`
         SELECT name FROM sqlite_master
-        WHERE type = 'index' AND name IN ('idx_memories_project', 'idx_memories_target', 'idx_memories_category')
+        WHERE type = 'index' AND name IN ('idx_memories_project', 'idx_memories_target', 'idx_memories_category', 'idx_memories_scope_content')
       `).all() as Array<{ name: string }>;
       assert.deepStrictEqual(
         indexes.map((row) => row.name).sort(),
-        ['idx_memories_category', 'idx_memories_project', 'idx_memories_target'],
+        ['idx_memories_category', 'idx_memories_project', 'idx_memories_scope_content', 'idx_memories_target'],
       );
 
       migratedManager.close();
@@ -517,11 +533,11 @@ describe('DatabaseManager', () => {
       const coordinator = new AtomicLockCoordinator(lockDbPath);
       const lease = coordinator.tryAcquire(lockKey, { staleMs: 10_000 });
       assert.ok(lease);
-      spawn(process.execPath, [
+      spawn(testRuntimeExecutable, [
         '-e',
         `setTimeout(() => {
-          const Database = require('better-sqlite3');
-          const db = new Database(process.argv[1]);
+          const { DatabaseSync } = require('node:sqlite');
+          const db = new DatabaseSync(process.argv[1], { timeout: 5000 });
           db.prepare('DELETE FROM locks WHERE lock_key = ? AND token = ?').run(process.argv[2], process.argv[3]);
           db.close();
         }, 100)`,
@@ -546,7 +562,7 @@ describe('DatabaseManager', () => {
       const lockDbPath = path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite');
       const coordinator = new AtomicLockCoordinator(lockDbPath);
       coordinator.tryAcquire('schema-init', { staleMs: 50 })!.release();
-      const lockDb = new Database(lockDbPath);
+      const lockDb = openSqliteDatabase(lockDbPath);
       lockDb.prepare(`
         INSERT INTO locks (lock_key, token, pid, acquired_at)
         VALUES (?, 'dead-owner', 999999, ?)
@@ -556,7 +572,7 @@ describe('DatabaseManager', () => {
       dbManager = new DatabaseManager(tmpDir, { recoveryLockStaleMs: 50 });
       const db = dbManager.getDb();
 
-      assertQuickCheckOk(db as InstanceType<typeof Database>);
+      assertQuickCheckOk(db);
     });
 
     it('aborts destructive recovery rename when the recovery lease was stolen mid-flight', () => {
@@ -576,7 +592,7 @@ describe('DatabaseManager', () => {
           const canonicalDbPath = fs.realpathSync(path.join(tmpDir, 'sessions.db'));
           const lockDbPath = path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite');
           const lockKey = `recovery:${canonicalDbPath}`;
-          const lockDb = new Database(lockDbPath);
+          const lockDb = openSqliteDatabase(lockDbPath);
           try {
             lockDb.prepare('UPDATE locks SET acquired_at = ? WHERE lock_key = ?').run(Date.now() - 100_000, lockKey);
           } finally {
@@ -650,7 +666,7 @@ describe('DatabaseManager', () => {
       const directManager = new DatabaseManager(realDir);
       try {
         const directDb = directManager.getDb();
-        assertQuickCheckOk(directDb as InstanceType<typeof Database>);
+        assertQuickCheckOk(directDb as SqliteDatabase);
         assert.deepEqual(
           directDb.prepare("SELECT value FROM extension_metadata WHERE key = 'alias-write'").get(),
           { value: 'kept' },
@@ -678,12 +694,12 @@ describe('DatabaseManager', () => {
       fs.writeFileSync(realDbPath, 'not a sqlite database');
 
       try {
-        assertQuickCheckOk(aliasManager.getDb() as InstanceType<typeof Database>);
+        assertQuickCheckOk(aliasManager.getDb() as SqliteDatabase);
       } finally {
         aliasManager.close();
       }
       assert.equal(fs.lstatSync(aliasDbPath).isSymbolicLink(), true);
-      const directDb = new Database(realDbPath);
+      const directDb = openSqliteDatabase(realDbPath);
       try {
         assertQuickCheckOk(directDb);
       } finally {
@@ -757,7 +773,7 @@ describe('DatabaseManager', () => {
 
       assert.ok(db);
       assert.strictEqual(dbManager.getLastRecovery()?.strategy, 'recreated-empty');
-      assertQuickCheckOk(db as InstanceType<typeof Database>);
+      assertQuickCheckOk(db as SqliteDatabase);
     });
 
     it('keeps verified recovery successful and clears a failed release before retry', () => {
@@ -883,7 +899,7 @@ describe('DatabaseManager', () => {
       assert.deepStrictEqual(dbManager.getStats(), { sessions: 1, messages: 50, memories: 1 });
       const memory = repairedDb.prepare('SELECT content FROM memories WHERE content = ?').get('recoverable memory') as { content: string } | undefined;
       assert.ok(memory);
-      assertQuickCheckOk(repairedDb as InstanceType<typeof Database>);
+      assertQuickCheckOk(repairedDb as SqliteDatabase);
       assert.ok(fs.readdirSync(tmpDir).some((name) => name.startsWith('sessions.db.corrupt-')), 'corrupt DB should be quarantined');
     });
 
@@ -903,7 +919,7 @@ describe('DatabaseManager', () => {
 
       assert.strictEqual(dbManager.getLastRecovery()?.strategy, 'rebuilt');
       assert.deepStrictEqual(dbManager.getStats(), { sessions: 1, messages: 0, memories: 0 });
-      assertQuickCheckOk(recoveredDb as InstanceType<typeof Database>);
+      assertQuickCheckOk(recoveredDb as SqliteDatabase);
       assert.ok(fs.readdirSync(tmpDir).some((name) => name.startsWith('sessions.db.corrupt-')), 'corrupt DB should be quarantined');
     });
 
@@ -946,7 +962,7 @@ describe('DatabaseManager', () => {
 
       assert.strictEqual(dbManager.getLastRecovery()?.strategy, 'recreated-empty');
       assert.deepStrictEqual(dbManager.getStats(), { sessions: 0, messages: 0, memories: 0 });
-      assertQuickCheckOk(db as InstanceType<typeof Database>);
+      assertQuickCheckOk(db as SqliteDatabase);
       assert.ok(fs.readdirSync(tmpDir).some((name) => name.startsWith('sessions.db.corrupt-')), 'unrecoverable DB should be quarantined');
     });
 
@@ -1072,6 +1088,16 @@ describe('DatabaseManager', () => {
           VALUES (?, ?, ?, ?, ?)
         `).run('bad-msg', 'nonexistent-session', 'user', 'test', '2026-05-03T00:00:00Z');
       }, /FOREIGN KEY/);
+    });
+  });
+
+  describe('isDatabaseClosedError', () => {
+    it('matches only the intentional-close sentinel', () => {
+      assert.equal(isDatabaseClosedError(new Error(DATABASE_CLOSED_MESSAGE)), true);
+      assert.equal(isDatabaseClosedError(new Error('Memory session has shut down now')), false);
+      assert.equal(isDatabaseClosedError(new Error('database is locked')), false);
+      assert.equal(isDatabaseClosedError(new Error('Legacy sessions.db migration is pending')), false);
+      assert.equal(isDatabaseClosedError(DATABASE_CLOSED_MESSAGE), false);
     });
   });
 });

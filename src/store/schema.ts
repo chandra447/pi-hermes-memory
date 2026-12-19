@@ -33,6 +33,7 @@ export const SCHEMA_SQL = `
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     size INTEGER NOT NULL,
     mtime_ms INTEGER NOT NULL,
+    projection TEXT NOT NULL DEFAULT '[]',
     indexed_at TEXT NOT NULL
   );
 
@@ -43,6 +44,7 @@ export const SCHEMA_SQL = `
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
     content TEXT NOT NULL,
     timestamp TEXT NOT NULL,
+    custom_type TEXT,
     tool_calls TEXT
   );
 
@@ -114,6 +116,7 @@ export const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project);
   CREATE INDEX IF NOT EXISTS idx_memories_target ON memories(target);
   CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
+  CREATE INDEX IF NOT EXISTS idx_memories_scope_content ON memories(target, project, category, content);
   CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
   CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
   CREATE INDEX IF NOT EXISTS idx_session_files_session_id ON session_files(session_id);

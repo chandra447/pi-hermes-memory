@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../constants.js';
 import { DatabaseManager } from './db.js';
-import { parseSessionFile, getSessionFiles, type ParsedSession } from './session-parser.js';
+import { parseMessageEntry, parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } from './session-parser.js';
 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -27,6 +27,12 @@ export interface BulkIndexResult {
   reachedLimit?: boolean;
   /** Session files skipped because their mtime is outside the retention window. */
   expiredSkipped?: number;
+  /**
+   * JSONL files skipped because their first line is not a `{"type":"session"}`
+   * header (see isSessionFile). Non-session extension artifacts living in the
+   * shared sessions directory land here instead of surfacing as parse errors.
+   */
+  nonSessionSkipped?: number;
 }
 
 interface SessionFileMetadata {
@@ -47,6 +53,12 @@ export interface IncrementalIndexOptions {
    * startup. Omit/0 to index every file (backwards-compatible default).
    */
   retentionCutoffMs?: number;
+  /**
+   * First-level directory names (exact or `*` globs) under the sessions root
+   * to skip entirely, from the `sessionIndexExclude` config. Applies only to
+   * the all-projects scan; an explicit projectDir is never filtered.
+   */
+  excludeDirs?: string[];
 }
 
 /**
@@ -82,11 +94,20 @@ export function indexSession(dbManager: DatabaseManager, session: ParsedSession)
   return dbManager.withCorruptionRecovery(() => indexSessionOnce(dbManager, session));
 }
 
-function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession): IndexResult {
+/** Capture the file stamp before reading so a concurrent append remains eligible for backfill. */
+export function indexSessionFromFile(dbManager: DatabaseManager, filePath: string): IndexResult | null {
+  const metadata = getSessionFileMetadata(filePath);
+  const session = parseSessionFile(filePath, dbManager.userMessageCustomTypes);
+  if (!session) return null;
+  return dbManager.withCorruptionRecovery(() => indexSessionOnce(dbManager, session, metadata));
+}
+
+function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession, metadata?: SessionFileMetadata): IndexResult {
   const db = dbManager.getDb();
 
   const existingSession = db.prepare('SELECT id FROM sessions WHERE id = ?').get(session.id) as { id: string } | undefined;
-  const before = db.prepare('SELECT COUNT(*) as count FROM messages WHERE session_id = ?').get(session.id) as { count: number };
+  let added = 0;
+  let removed = 0;
 
   const insertSession = db.prepare(`
     INSERT OR IGNORE INTO sessions (id, project, cwd, started_at, ended_at, message_count)
@@ -94,8 +115,8 @@ function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession): I
   `);
 
   const insertMsg = db.prepare(`
-    INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls, custom_type)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
 
   const updateSession = db.prepare(`
@@ -117,18 +138,24 @@ function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession): I
       session.messages.length
     );
 
+    removed = db.prepare(`
+      DELETE FROM messages WHERE session_id = ? AND custom_type IS NOT NULL
+        AND custom_type NOT IN (SELECT value FROM json_each(?))
+    `).run(session.id, dbManager.sessionProjectionKey).changes;
     for (const msg of session.messages) {
-      insertMsg.run(
+      added += insertMsg.run(
         msg.id,
         session.id,
         msg.role,
         truncateMessageContent(msg.content),
         msg.timestamp,
-        msg.toolCalls ? JSON.stringify(msg.toolCalls) : null
-      );
+        msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
+        msg.customType ?? null,
+      ).changes;
     }
 
     updateSession.run(session.project, session.cwd, session.endedAt, session.id, session.id);
+    if (metadata) upsertSessionFileMetadata(dbManager, metadata.path, session.id, metadata);
   };
 
   if (db.transaction) {
@@ -138,10 +165,7 @@ function indexSessionOnce(dbManager: DatabaseManager, session: ParsedSession): I
     writeSession();
   }
 
-  const after = db.prepare('SELECT COUNT(*) as count FROM messages WHERE session_id = ?').get(session.id) as { count: number };
-  const messagesIndexed = after.count - before.count;
-
-  return { sessionId: session.id, messagesIndexed, skipped: Boolean(existingSession) && messagesIndexed === 0 };
+  return { sessionId: session.id, messagesIndexed: added, skipped: Boolean(existingSession) && !added && !removed };
 }
 
 type SessionManagerSnapshot = {
@@ -150,80 +174,12 @@ type SessionManagerSnapshot = {
   getSessionFile?: () => string | undefined;
 };
 
-type SessionMessageEntryLike = {
-  type?: unknown;
-  id?: unknown;
-  timestamp?: unknown;
-  message?: {
-    role?: unknown;
-    content?: unknown;
-  };
-};
-
-function extractTextContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-
-  const parts: string[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue;
-    const b = block as Record<string, unknown>;
-
-    switch (b.type) {
-      case 'text':
-        if (typeof b.text === 'string') parts.push(b.text);
-        break;
-      case 'tool_result':
-        // Tool results can contain unbounded file or command output. Tool
-        // calls are indexed separately, so retaining their output adds bloat
-        // without improving session search.
-        break;
-    }
-  }
-
-  return parts.join('\n').trim();
-}
-
-function extractToolCalls(content: unknown): string[] | undefined {
-  if (!Array.isArray(content)) return undefined;
-
-  const toolNames: string[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue;
-    const b = block as Record<string, unknown>;
-    if ((b.type === 'toolCall' || b.type === 'tool_use') && typeof b.name === 'string') {
-      toolNames.push(b.name);
-    }
-  }
-  return toolNames.length > 0 ? toolNames : undefined;
-}
-
-function parseMessageEntry(entry: unknown): ParsedSession['messages'][number] | null {
-  if (!entry || typeof entry !== 'object') return null;
-  const e = entry as SessionMessageEntryLike;
-  if (e.type !== 'message' || typeof e.id !== 'string' || typeof e.timestamp !== 'string' || !e.message) return null;
-
-  const role = e.message.role;
-  if (role !== 'user' && role !== 'assistant' && role !== 'system') return null;
-
-  const content = extractTextContent(e.message.content);
-  if (!content) return null;
-
-  return {
-    id: e.id,
-    role,
-    content,
-    timestamp: e.timestamp,
-    toolCalls: role === 'assistant' ? extractToolCalls(e.message.content) : undefined,
-  };
-}
-
-export function parseSessionManagerSnapshot(sessionManager: SessionManagerSnapshot): ParsedSession | null {
+export function parseSessionManagerSnapshot(sessionManager: SessionManagerSnapshot, types?: readonly string[]): ParsedSession | null {
   const header = sessionManager.getHeader();
   if (!header?.id || !header.cwd || !header.timestamp) return null;
 
   const messages = sessionManager.getEntries()
-    .map(parseMessageEntry)
+    .map(entry => parseMessageEntry(entry, types))
     .filter((msg): msg is ParsedSession['messages'][number] => msg !== null);
 
   return {
@@ -237,7 +193,7 @@ export function parseSessionManagerSnapshot(sessionManager: SessionManagerSnapsh
 }
 
 export function indexCurrentSession(dbManager: DatabaseManager, sessionManager: SessionManagerSnapshot): IndexResult | null {
-  const session = parseSessionManagerSnapshot(sessionManager);
+  const session = parseSessionManagerSnapshot(sessionManager, dbManager.userMessageCustomTypes);
   if (!session) return null;
   return indexSession(dbManager, session);
 }
@@ -250,12 +206,8 @@ function indexLiveSessionOnce(dbManager: DatabaseManager, sessionManager: Sessio
   const sessionFile = sessionManager.getSessionFile?.();
   if (sessionManager.getSessionFile && !sessionFile) return null;
   if (sessionFile && fs.existsSync(sessionFile)) {
-    const session = parseSessionFile(sessionFile);
-    if (session) {
-      const result = indexSession(dbManager, session);
-      upsertSessionFileMetadata(dbManager, sessionFile, session.id);
-      return result;
-    }
+    const result = indexSessionFromFile(dbManager, sessionFile);
+    if (result) return result;
   }
 
   return indexCurrentSession(dbManager, sessionManager);
@@ -314,13 +266,13 @@ function getSessionFileMetadata(filePath: string): SessionFileMetadata {
   return { path: filePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
 }
 
-function getStoredSessionFileMetadata(dbManager: DatabaseManager, filePath: string): { size: number; mtime_ms: number } | undefined {
-  return dbManager.getDb().prepare('SELECT size, mtime_ms FROM session_files WHERE path = ?').get(filePath) as { size: number; mtime_ms: number } | undefined;
+function getStoredSessionFileMetadata(dbManager: DatabaseManager, filePath: string): { size: number; mtime_ms: number; projection: string } | undefined {
+  return dbManager.getDb().prepare('SELECT size, mtime_ms, projection FROM session_files WHERE path = ?').get(filePath) as { size: number; mtime_ms: number; projection: string } | undefined;
 }
 
 function storedSessionFileMatches(dbManager: DatabaseManager, metadata: SessionFileMetadata): boolean {
   const row = getStoredSessionFileMetadata(dbManager, metadata.path);
-  return Boolean(row && row.size === metadata.size && row.mtime_ms === metadata.mtimeMs);
+  return Boolean(row && row.size === metadata.size && row.mtime_ms === metadata.mtimeMs && row.projection === dbManager.sessionProjectionKey);
 }
 
 export function upsertSessionFileMetadata(
@@ -332,14 +284,15 @@ export function upsertSessionFileMetadata(
 ): void {
   const db = dbManager.getDb();
   db.prepare(`
-    INSERT INTO session_files (path, session_id, size, mtime_ms, indexed_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO session_files (path, session_id, size, mtime_ms, indexed_at, projection)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(path) DO UPDATE SET
       session_id = excluded.session_id,
       size = excluded.size,
       mtime_ms = excluded.mtime_ms,
+      projection = excluded.projection,
       indexed_at = excluded.indexed_at
-  `).run(metadata.path, sessionId, metadata.size, metadata.mtimeMs, indexedAt.toISOString());
+  `).run(metadata.path, sessionId, metadata.size, metadata.mtimeMs, indexedAt.toISOString(), dbManager.sessionProjectionKey);
 }
 
 function emptyBulkIndexResult(): BulkIndexResult {
@@ -352,17 +305,23 @@ function emptyBulkIndexResult(): BulkIndexResult {
   };
 }
 
-function indexSessionFile(dbManager: DatabaseManager, file: string, result: BulkIndexResult): void {
+function indexSessionFile(dbManager: DatabaseManager, file: string, result: BulkIndexResult, alreadySniffed = false): void {
+  if (!alreadySniffed && !isSessionFile(file)) {
+    // Not a session JSONL (extension artifact in the shared sessions dir):
+    // skip silently — this is expected content, not an indexing failure, and
+    // not even a "processed" candidate file.
+    result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+    return;
+  }
+
   result.sessionsProcessed++;
 
-  const session = parseSessionFile(file);
-  if (!session) {
+  const indexResult = indexSessionFromFile(dbManager, file);
+  if (!indexResult) {
     result.errors.push(`Failed to parse: ${file}`);
     return;
   }
 
-  const indexResult = indexSession(dbManager, session);
-  upsertSessionFileMetadata(dbManager, file, session.id);
   if (indexResult.skipped) {
     result.sessionsSkipped++;
   } else {
@@ -389,8 +348,9 @@ export function indexAllSessions(
   sessionsDir: string,
   projectDir?: string,
   retentionCutoffMs = 0,
+  excludeDirs: string[] = [],
 ): BulkIndexResult {
-  const files = getSessionFiles(sessionsDir, projectDir);
+  const files = getSessionFiles(sessionsDir, projectDir, excludeDirs);
   const result = emptyBulkIndexResult();
   let expiredSkipped = 0;
 
@@ -432,7 +392,7 @@ export function indexChangedSessions(
   sessionsDir: string,
   options: IncrementalIndexOptions = {},
 ): BulkIndexResult {
-  const files = getSessionFiles(sessionsDir, options.projectDir);
+  const files = getSessionFiles(sessionsDir, options.projectDir, options.excludeDirs);
   const maxFilesToIndex = options.maxFilesToIndex ?? 50;
   const result = emptyBulkIndexResult();
 
@@ -456,6 +416,14 @@ export function indexChangedSessions(
         result.sessionsSkipped++;
         continue;
       }
+      if (!isSessionFile(file)) {
+        // Extension artifacts in the shared sessions dir: never queued, never
+        // counted against the per-startup cap, never surfaced as errors.
+        // Sniffed only here — indexSessionFile below is told it's already done,
+        // and steady-state (stored-match) files never pay the sniff at all.
+        result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+        continue;
+      }
       changed.push(metadata);
     } catch (err) {
       result.errors.push(`Error indexing ${file}: ${err instanceof Error ? err.message : String(err)}`);
@@ -470,7 +438,7 @@ export function indexChangedSessions(
       break;
     }
     try {
-      indexSessionFile(dbManager, metadata.path, result);
+      indexSessionFile(dbManager, metadata.path, result, true);
     } catch (err) {
       result.errors.push(`Error indexing ${metadata.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -481,9 +449,11 @@ export function indexChangedSessions(
 
 /**
  * Cheaply count session JSONL files in the same scope indexAllSessions scans.
+ * sessionOnly (default true) applies the same sniffing + exclusions the
+ * indexing paths use, so the count never overstates work that will be skipped.
  */
-export function countSessionFiles(sessionsDir: string): number {
-  return getSessionFiles(sessionsDir).length;
+export function countSessionFiles(sessionsDir: string, excludeDirs: string[] = [], sessionOnly = true): number {
+  return getSessionFiles(sessionsDir, undefined, excludeDirs, sessionOnly).length;
 }
 
 function getLastBackfillTimestamp(dbManager: DatabaseManager): string | null {
@@ -510,23 +480,31 @@ export function needsBackfill(
   sessionsDir: string,
   now = new Date(),
   retentionCutoffMs = 0,
+  excludeDirs: string[] = [],
 ): boolean {
-  const db = dbManager.getDb();
-  const files = getSessionFiles(sessionsDir);
-  const indexed = db.prepare('SELECT COUNT(*) as count FROM sessions').get() as { count: number };
+  // Enumerate WITHOUT sniffing: the sniff belongs to the per-file loop below so
+  // it only runs for files that actually lack a stored-match. Mirrors
+  // indexChangedSessions' I/O ordering: a steady-state startup (everything
+  // indexed) stays a readdir + stat + cheap DB lookup pass — no open + read
+  // per session file inside session_start. Excluded dirs are dropped here.
+  const files = getSessionFiles(sessionsDir, undefined, excludeDirs, false);
 
   if (retentionCutoffMs <= 0) {
-    // Retention disabled: keep the historical cheap path — a plain file-count
-    // vs row-count comparison decides before any per-file stat work, so
-    // large session directories stay fast on startup.
-    if (files.length > indexed.count) {
-      return true;
-    }
-
+    // Retention disabled. The historical `files.length > indexed.count` fast
+    // path is deliberately gone: with non-session artifacts in the tree it
+    // over-counts files that will never receive session_files rows, so it
+    // returned true on every startup — the exact churn this preflight must
+    // terminate. The metadata loop below is stat + indexed-DB lookups only
+    // for steady state, which is cheap enough to always pay.
     for (const file of files) {
       try {
         const metadata = getSessionFileMetadata(file);
         if (storedSessionFileMatches(dbManager, metadata)) continue;
+        // Unstamped or changed: only now is the sniff worth its cost. A
+        // non-session artifact never gets a stamp, so it must not demand a
+        // backfill (continue = non-work) — otherwise artifact-heavy machines
+        // would reschedule the deferred pass on every launch forever.
+        if (!isSessionFile(file)) continue;
         return true;
       } catch {
         // An unreadable or malformed session file still needs indexing.
@@ -542,14 +520,19 @@ export function needsBackfill(
   // the window there is no work at all. Returning here (instead of falling
   // through to the periodic timestamp check) keeps an all-expired store from
   // scheduling an empty backfill on every startup before a timestamp is ever
-  // written.
+  // written. hasRetainedFile keeps its raw meaning (any retained, non-excluded
+  // file, artifacts included) so the periodic-timestamp behavior is unchanged.
   let hasRetainedFile = false;
   for (const file of files) {
     try {
       const metadata = getSessionFileMetadata(file);
       if (!isWithinRetention(metadata.mtimeMs, retentionCutoffMs)) continue;
       hasRetainedFile = true;
-      if (!storedSessionFileMatches(dbManager, metadata)) return true;
+      if (!storedSessionFileMatches(dbManager, metadata)) {
+        // Sniff only unstamped files (same ordering as the branch above):
+        // artifacts are non-work and must not demand a backfill.
+        if (isSessionFile(file)) return true;
+      }
     } catch {
       return true;
     }

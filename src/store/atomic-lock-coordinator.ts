@@ -1,23 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { isBunRuntime, loadBetterSqlite3 } from './sqlite-native.js';
-
-type StatementLike = {
-  run: (...args: unknown[]) => unknown;
-  get: (...args: unknown[]) => unknown;
-  all: (...args: unknown[]) => unknown[];
-};
-
-type DatabaseLike = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: () => void;
-};
-
-type DatabaseCtor = new (dbPath: string) => DatabaseLike;
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.js';
 
 export interface AtomicLockOptions {
   staleMs: number;
@@ -38,25 +23,6 @@ export interface AtomicLockCoordinatorOptions {
   pid?: number;
   incarnation?: string;
   probeIncarnation?: (pid: number) => string | null;
-}
-
-let cachedDatabaseCtor: DatabaseCtor | null = null;
-
-/**
- * Resolved on first use, never at import time — see the same note in db.ts.
- * Compiled Pi cannot resolve better-sqlite3 at all, so Bun must take bun:sqlite.
- */
-function getDatabaseCtor(): DatabaseCtor {
-  if (!cachedDatabaseCtor) {
-    const require = createRequire(import.meta.url);
-    if (isBunRuntime()) {
-      const bunSqlite = require('bun:sqlite') as { Database: DatabaseCtor };
-      cachedDatabaseCtor = bunSqlite.Database;
-    } else {
-      cachedDatabaseCtor = loadBetterSqlite3({ requireImpl: require }) as DatabaseCtor;
-    }
-  }
-  return cachedDatabaseCtor;
 }
 
 function processIsAlive(pid: number): boolean {
@@ -115,6 +81,8 @@ const DEAD_LOCK_SWEEP_GRACE_MS = 60_000;
 const DEAD_LOCK_SWEEP_INTERVAL_MS = 60_000;
 const pendingReleases = new Map<string, () => void>();
 const sharedCoordinators = new Map<string, AtomicLockCoordinator>();
+/** Every coordinator that currently holds an open connection, shared or not. */
+const openCoordinators = new Set<AtomicLockCoordinator>();
 
 export class AtomicLockCoordinator {
   private readonly pid: number;
@@ -322,6 +290,7 @@ export class AtomicLockCoordinator {
   private discardCachedDb(): void {
     const db = this.cachedDb;
     this.cachedDb = null;
+    openCoordinators.delete(this);
     if (db) {
       try { db.close(); } catch {}
     }
@@ -331,7 +300,7 @@ export class AtomicLockCoordinator {
     if (this.cachedDb) return this.cachedDb;
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     const existed = fs.existsSync(this.dbPath);
-    const db = new (getDatabaseCtor())(this.dbPath);
+    const db = openSqliteDatabase(this.dbPath);
     try {
       db.exec(`
         PRAGMA busy_timeout = 5000;
@@ -355,6 +324,7 @@ export class AtomicLockCoordinator {
       }
       if (!existed) fs.chmodSync(this.dbPath, 0o600);
       this.cachedDb = db;
+      openCoordinators.add(this);
       return db;
     } catch (error) {
       db.close();
@@ -379,5 +349,21 @@ export class AtomicLockCoordinator {
       sharedCoordinators.set(key, coordinator);
     }
     return coordinator;
+  }
+
+  /**
+   * Close every coordinator connection this process holds open.
+   *
+   * Windows refuses to delete a directory while any file inside it is still
+   * open, so anything that removes a store directory (tests, maintenance
+   * tooling) has to drop the pinned connections first — including the ones
+   * created directly via `new AtomicLockCoordinator(...)`, which the shared
+   * registry does not know about. Later calls open fresh connections, so
+   * callers do not need to re-register anything.
+   */
+  static closeHandles(): void {
+    for (const coordinator of [...openCoordinators]) coordinator.discardCachedDb();
+    openCoordinators.clear();
+    sharedCoordinators.clear();
   }
 }
