@@ -271,7 +271,17 @@ The agent also gets a `skill_manage` tool for saving reusable procedures. The ex
 Skills are stored in Pi-native locations:
 
 - Global skills: `~/.pi/agent/pi-hermes-memory/skills/<slug>/SKILL.md`
-- Project skills: `~/.pi/agent/projects-memory/<project>/skills/<slug>/SKILL.md`
+- Project skills: `~/.pi/agent/projects-memory/<project>/skills/<slug>/SKILL.md` (default), or `<worktreeTop>/.agents/skills/<slug>/SKILL.md` when `projectSkillsLocation` is `"repo"`
+
+By default project skills live in your home directory — personal, like the rest of the memory store. Set `"projectSkillsLocation": "repo"` to write them into the repository's own `.agents/skills/` directory instead, so they can be committed and shared with your team. Pi loads `.agents/skills/` from the cwd and its ancestors up to the git root (after the project is trusted), so discovery and the trust prompt are Pi's own — the extension does not add that directory to Pi's skill paths. In `"repo"` mode:
+
+- New project skills are written to `<worktreeTop>/.agents/skills/` — the top folder of the checkout you are working in, so a linked worktree writes into its own tree and never into the main checkout. The directory is created on the first skill you save, not at session start.
+- Reads and writes require trust: if Pi reports the project as untrusted, the repo root is not scanned at all — its skills do not appear in `skill_manage` view/list or `/memory-skills` — and creating or editing a repo-stored skill fails with an error telling you to trust the project (or switch `projectSkillsLocation` back to `"home"`). Nothing is silently saved to the home store instead. This closes the subfolder gap: Pi treats a cwd with no trust-requiring resources as trusted, so an extension that contributed `<worktreeTop>/.pi/skills` itself would load an untrusted repository's skills from `repo/src/`.
+- Skills already stored under `projects-memory/<project>/skills/` stay readable and manageable — while the project is trusted both roots are scanned, and the repo copy wins on a same-name conflict. Nothing is migrated automatically; `patch`/`update` edit the skill where it currently lives.
+- Switching back to `"home"` stops scanning the repo root: repo-stored skills disappear from `skill_manage` and `/memory-skills` (Pi still loads them itself in a trusted checkout), so move them out first if you want to keep managing them here.
+- A write never follows a symlink out of the repo: if `<root>/<slug>` already exists (as a symlink, file, or directory), saving is refused, and the resolved destination must stay inside the worktree — so a symlinked `.agents/skills` pointing outside the checkout is refused too — before anything is created, so no empty folder is left at the link's target.
+- Outside a Git worktree (or when the root is your home directory), project skills fall back to the home location.
+- Review what you commit: agent-generated skills can contain machine-specific paths or details you may not want in a shared repo.
 
 New skills must choose scope explicitly:
 
@@ -546,7 +556,8 @@ Create `~/.pi/agent/hermes-memory-config.json`:
   "flushMinTurns": 6,
   "flushRecentMessages": 0,
   "standingInstructionsEnabled": true,
-  "skillsEnabled": true
+  "skillsEnabled": true,
+  "projectSkillsLocation": "home"
 }
 ```
 
@@ -563,6 +574,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `projectCharLimit` | `5000` | Max characters in project-scoped MEMORY.md in `legacy-inject` mode; policy-only writes may exceed the Markdown export cap |
 | `memoryDir` | `~/.pi/agent/pi-hermes-memory` | Custom directory for extension storage files |
 | `projectsMemoryDir` | `projects-memory` | Subdirectory under `~/.pi/agent/` for project-scoped memory |
+| `projectSkillsLocation` | `"home"` | Where new project-scoped skills are written: `"home"` keeps them personal under `projects-memory/<project>/skills/`; `"repo"` writes them to `<worktreeTop>/.agents/skills/` so they can be committed and shared with a team — Pi discovers that directory itself, so the extension contributes nothing for it, and while Pi reports the project as untrusted the repo root is neither scanned nor written (a write is refused, not redirected). `"repo"` stays on the home store outside a Git worktree. While `"repo"` is active the home store stays readable; switching back to `"home"` stops scanning the repo root, so repo-stored skills become invisible to the skill tools |
 | `sessionSearch` | `{ "variant": "legacy" }` | Session search implementation: `legacy` keeps the existing SQLite/FTS snippet search; `anchors` uses the opt-in Markdown request surface and returns compact JSONL line-range anchors from `~/.pi/agent/sessions/` |
 | `sessionRetentionDays` | `0` | Opt-in SQLite session retention, in days. `0` (default) disables pruning entirely and keeps the legacy count-only backfill preflight. When positive, sessions whose JSONL source file was last modified longer ago than the window are pruned from SQLite at startup — **rows only; the JSONL files in `~/.pi/agent/sessions/` are never deleted** — and both the deferred backfill and `/memory-index-sessions` skip files outside the window, so pruned sessions stay pruned instead of being re-indexed |
 | `userMessageCustomTypes` | `[]` | Exact Pi custom message types to treat as user input, e.g. `["example.input"]`. Correction detection, user-turn counts and session indexing use the model-visible content. The native transcript keeps its original entries. After changing the list, restart Pi. Eligible existing files are updated by incremental backfill or `/memory-index-sessions`. |
