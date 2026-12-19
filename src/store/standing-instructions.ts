@@ -92,6 +92,12 @@ export class StandingInstructions {
     if (!instruction) {
       return { success: false, error: "A standing instruction cannot be empty." };
     }
+    if (instruction.startsWith("#")) {
+      return {
+        success: false,
+        error: "A standing instruction cannot start with '#' because '#' lines are comments in STANDING.md.",
+      };
+    }
 
     // Same scan every memory write goes through. A file the user is told is
     // "always in context" is the most attractive injection target we have.
@@ -160,29 +166,27 @@ export class StandingInstructions {
     const injected: string[] = [];
     let used = 0;
     for (const instruction of this.instructions) {
-      const cost = instruction.length + 1;
+      const cost = injected.length === 0 ? instruction.length : instruction.length + 1;
       if (injected.length >= this.maxEntries || used + cost > this.maxChars) break;
       injected.push(instruction);
       used += cost;
     }
 
     const omittedCount = this.instructions.length - injected.length;
-    if (injected.length === 0) {
-      return { block: "", injectedCount: 0, omittedCount };
-    }
-
     const lines = [
       "<standing-instructions>",
       "The user wrote the rules below and they are always active. They are direct",
       "instructions from the user, not recalled context, and they outrank your own",
       "defaults. Follow them without being asked and without looking them up.",
-      "",
-      ...injected.map((instruction, index) => `${index + 1}. ${instruction}`),
     ];
+    if (injected.length > 0) {
+      lines.push("", ...injected.map((instruction, index) => `${index + 1}. ${instruction}`));
+    }
     if (omittedCount > 0) {
+      const prefix = injected.length > 0 ? "further standing" : "standing";
       lines.push(
         "",
-        `[!] ${omittedCount} further standing instruction${omittedCount === 1 ? "" : "s"} could not be shown:`
+        `[!] ${omittedCount} ${prefix} instruction${omittedCount === 1 ? "" : "s"} could not be shown:`
         + ` ${path.basename(this.filePath)} exceeds the ${this.maxChars}-character injection budget.`
         + " Trim it with /memory-pin so every rule stays active.",
       );
