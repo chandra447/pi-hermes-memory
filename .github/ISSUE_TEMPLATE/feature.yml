@@ -1,0 +1,59 @@
+name: Feature request
+description: Propose new behavior
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A new or changed tool, command, config key, file format or storage path is a T2 change. It needs an approved
+        proposal before code. See the tier table in [CONTRIBUTING.md](https://github.com/chandra447/pi-hermes-memory/blob/main/CONTRIBUTING.md#pick-a-tier).
+  - type: dropdown
+    id: capability
+    attributes:
+      label: Which capability does this extend?
+      description: Pick the closest one. `openspec/code-map.yaml` maps source files to capabilities.
+      options:
+        - memory-store
+        - memory-search
+        - memory-commands
+        - session-indexing
+        - session-search
+        - session-flush
+        - skills
+        - background-review
+        - consolidation
+        - correction-detection
+        - content-safety
+        - prompt-injection
+        - standing-instructions
+        - project-scoping
+        - storage-migration
+        - configuration
+        - extension-lifecycle
+        - a new capability
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can't you do today? Start with the effect on the user.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Tool or command names, config keys and defaults, and the messages a user would see.
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+  - type: checkboxes
+    id: willing
+    attributes:
+      label: Contribution
+      options:
+        - label: I can write the proposal and the code.

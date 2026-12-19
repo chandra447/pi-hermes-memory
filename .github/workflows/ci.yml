@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci
 
       - run: npm run check
 
@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci
 
       # The `check` job installs whatever the devDependency range resolves to,
       # which is always new enough to hide a broken peerDependencies floor.
@@ -49,7 +49,7 @@ jobs:
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci
 
       - run: npm test
 
@@ -81,7 +81,32 @@ jobs:
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci
 
       - name: Check for uncommitted changes
         run: git diff --exit-code
+
+  spec:
+    name: Specs
+    runs-on: ubuntu-latest
+    env:
+      # The OpenSpec CLI needs Node >=22.20, so this job runs on Node 24.
+      OPENSPEC_VERSION: "2.4.1"
+      OPENSPEC_TELEMETRY: "0"
+      OPENSPEC_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - run: npm run check:spec
+
+      - name: Report capabilities touched
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: node scripts/check-openspec.mjs --no-openspec --base "$BASE_REF"

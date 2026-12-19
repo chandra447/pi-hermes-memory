@@ -1,0 +1,80 @@
+# Maps every file under src/ to exactly one capability in openspec/specs/.
+# `npm run check:spec` fails when a file is unmapped or mapped twice (SPEC-005).
+# Entries are paths or globs. `**` matches any depth, `*` matches within one folder.
+memory-store:
+  - src/store/memory-store.ts
+  - src/store/markdown-mutation-lock.ts
+  - src/store/atomic-lock-coordinator.ts
+  - src/store/canonical-storage-path.ts
+  - src/store/recovery-maintenance.ts
+  - src/store/overflow-episodes.ts
+  - src/store/sqlite-memory-store.ts
+  - src/store/db.ts
+  - src/store/schema.ts
+  - src/store/sqlite/**
+  - src/tools/memory-tool.ts
+  - src/handlers/sync-markdown-memories.ts
+memory-search:
+  - src/store/fts-query.ts
+  - src/store/memory-lookup.ts
+  - src/tools/memory-search-tool.ts
+session-indexing:
+  - src/store/session-indexer.ts
+  - src/store/session-parser.ts
+  - src/handlers/index-sessions.ts
+  - src/handlers/session-backfill.ts
+  - src/handlers/session-live-index.ts
+session-search:
+  - src/store/session-search.ts
+  - src/store/session-anchor-search.ts
+  - src/tools/session-search-tool.ts
+skills:
+  - src/store/skill-store.ts
+  - src/store/skill-utils.ts
+  - src/tools/skill-tool.ts
+  - src/handlers/skills-command.ts
+background-review:
+  - src/handlers/background-review.ts
+  - src/handlers/review-memory-ops.ts
+  - src/handlers/pi-child-process.ts
+  - src/handlers/child-process-watchdog.mjs
+consolidation:
+  - src/handlers/auto-consolidate.ts
+  - src/auto-consolidation-warning.ts
+correction-detection:
+  - src/handlers/correction-detector.ts
+session-flush:
+  - src/handlers/session-flush.ts
+content-safety:
+  - src/store/content-scanner.ts
+prompt-injection:
+  - src/prompt-context.ts
+  - src/handlers/preview-context.ts
+standing-instructions:
+  - src/store/standing-instructions.ts
+  - src/handlers/standing-pin.ts
+project-scoping:
+  - src/project.ts
+  - src/project-context.ts
+  - src/handlers/switch-project.ts
+storage-migration:
+  - src/extension-root-migration.ts
+  - src/project-memory-migration.ts
+configuration:
+  - src/config.ts
+  - src/paths.ts
+extension-lifecycle:
+  - src/index.ts
+  - src/memory-initialization.ts
+  - src/lifecycle-timing.ts
+  # Shared types, constants and helpers have no capability of their own. Lifecycle owns them.
+  - src/types.ts
+  - src/constants.ts
+  - src/user-message.ts
+  - src/handlers/message-parts.ts
+  - src/tools/shared-output-view.ts
+  - src/tools/tool-result-views.ts
+memory-commands:
+  - src/handlers/insights.ts
+  - src/handlers/interview.ts
+  - src/handlers/learn-memory.ts

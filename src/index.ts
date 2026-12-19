@@ -18,8 +18,6 @@
  * 12. /memory-switch-project — list project memories
  * 13. Context Fencing — <memory-context> tags prevent injection through stored memory
  * 14. Memory Aging — entry timestamps guide consolidation
- *
- * See docs/ROADMAP.md for full roadmap and Hermes competitive analysis.
  */
 
 import * as path from "node:path";
