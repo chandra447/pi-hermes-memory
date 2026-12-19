@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Multi-term memory searches degrade to the literal fallback instead of returning nothing** ([#291](https://github.com/chandra447/pi-hermes-memory/issues/291)): the natural-language search path ended at `[]` whenever the implicit-AND and the OR-broadened FTS5 searches both missed, which is the normal case for a query built from terms below the trigram window (`权限 漏洞`) — the scoped literal fallback existed but was only reached when normalization left nothing to search. It now also ends the natural-language path, searching the terms the FTS query used (so stop words the FTS search dropped cannot match, or bump `hit_count`, on their own) with a bounded OR chain (32 terms, 256 characters each) so a whitespace-only phrase or an oversized query can neither match the whole store nor throw, and the same `target`/`project`/`category` scoping as the other search paths — including the virtual `target: 'project'` filter, which a literal column comparison had turned into no results at all.
 
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- Opt in to user-message projection for named Pi custom types with `userMessageCustomTypes`, including live memory handling and session search.
+
+### Changed
+- **SQLite runs without the `better-sqlite3` native addon** ([#137](https://github.com/chandra447/pi-hermes-memory/issues/137)): the native addon had to match the ABI of the Node running Pi, so Homebrew upgrades, Electron hosts and `--ignore-scripts` installs broke every memory write (the markdown write lock lives in SQLite) until `npm rebuild` succeeded. The runtime uses `node:sqlite` when available and falls back to `bun:sqlite` otherwise. The shared `SqliteDriver` contract in `src/store/sqlite/types.ts` keeps both implementations consistent. The three per-module `bun:sqlite` shims and the rebuild loader (`sqlite-native.ts`) are gone; the fallback uses `VACUUM INTO` for backups because `bun:sqlite` has no online backup API. The contract covers plain-object rows, a 5 s default `busy_timeout`, `SQLITE_*` names in `error.code`, synchronous nested transactions, `pragma()`, `backup()` with progress, and the `readonly`/`fileMustExist`/`timeout` open options. `tests/store/sqlite/driver.test.ts` runs the contract against each driver available in the runtime. The package requires Node 22.19 or newer (`engines`), the version Pi itself requires.
+
 ## [0.12.0] - 2026-11-29
 
 ### Fixed

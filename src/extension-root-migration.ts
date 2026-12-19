@@ -4,113 +4,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { AtomicLockCoordinator, type AtomicLockLease } from "./store/atomic-lock-coordinator.js";
 import { canonicalStoragePathSync } from "./store/canonical-storage-path.js";
-import { createRequire } from "node:module";
-import { isBunRuntime, loadBetterSqlite3 } from "./store/sqlite-native.js";
+import { openSqliteDatabase } from "./store/sqlite/index.js";
 
-type MigrationDatabase = {
-  exec: (sql: string) => void;
-  prepare: (sql: string) => { get: (...args: unknown[]) => unknown; run: (...args: unknown[]) => unknown };
-  close: () => void;
-  pragma: (query: string, options?: { simple?: boolean }) => unknown;
-  backup: (
-    destination: string,
-    options?: { progress?: () => void },
-  ) => Promise<void> | void;
-};
-
-type MigrationDatabaseCtor = new (
-  dbPath: string,
-  options?: { readonly?: boolean; fileMustExist?: boolean; timeout?: number },
-) => MigrationDatabase;
-
-type BunDatabaseInstance = {
-  exec: (sql: string) => void;
-  prepare: (sql: string) => { get: (...args: unknown[]) => unknown; run: (...args: unknown[]) => unknown };
-  close: () => void;
-};
-
-/**
- * bun:sqlite shim covering the slice of the better-sqlite3 API this migration
- * uses. Compiled Pi cannot resolve better-sqlite3 at all, so under Bun this is
- * the only way the legacy-root migration can touch sessions.db.
- */
-function createBunMigrationDatabaseCtor(): MigrationDatabaseCtor {
-  const require = createRequire(import.meta.url);
-  const bunSqlite = require("bun:sqlite") as {
-    Database: new (
-      dbPath: string,
-      options?: { readonly?: boolean; readwrite?: boolean; create?: boolean },
-    ) => BunDatabaseInstance;
-  };
-
-  return class BunMigrationDatabase implements MigrationDatabase {
-    private readonly db: BunDatabaseInstance;
-
-    constructor(
-      dbPath: string,
-      options: { readonly?: boolean; fileMustExist?: boolean; timeout?: number } = {},
-    ) {
-      const readonly = options.readonly === true;
-      this.db = new bunSqlite.Database(dbPath, {
-        readonly,
-        readwrite: !readonly,
-        create: !readonly && options.fileMustExist !== true,
-      });
-      if (typeof options.timeout === "number") {
-        this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(options.timeout))}`);
-      }
-    }
-
-    exec(sql: string): void {
-      this.db.exec(sql);
-    }
-
-    prepare(sql: string): { get: (...args: unknown[]) => unknown; run: (...args: unknown[]) => unknown } {
-      return this.db.prepare(sql);
-    }
-
-    close(): void {
-      this.db.close();
-    }
-
-    pragma(query: string, options?: { simple?: boolean }): unknown {
-      if (query.includes("=")) {
-        this.db.exec(`PRAGMA ${query}`);
-        return undefined;
-      }
-      const row = this.db.prepare(`PRAGMA ${query}`).get();
-      if (typeof row !== "object" || row === null) return options?.simple ? row : [];
-      return options?.simple ? Object.values(row)[0] : [row];
-    }
-
-    /**
-     * bun:sqlite exposes no online backup API. `VACUUM INTO` writes an
-     * equivalent consistent snapshot under a read transaction, but has no
-     * incremental callback, so the heartbeat only fires either side of it.
-     */
-    async backup(destination: string, options?: { progress?: () => void }): Promise<void> {
-      options?.progress?.();
-      this.db.prepare("VACUUM INTO ?").run(destination);
-      options?.progress?.();
-    }
-  };
-}
-
-let cachedDatabaseCtor: MigrationDatabaseCtor | null = null;
-
-/**
- * Resolved on first use, never at import time: this module is pulled in by
- * src/index.ts at extension load, and a module-scope native load turns any
- * SQLite resolve/ABI failure into "Failed to load extension" (issue #117).
- */
-function getDatabaseCtor(): MigrationDatabaseCtor {
-  if (!cachedDatabaseCtor) {
-    cachedDatabaseCtor = isBunRuntime()
-      ? createBunMigrationDatabaseCtor()
-      : (loadBetterSqlite3() as MigrationDatabaseCtor);
-  }
-  return cachedDatabaseCtor;
-}
 const DATABASE_FILES = ["sessions.db", "sessions.db-wal", "sessions.db-shm"] as const;
 const DATABASE_MIGRATION_PENDING_FILE = ".sessions-db-migration-pending";
 
@@ -244,8 +139,7 @@ async function stageDatabaseSnapshot(
   staged: string,
   onProgress?: () => void,
 ): Promise<void> {
-  const Database = getDatabaseCtor();
-  const sourceDb = new Database(source, { readonly: true, fileMustExist: true });
+  const sourceDb = openSqliteDatabase(source, { readonly: true, fileMustExist: true });
   try {
     await sourceDb.backup(staged, {
       progress: () => {
@@ -257,8 +151,9 @@ async function stageDatabaseSnapshot(
     sourceDb.close();
   }
 
-  const stagedDb = new Database(staged, { readonly: true, fileMustExist: true });
+  const stagedDb = openSqliteDatabase(staged, { fileMustExist: true });
   try {
+    stagedDb.pragma("journal_mode = DELETE");
     const check = stagedDb.pragma("integrity_check", { simple: true });
     if (check !== "ok") throw new Error(`staged SQLite snapshot failed integrity_check: ${String(check)}`);
   } finally {
@@ -544,7 +439,7 @@ async function migrateDatabaseGeneration(
     const staged = path.join(stagingDir, "sessions.db");
     const sourceState = await fs.lstat(source);
     try {
-      writeLock = new (getDatabaseCtor())(source, { fileMustExist: true, timeout: 0 });
+      writeLock = openSqliteDatabase(source, { fileMustExist: true, timeout: 0 });
       writeLock.pragma("busy_timeout = 0");
       writeLock.exec("BEGIN IMMEDIATE");
     } catch (error) {

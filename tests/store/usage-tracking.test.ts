@@ -8,7 +8,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import Database from 'better-sqlite3';
+import { openSqliteDatabase } from '#sqlite';
 import { DatabaseManager } from '../../src/store/db.js';
 import {
   addMemory,
@@ -123,7 +123,7 @@ describe('hit tracking schema', () => {
     recordSearchHits(dbManager, [a.id]);
     dbManager.close();
 
-    const raw = new Database(path.join(tmpDir, 'sessions.db'));
+    const raw = openSqliteDatabase(path.join(tmpDir, 'sessions.db'));
     raw.exec(`
       CREATE TABLE memories_legacy (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1,35 +1,11 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import { SCHEMA_SQL } from './schema.js';
 import { AtomicLockCoordinator } from './atomic-lock-coordinator.js';
 import { canonicalStoragePathSync } from './canonical-storage-path.js';
-import { isBunRuntime, loadBetterSqlite3 } from './sqlite-native.js';
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.js';
 import { measureLifecycleSync } from '../lifecycle-timing.js';
 import { MDSYNC_METADATA_KEY_PREFIX } from '../constants.js';
-
-type StatementLike = {
-  run: (...args: any[]) => any;
-  get: (...args: any[]) => any;
-  all: (...args: any[]) => any;
-  iterate?: (...args: any[]) => Iterable<Record<string, unknown>>;
-};
-
-type DatabaseLike = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: () => void;
-  pragma?: (query: string, options?: any) => any;
-  transaction?: (fn: any) => any;
-};
-
-type DatabaseCtor = new (dbPath: string) => DatabaseLike;
-type BunDatabaseInstance = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: (throwOnError?: boolean) => void;
-  transaction?: (fn: any) => any;
-};
 
 type DatabaseFileSuffix = '' | '-wal' | '-shm';
 
@@ -120,54 +96,6 @@ function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-function createBunCompatDatabaseCtor(require: NodeRequire): DatabaseCtor {
-  const bunSqlite = require('bun:sqlite') as { Database: new (dbPath: string) => BunDatabaseInstance };
-
-  return class BunCompatDatabase implements DatabaseLike {
-    private readonly db: BunDatabaseInstance;
-
-    constructor(dbPath: string) {
-      this.db = new bunSqlite.Database(dbPath);
-    }
-
-    prepare(sql: string): StatementLike {
-      return this.db.prepare(sql);
-    }
-
-    exec(sql: string): void {
-      this.db.exec(sql);
-    }
-
-    close(): void {
-      this.db.close();
-    }
-
-    transaction(fn: any): any {
-      if (!this.db.transaction) {
-        return undefined;
-      }
-      return this.db.transaction(fn);
-    }
-  };
-}
-
-let cachedDatabaseCtor: DatabaseCtor | null = null;
-
-/**
- * Resolved on first use, never at import time. A module-scope native load turns
- * any SQLite resolve/ABI failure into "Failed to load extension", which hides
- * the actionable rebuild message and bricks the whole extension (issue #117).
- */
-function getDatabaseCtor(): DatabaseCtor {
-  if (!cachedDatabaseCtor) {
-    const require = createRequire(import.meta.url);
-    cachedDatabaseCtor = isBunRuntime()
-      ? createBunCompatDatabaseCtor(require)
-      : (loadBetterSqlite3({ requireImpl: require }) as DatabaseCtor);
-  }
-  return cachedDatabaseCtor;
-}
-
 export class DatabaseManager {
   private db: DatabaseLike | null = null;
   private readonly displayDbPath: string;
@@ -179,7 +107,13 @@ export class DatabaseManager {
   private quickCheckOnOpen = true;
   private activeRecoveryLease: { coordinator: AtomicLockCoordinator; key: string; token: string } | null = null;
 
-  constructor(memoryDir: string, recoveryOptions: DatabaseRecoveryOptions = {}) {
+  readonly userMessageCustomTypes: readonly string[];
+  readonly sessionProjectionKey: string;
+
+  constructor(memoryDir: string, options: DatabaseRecoveryOptions & { userMessageCustomTypes?: readonly string[] } = {}) {
+    const { userMessageCustomTypes = [], ...recoveryOptions } = options;
+    this.userMessageCustomTypes = Object.freeze([...new Set(userMessageCustomTypes)].sort());
+    this.sessionProjectionKey = JSON.stringify(this.userMessageCustomTypes);
     this.displayDbPath = path.join(memoryDir, 'sessions.db');
     this.recoveryOptions = { ...DEFAULT_RECOVERY_OPTIONS, ...recoveryOptions };
   }
@@ -360,7 +294,7 @@ export class DatabaseManager {
   }
 
   private openUnchecked(): DatabaseLike {
-    const db = new (getDatabaseCtor())(this.dbPath);
+    const db = openSqliteDatabase(this.dbPath);
     let ok = false;
 
     try {
@@ -411,6 +345,26 @@ export class DatabaseManager {
     // removes indexes attached to the old memories table.
     this.ensureMemoryIndexes(db);
     this.migrateFtsTokenizer(db);
+    this.ensureProjectionColumns(db);
+  }
+
+  private ensureProjectionColumns(db: DatabaseLike): void {
+    if (this.getColumnNames(db, 'session_files').has('projection') &&
+        this.getColumnNames(db, 'messages').has('custom_type')) return;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.getColumnNames(db, 'session_files').has('projection')) {
+        db.exec("ALTER TABLE session_files ADD COLUMN projection TEXT NOT NULL DEFAULT '[]'");
+      }
+      if (!this.getColumnNames(db, 'messages').has('custom_type')) {
+        db.exec('ALTER TABLE messages ADD COLUMN custom_type TEXT');
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   private hasExistingMainDatabaseFile(): boolean {
@@ -522,7 +476,7 @@ export class DatabaseManager {
     if (!this.hasExistingMainDatabaseFile()) return false;
     let db: DatabaseLike | null = null;
     try {
-      db = new (getDatabaseCtor())(this.dbPath);
+      db = openSqliteDatabase(this.dbPath);
       this.assertIntegrityOk(db, 'quick_check', 'while joining corruption recovery');
       return true;
     } catch {
@@ -638,9 +592,8 @@ export class DatabaseManager {
     let rebuildOk = false;
 
     try {
-      const Database = getDatabaseCtor();
-      source = new Database(this.dbPath);
-      target = new Database(tempPath);
+      source = openSqliteDatabase(this.dbPath);
+      target = openSqliteDatabase(tempPath);
       target.exec('PRAGMA journal_mode = DELETE');
       target.exec('PRAGMA foreign_keys = OFF');
       target.exec(SCHEMA_SQL);
@@ -723,12 +676,12 @@ export class DatabaseManager {
 
   private copyMessages(source: DatabaseLike, target: DatabaseLike): number {
     const insert = target.prepare(`
-      INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls, custom_type)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
     let copied = 0;
 
-    for (const row of this.readTableRows(source, 'messages', ['id', 'session_id', 'role', 'content', 'timestamp', 'tool_calls'])) {
+    for (const row of this.readTableRows(source, 'messages', ['id', 'session_id', 'role', 'content', 'timestamp', 'tool_calls', 'custom_type'])) {
       if (
         typeof row.id !== 'string'
         || typeof row.session_id !== 'string'
@@ -739,7 +692,7 @@ export class DatabaseManager {
         continue;
       }
 
-      insert.run(row.id, row.session_id, row.role, row.content, row.timestamp, this.nullableString(row.tool_calls));
+      insert.run(row.id, row.session_id, row.role, row.content, row.timestamp, this.nullableString(row.tool_calls), this.nullableString(row.custom_type));
       copied++;
     }
 
@@ -748,12 +701,12 @@ export class DatabaseManager {
 
   private copySessionFiles(source: DatabaseLike, target: DatabaseLike): number {
     const insert = target.prepare(`
-      INSERT OR IGNORE INTO session_files (path, session_id, size, mtime_ms, indexed_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO session_files (path, session_id, size, mtime_ms, indexed_at, projection)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
     let copied = 0;
 
-    for (const row of this.readTableRows(source, 'session_files', ['path', 'session_id', 'size', 'mtime_ms', 'indexed_at'])) {
+    for (const row of this.readTableRows(source, 'session_files', ['path', 'session_id', 'size', 'mtime_ms', 'indexed_at', 'projection'])) {
       if (typeof row.path !== 'string' || typeof row.session_id !== 'string') continue;
       insert.run(
         row.path,
@@ -761,6 +714,7 @@ export class DatabaseManager {
         this.integerOr(row.size, 0),
         this.integerOr(row.mtime_ms, 0),
         typeof row.indexed_at === 'string' ? row.indexed_at : new Date(0).toISOString(),
+        typeof row.projection === 'string' ? row.projection : '[]',
       );
       copied++;
     }
