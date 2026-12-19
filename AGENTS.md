@@ -69,6 +69,22 @@ npm run check
 pi -e ./src/index.ts
 ```
 
+## Effect
+
+Side-effecting code (file and SQLite I/O, locks, child processes, model calls, timers, retries, consolidation, review, flush) is written with [Effect](https://effect.website) v4. Pure code (content scanner, parsers, FTS query builder, prompt text builders) stays plain TypeScript; wrapping pure functions in Effect adds nothing.
+
+Before writing any Effect code, read `node_modules/effect/AGENTS.md` completely and follow its links when needed. For APIs it does not cover, search `node_modules/effect/src`. Never invent an API; never use `any` or `as` casts to silence an Effect type error.
+
+Conventions:
+
+- **Subpath imports only**: `import * as Effect from "effect/Effect"`, never `from "effect"`. The barrel costs ~90 ms on every Pi start. `npm run check` enforces this.
+- **Functions**: `Effect.fn("Module.function")` for named operations, `Effect.fnUntraced` in hot paths. No functions that only wrap `Effect.gen`.
+- **Errors**: `Schema.TaggedError` per domain, defined next to the module that raises it, with a `message` field. Recover with `Effect.catchTag`. Expected failures go in the error channel, never `throw`.
+- **Time**: `Effect.sleep`, `Effect.timeout`, `Schedule` and `Clock`. No raw `setTimeout`/`setInterval` in Effect code; Effect already splits timers above Node's 2³¹−1 ms limit.
+- **Resources**: `Effect.acquireRelease` / `Scope` for anything that must be closed (database handles, locks, child processes, watchers), so interruption and shutdown always release them.
+- **Services**: `Context.Service` with a static `layer` when a module owns state or a resource, or needs a test double. Plain `Effect.fn` functions otherwise.
+- **The Pi boundary is Promise-based.** Pi calls event handlers, tool `execute` and command handlers with Promises. Convert there, and only there, with `Effect.runPromise` (or the extension's `ManagedRuntime`). Exported Promise functions are facades over Effect programs and keep their existing signatures, result shapes and error messages. Never call `runPromise` inside Effect code.
+
 ## Releasing
 
 Releases are automated — do not `npm publish` by hand. **Actions → Prepare release → Run workflow** bumps `package.json`, promotes the CHANGELOG's `[Unreleased]` section, commits to `main`, pushes the tag, and runs the publish pipeline (gate → npm via OIDC trusted publishing → GitHub Release). Full details, recovery paths, and the npm trusted-publisher setup: `docs/PUBLISHING.md`.
