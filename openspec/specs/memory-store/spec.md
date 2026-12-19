@@ -31,7 +31,7 @@ Entries SHALL be stored in file order joined by `\n§\n`, trimmed, blank entries
 #### Scenario: Legacy entries without metadata default to today
 - **WHEN** a file contains plain entry text with no metadata comment
 - **THEN** it decodes with today's UTC date for `created` and `last` and no project scope
-#### Scenario: Embedded delimiter splits content
+#### Scenario: Embedded delimiter splits content (known limitation)
 - **WHEN** content containing `\n§\n` is added
 - **THEN** the result succeeds and reports two entries on read-back
 - **AND** both surrounding fragments are present in the file
