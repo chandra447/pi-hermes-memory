@@ -26,6 +26,7 @@ import { AGENT_ROOT, normalizeConfiguredMemoryDir, normalizeProjectsMemoryDir } 
 const MEMORY_OVERFLOW_STRATEGIES: readonly MemoryOverflowStrategy[] = ["auto-consolidate", "reject", "fifo-evict"];
 const SESSION_SEARCH_VARIANTS: readonly SessionSearchVariant[] = ["legacy", "anchors"];
 const REVIEW_TRANSPORTS: readonly ReviewTransport[] = ["direct", "subprocess"];
+const MAX_REVIEW_INSTRUCTIONS_LENGTH = 2000;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** Path separators that cannot appear in a first-level directory name. */
@@ -156,6 +157,17 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       if (isNonNegativeNumber(parsed.reviewRecentMessages)) config.reviewRecentMessages = parsed.reviewRecentMessages;
       if (typeof parsed.reviewEnabled === "boolean") config.reviewEnabled = parsed.reviewEnabled;
       if (isReviewTransport(parsed.reviewTransport)) config.reviewTransport = parsed.reviewTransport;
+      if (typeof parsed.reviewCustomInstructions === "string") {
+        const instructions = parsed.reviewCustomInstructions.trim();
+        if (instructions.length > MAX_REVIEW_INSTRUCTIONS_LENGTH) {
+          console.warn(`Ignoring reviewCustomInstructions: limit is ${MAX_REVIEW_INSTRUCTIONS_LENGTH} characters.`);
+        } else if (/"operations"\s*:\s*\[(?!\s*\])/.test(instructions)) {
+          // A model echoing an example in its thinking can trigger real writes (#197).
+          console.warn("Ignoring reviewCustomInstructions: use prose instead of non-empty operations arrays.");
+        } else if (instructions) {
+          config.reviewCustomInstructions = instructions;
+        }
+      }
       if (typeof parsed.flushOnCompact === "boolean") config.flushOnCompact = parsed.flushOnCompact;
       if (typeof parsed.flushOnShutdown === "boolean") config.flushOnShutdown = parsed.flushOnShutdown;
       if (typeof parsed.flushMinTurns === "number") config.flushMinTurns = parsed.flushMinTurns;

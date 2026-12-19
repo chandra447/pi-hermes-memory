@@ -747,17 +747,20 @@ describe("setupBackgroundReview", () => {
     assert.strictEqual(execCalls.length, 0, "subprocess should not run on successful direct review");
     const directOptions = directCalls[0][3] as { systemPrompt: string };
     assert.match(directOptions.systemPrompt, /target routing/i);
+    assert.doesNotMatch(directOptions.systemPrompt, /Additional memory instructions/);
     assert.match(directOptions.systemPrompt, /use target "memory"/i);
     assert.match(directOptions.systemPrompt, /do not emit target "project"/i);
     const reviewNotify = notifyCalls.find((n) => n.msg.includes("Memory auto-reviewed"));
     assert.ok(reviewNotify, "should notify when direct review applies memory");
   });
 
-  it("falls back to subprocess when direct review cannot run", async () => {
+  it("preserves custom instructions when direct review falls back to subprocess", async () => {
+    const reviewCustomInstructions = "Prefer one-line [[wiki]] links.";
     const pi = createMockPi();
     setupWithDirectDeps(pi, { ok: false, appliedCount: 0, fallbackReason: "no_model" }, {
       ...defaultConfig,
       reviewTransport: "direct",
+      reviewCustomInstructions,
     });
 
     fireMessageEnd("user");
@@ -771,6 +774,11 @@ describe("setupBackgroundReview", () => {
 
     assert.strictEqual(directCalls.length, 1, "direct review should be attempted first");
     assert.strictEqual(execCalls.length, 1, "subprocess should run as fallback");
+
+    const { systemPrompt, userPrompt } = directCalls[0][3] as { systemPrompt: string; userPrompt: string };
+    assert.ok(systemPrompt.endsWith(reviewCustomInstructions));
+    assert.ok(!userPrompt.includes(reviewCustomInstructions));
+    assert.ok(reviewPrompt().includes(reviewCustomInstructions));
   });
   it("inherits the active session model and cwd without coupling fallback to the agent run signal", async () => {
     const pi = createMockPi();

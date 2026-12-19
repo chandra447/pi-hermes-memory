@@ -46,13 +46,14 @@ export interface ReviewPromptInput {
   currentMemory: string;
   currentUser: string;
   currentProject: string | null;
+  customInstructions?: string;
 }
 
 export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
   const reviewPrompt = [
     COMBINED_REVIEW_PROMPT,
     "",
-    buildMemoryTargetRoutingGuidance(input.currentProject !== null),
+    buildMemoryTargetRoutingGuidance(input.currentProject !== null, input.customInstructions),
     "",
     "--- Current Memory ---",
     input.currentMemory || "(empty)",
@@ -268,6 +269,7 @@ export function setupBackgroundReview(
         currentMemory: store.getMemoryEntries().join("\n§\n"),
         currentUser: store.getUserEntries().join("\n§\n"),
         currentProject: activeProjectStore ? activeProjectStore.getMemoryEntries().join("\n§\n") : null,
+        customInstructions: config.reviewCustomInstructions,
       };
       const subprocessPrompt = buildSubprocessReviewPrompt(promptInput);
       const directPrompt = buildDirectReviewUserPrompt(promptInput);
@@ -285,7 +287,7 @@ export function setupBackgroundReview(
               systemPrompt: [
                 DIRECT_REVIEW_SYSTEM_PROMPT,
                 "",
-                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+                buildMemoryTargetRoutingGuidance(activeProjectStore !== null, promptInput.customInstructions),
               ].join("\n"),
               config,
               timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,

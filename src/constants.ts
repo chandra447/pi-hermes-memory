@@ -227,16 +227,18 @@ TOOLS:
 // Review, flush, and correction prompts all inspect the same set of stores.
 // Keep the routing rule in one place so direct and subprocess transports do
 // not silently disagree about where a durable fact belongs.
-export function buildMemoryTargetRoutingGuidance(hasProjectStore: boolean): string {
+export function buildMemoryTargetRoutingGuidance(hasProjectStore: boolean, customInstructions?: string): string {
   const projectRule = hasProjectStore
     ? '- Project-specific facts, conventions, and workflows: use target "project" (the current project memory section is available).'
     : '- No current project memory section is available: do not emit target "project"; use target "memory" for non-user, non-failure facts.';
 
-  return `**Target routing**:
+  const routing = `**Target routing**:
 - User identity, preferences, and profile facts: use target "user".
 - Global or cross-project facts: use target "memory".
 ${projectRule}
 - Failures, corrections, insights, and tool quirks: use target "failure" (keep these categorized as failure memories; do not reroute them to project or global memory).`;
+
+  return customInstructions ? `${routing}\n\n**Additional memory instructions**:\n${customInstructions}` : routing;
 }
 
 // ─── Background review prompt (ported from _COMBINED_REVIEW_PROMPT in run_agent.py ~L2855) ───
