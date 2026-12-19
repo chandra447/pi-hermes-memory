@@ -2,10 +2,13 @@
  * SkillStore — procedural memory stored as Pi-native skills.
  *
  * Global skills live in ~/.pi/agent/pi-hermes-memory/skills/<slug>/SKILL.md.
- * Project skills live in ~/.pi/agent/<projectsMemoryDir>/<project>/skills/<slug>/SKILL.md.
+ * Project skills live in ~/.pi/agent/<projectsMemoryDir>/<project>/skills/<slug>/SKILL.md,
+ * or in <worktreeTop>/.agents/skills/<slug>/SKILL.md when projectSkillsLocation
+ * is "repo" (read and written only while Pi trusts the project).
  */
 
 import * as fs from "node:fs/promises";
+import type { Stats } from "node:fs";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.js";
 import {
@@ -15,6 +18,7 @@ import {
   jaccardSimilarity,
   parseFrontmatter,
   parseSkillId,
+  rewriteFrontmatter,
   slugify,
   today,
   tokenizeForSimilarity,
@@ -28,9 +32,36 @@ interface SkillStoreOptions {
   /** Pi's global skills root, consulted read-only to refuse shadowed writes. */
   piGlobalSkillsDir?: string;
   projectSkillsDir?: string | null;
+  /** Additional project read roots scanned after the write root (e.g. the home store in repo mode). */
+  projectReadDirs?: string[];
   projectName?: string | null;
   legacySkillsDir?: string;
   migrationSentinelPath?: string;
+}
+
+/** Extra context for the project roots bound by `setProjectContext`. */
+export interface ProjectContextOptions {
+  /**
+   * Human labels for project roots, keyed by `path.resolve(root)`. Used in
+   * conflict messages so a repo copy and a home-store copy of the same slug are
+   * distinguishable.
+   */
+  rootLabels?: Record<string, string>;
+  /**
+   * Whether `ensureDiscoveredRoots` may create the write root at session start.
+   * False for the repo root: its mere existence makes Pi ask to trust the
+   * project, and an empty `<repo>/.agents/skills` gives the user nothing to trust.
+   */
+  createWriteRootOnStart?: boolean;
+  /**
+   * Repo mode only (the write root is the repo's `.agents/skills`): the worktree
+   * top writes must stay inside, and whether Pi has trusted the project. A
+   * project Pi has not trusted may not be written at all, because the skills
+   * would neither load nor be approved by the user — and the repo root is
+   * withheld from reads too, so its skills cannot reach the model through
+   * `skill_manage` view/list or `/skills` either.
+   */
+  repoWriteRoot?: { boundary: string; trusted: boolean } | null;
 }
 
 interface SkillLocation {
@@ -58,6 +89,42 @@ function isExactSectionHeader(line: string, section: string): boolean {
   const heading = line.trim().match(/^##\s+(.+?)\s*$/);
   if (!heading) return false;
   return heading[1].trim().toLowerCase() === section.trim().toLowerCase();
+}
+
+async function lstatOrNull(target: string): Promise<Stats | null> {
+  try {
+    return await fs.lstat(target);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * realpath of the nearest existing ancestor of `target`, with the not-yet-
+ * existing segments appended. Lets a containment check run *before* anything
+ * is created: a symlinked ancestor (`.agents -> ../outside`) is resolved even
+ * when the root itself does not exist yet, which a plain `path.resolve`
+ * would miss.
+ */
+async function realpathNearestExisting(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  const missing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = await fs.realpath(current);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isPathInside(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent + path.sep);
 }
 
 function looksLikeJsonArray(content: string): boolean {
@@ -157,7 +224,12 @@ export class SkillStore {
   private globalSkillsDir: string;
   private piGlobalSkillsDir: string;
   private projectSkillsDir: string | null;
+  private projectReadDirs: string[];
   private projectName: string | null;
+  private projectRootLabels: Record<string, string>;
+  private createProjectWriteRootOnStart: boolean;
+  private repoWriteBoundary: string | null;
+  private repoWriteTrusted: boolean;
   private legacySkillsDir: string;
   private migrationSentinelPath: string;
 
@@ -166,7 +238,12 @@ export class SkillStore {
     this.globalSkillsDir = options.globalSkillsDir ?? path.join(agentRoot, "pi-hermes-memory", "skills");
     this.piGlobalSkillsDir = options.piGlobalSkillsDir ?? path.join(agentRoot, "skills");
     this.projectSkillsDir = options.projectSkillsDir ?? null;
+    this.projectReadDirs = options.projectReadDirs ?? [];
     this.projectName = options.projectName ?? null;
+    this.projectRootLabels = {};
+    this.createProjectWriteRootOnStart = true;
+    this.repoWriteBoundary = null;
+    this.repoWriteTrusted = true;
     this.legacySkillsDir = options.legacySkillsDir ?? path.join(agentRoot, "memory", "skills");
     this.migrationSentinelPath = options.migrationSentinelPath
       ?? path.join(agentRoot, "pi-hermes-memory", ".skills-migrated-to-extension-storage");
@@ -193,14 +270,34 @@ export class SkillStore {
     return this.projectName;
   }
 
-  setProjectContext(projectName: string | null, projectSkillsDir: string | null): void {
+  /**
+   * Bind the active project. `projectSkillsDir` is the **write root** — where
+   * `create` places new project skills. `projectReadDirs` are additional roots
+   * scanned for view/patch/update/delete/list (e.g. the home store when the
+   * write root is the repository), so skills written under a previous location
+   * stay manageable without a forced migration. The write root is always
+   * scanned first, so on a same-slug conflict its copy wins — except in repo
+   * mode while the project is untrusted, when the repo write root is not
+   * scanned at all (see `collectLocations`).
+   */
+  setProjectContext(
+    projectName: string | null,
+    projectSkillsDir: string | null,
+    projectReadDirs: string[] = [],
+    options: ProjectContextOptions = {},
+  ): void {
     this.projectName = projectName;
     this.projectSkillsDir = projectSkillsDir;
+    this.projectReadDirs = projectReadDirs;
+    this.projectRootLabels = options.rootLabels ?? {};
+    this.createProjectWriteRootOnStart = options.createWriteRootOnStart ?? true;
+    this.repoWriteBoundary = options.repoWriteRoot?.boundary ?? null;
+    this.repoWriteTrusted = options.repoWriteRoot?.trusted ?? true;
   }
 
   async ensureDiscoveredRoots(): Promise<void> {
     await fs.mkdir(this.globalSkillsDir, { recursive: true });
-    if (this.projectSkillsDir) {
+    if (this.projectSkillsDir && this.createProjectWriteRootOnStart) {
       await fs.mkdir(this.projectSkillsDir, { recursive: true });
     }
   }
@@ -434,9 +531,26 @@ export class SkillStore {
       }
     }
 
-    const filePath = path.join(root, slug, "SKILL.md");
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // In repo mode the write root is the repository's own `.agents/skills`, and
+    // Pi loads it only after the project is trusted. Writing without trust
+    // would create a skill the agent never sees, so refuse instead of silently
+    // writing somewhere else.
+    const untrusted = resolvedScope === "project" ? this.untrustedRepoRefusal() : null;
+    if (untrusted) return { success: false, error: untrusted };
 
+    // Anything already sitting at `<root>/<slug>` claims the destination. Only
+    // a discoverable SKILL.md used to block the write, so a symlink or a stale
+    // directory made `create` write through it (potentially outside the repo).
+    const prepared = await this.prepareWriteDirectory(root, slug);
+    if ("error" in prepared) {
+      return {
+        success: false,
+        error: `Cannot create '${slug}' as a ${resolvedScope} skill: ${prepared.error}. Remove or rename it before saving a skill there.`,
+        conflictType: "duplicate",
+      };
+    }
+
+    const filePath = path.join(prepared.dir, "SKILL.md");
     const displayName = name;
     const storedName = slug;
     const stamp = today();
@@ -460,6 +574,53 @@ export class SkillStore {
     };
   }
 
+  /**
+   * Rewrite a skill file in place, changing only the named frontmatter keys and
+   * the body.
+   *
+   * A skill can be hand-written, so keys this extension does not model
+   * (`license`, `allowed-tools`, nested `metadata`, `disable-model-invocation`)
+   * must survive an edit. Re-serializing the whole frontmatter from the parsed
+   * fields dropped them; this rewrites only the keys that change and keeps the
+   * rest byte-identical. Files whose frontmatter cannot be parsed are refused
+   * instead of silently flattened.
+   */
+  private async rewriteSkillFile(
+    doc: SkillDocument,
+    updates: Record<string, string | number | undefined>,
+    body: string,
+  ): Promise<{ path: string } | { error: string }> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(doc.path, "utf-8");
+    } catch (error) {
+      return { error: `Cannot read ${doc.path}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+
+    const rewritten = rewriteFrontmatter(raw, { created: doc.created, ...updates }, body);
+    if ("error" in rewritten) {
+      // No frontmatter block at all: there is no metadata to lose, so give the
+      // file the store's own block. A block that never closes is ambiguous and
+      // refused instead.
+      if (raw.replace(/^\uFEFF/, "").trimStart().startsWith("---")) {
+        return { error: `${rewritten.error} Refusing to rewrite ${doc.path}.` };
+      }
+      await this.atomicWrite(doc.path, formatFrontmatter({
+        name: doc.name,
+        displayName: doc.displayName,
+        description: typeof updates.description === "string" ? updates.description : doc.description,
+        version: typeof updates.version === "number" ? updates.version : doc.version,
+        created: doc.created,
+        updated: typeof updates.updated === "string" ? updates.updated : doc.updated,
+        body,
+      }));
+      return { path: doc.path };
+    }
+
+    await this.atomicWrite(doc.path, rewritten.raw);
+    return { path: doc.path };
+  }
+
   async patch(skillId: string, section: string, newContent: string): Promise<SkillResult> {
     const sectionName = normalizeSectionName(section);
     if (!sectionName) return { success: false, error: "section is required for patch." };
@@ -472,7 +633,13 @@ export class SkillStore {
     if (scanError) return { success: false, error: scanError };
 
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
+
+    const untrusted = this.repoRootMutationRefusal(doc.path);
+    if (untrusted) return { success: false, error: untrusted };
 
     const sectionHeader = `## ${sectionName}`;
     const lines = doc.body.split("\n");
@@ -503,15 +670,11 @@ export class SkillStore {
       }
     }
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
-      name: doc.name,
-      displayName: doc.displayName,
-      description: doc.description,
+    const written = await this.rewriteSkillFile(doc, {
       version: doc.version + 1,
-      created: doc.created,
       updated: today(),
-      body: result.join("\n").trim(),
-    }));
+    }, result.join("\n").trim());
+    if ("error" in written) return { success: false, error: written.error };
 
     return {
       success: true,
@@ -532,22 +695,25 @@ export class SkillStore {
     }
 
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
+
+    const untrusted = this.repoRootMutationRefusal(doc.path);
+    if (untrusted) return { success: false, error: untrusted };
 
     const newDescription = description || doc.description;
     const newBody = body || doc.body;
     const scanError = scanContent(`${newDescription} ${newBody}`);
     if (scanError) return { success: false, error: scanError };
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
-      name: doc.name,
-      displayName: doc.displayName,
+    const written = await this.rewriteSkillFile(doc, {
       description: newDescription,
       version: doc.version + 1,
-      created: doc.created,
       updated: today(),
-      body: newBody,
-    }));
+    }, newBody);
+    if ("error" in written) return { success: false, error: written.error };
 
     return {
       success: true,
@@ -561,7 +727,10 @@ export class SkillStore {
 
   async move(skillId: string, targetScope: SkillScope): Promise<SkillResult> {
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
 
     const parsed = parseSkillId(skillId);
     if (!parsed) return { success: false, error: `Skill '${skillId}' is invalid.` };
@@ -577,6 +746,13 @@ export class SkillStore {
       };
     }
 
+    // Either end of a move can touch the repo write root: the target in repo
+    // mode, the source when the skill already lives there. Both are gated.
+    const untrusted = this.isInRepoWriteRoot(doc.path) || targetScope === "project"
+      ? this.untrustedRepoRefusal()
+      : null;
+    if (untrusted) return { success: false, error: untrusted };
+
     const targetRoot = this.getScopeRoot(targetScope);
     if (!targetRoot) {
       return { success: false, error: "Project skills require an active project." };
@@ -584,13 +760,30 @@ export class SkillStore {
 
     const targetSkillId = buildSkillId(targetScope, parsed.slug, this.projectName);
     const targetPath = path.join(targetRoot, parsed.slug, "SKILL.md");
-    if (await exists(targetPath)) {
+
+    // A target scope can have several roots (repo write root + read-only home
+    // store in repo mode). Only checking the write root would let a move
+    // silently shadow a home-stored skill of the same slug, because the write
+    // root wins the de-duplication in collectLocations() (#329).
+    const existingTarget = await this.findLocationById(targetSkillId);
+    if (existingTarget && path.resolve(existingTarget.path) !== path.resolve(doc.path)) {
+      const writeRoot = path.resolve(targetRoot);
+      const existingRoot = path.resolve(this.rootContaining(existingTarget.path) ?? path.dirname(existingTarget.path));
+      const existingWhere = this.labelForRoot(existingRoot) ?? `the project skills root ${existingRoot}`;
+      const writeWhere = this.labelForRoot(writeRoot) ?? `the write root ${writeRoot}`;
+      const advice = existingRoot === writeRoot
+        ? (this.projectReadDirs.length > 0
+          ? `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over the other project roots for the same slug, so update or delete the existing skill instead of moving a second copy.`
+          : "New skills of that scope are written there, so update or delete the existing skill instead of moving a second copy.")
+        : `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over ${existingWhere} for the same slug, so a copy moved there would be invisible — update or delete the existing skill instead.`;
       return {
         success: false,
-        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists.`,
+        // Naming the root makes a repo copy distinguishable from a home-store
+        // copy; the advice names only actions this store actually offers.
+        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${existingWhere}. ${advice}`,
         conflictType: "scope-conflict",
         similarSkillIds: [targetSkillId],
-        suggestedAction: "rename",
+        suggestedAction: "update",
       };
     }
 
@@ -620,14 +813,21 @@ export class SkillStore {
       }
     }
 
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const prepared = await this.prepareWriteDirectory(targetRoot, parsed.slug);
+    if ("error" in prepared) {
+      return {
+        success: false,
+        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${prepared.error}. Remove or rename it first.`,
+        conflictType: "scope-conflict",
+      };
+    }
 
     // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
     try {
       await fs.rename(doc.path, targetPath);
 
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
 
       return {
@@ -641,6 +841,9 @@ export class SkillStore {
     } catch (renameError) {
       const code = (renameError as NodeJS.ErrnoException)?.code;
       if (code !== "EXDEV") {
+        // Remove the directory prepareWriteDirectory created; otherwise the
+        // retry hits "already exists" on a directory holding nothing.
+        await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
         return {
           success: false,
           error: `Move to ${targetScope} failed before copy for skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
@@ -649,21 +852,23 @@ export class SkillStore {
       // Cross-device fallback below.
     }
 
-    // Cross-device fallback: copy then remove source.
-    await this.atomicWrite(targetPath, formatFrontmatter({
-      name: parsed.slug,
-      displayName: doc.displayName,
-      description: doc.description,
-      version: doc.version,
-      created: doc.created,
-      updated: doc.updated,
-      body: doc.body,
-    }));
+    // Cross-device fallback: copy then remove source. Copy the bytes rather
+    // than re-formatting, so a hand-written skill keeps its frontmatter.
+    const sourceRaw = await fs.readFile(doc.path, "utf-8");
+    try {
+      await this.atomicWrite(targetPath, sourceRaw);
+    } catch (copyError) {
+      await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
+      return {
+        success: false,
+        error: `Move to ${targetScope} failed while copying skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${copyError instanceof Error ? copyError.message : String(copyError)}`,
+      };
+    }
 
     try {
       await fs.unlink(doc.path);
       if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
       }
     } catch (error) {
       // Best-effort rollback: remove the destination copy if source removal fails,
@@ -698,11 +903,17 @@ export class SkillStore {
 
   async delete(skillId: string): Promise<SkillResult> {
     const doc = await this.loadSkill(skillId);
-    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+    if (!doc) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    }
+
+    const untrusted = this.repoRootMutationRefusal(doc.path);
+    if (untrusted) return { success: false, error: untrusted };
 
     await fs.unlink(doc.path);
     if (path.basename(doc.path) === "SKILL.md") {
-      await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
+      await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
     }
 
     return {
@@ -807,12 +1018,24 @@ export class SkillStore {
       }
     }
 
-    if ((!scope || scope === "project") && this.projectSkillsDir && this.projectName) {
-      const projectLocations = await this.scanScope(this.projectSkillsDir, "project", false, this.projectName);
-      for (const location of projectLocations) {
-        if (seen.has(location.skillId)) continue;
-        seen.add(location.skillId);
-        locations.push(location);
+    if ((!scope || scope === "project") && this.projectName) {
+      // An untrusted repo root is withheld from reads as well as writes: Pi
+      // would not load its skills, so listing or viewing them through the
+      // store would hand the model repository content the user never
+      // approved. Same trust source as the write gate (`repoWriteRoot`).
+      const writeRoot = this.repoRootUntrusted() ? null : this.projectSkillsDir;
+      const roots = [writeRoot, ...this.projectReadDirs].filter((dir): dir is string => !!dir);
+      const seenRoots = new Set<string>();
+      for (const root of roots) {
+        const resolvedRoot = path.resolve(root);
+        if (seenRoots.has(resolvedRoot)) continue;
+        seenRoots.add(resolvedRoot);
+        const projectLocations = await this.scanScope(root, "project", false, this.projectName);
+        for (const location of projectLocations) {
+          if (seen.has(location.skillId)) continue;
+          seen.add(location.skillId);
+          locations.push(location);
+        }
       }
     }
 
@@ -930,6 +1153,148 @@ export class SkillStore {
 
     await fs.writeFile(tempFile, content, "utf-8");
     await fs.rename(tempFile, filePath);
+  }
+
+  /**
+   * Prepare the `<root>/<slug>` directory for a write, refusing anything that
+   * would leave the write boundary.
+   *
+   * An existing entry at the destination is how a repo-local write escapes its
+   * root: `<root>/<slug>` can be a symlink to a directory elsewhere, and a
+   * plain `mkdir -p` + write would land SKILL.md outside the repository. Any
+   * existing entry therefore blocks the write (lstat, so a symlink is seen as a
+   * link instead of as its target). The boundary itself is resolved through
+   * realpath, so a symlinked root (`.agents/skills -> ../outside`) is refused
+   * against the worktree top rather than accepted against its own target.
+   *
+   * Containment is checked BEFORE anything is created: `mkdir -p` follows a
+   * symlinked ancestor, so checking only after the mkdir would refuse the
+   * write but leave an empty `skills/` folder at the link's target. The
+   * nearest existing ancestor resolves symlinks even when the root itself
+   * does not exist yet.
+   */
+  private async prepareWriteDirectory(root: string, slug: string): Promise<{ dir: string } | { error: string }> {
+    const targetDir = path.join(root, slug);
+    const existing = await lstatOrNull(targetDir);
+    if (existing) {
+      const kind = existing.isSymbolicLink()
+        ? "a symbolic link"
+        : existing.isDirectory() ? "a directory" : "a file";
+      return { error: `${targetDir} already exists as ${kind}` };
+    }
+
+    // Both sides resolve through the nearest existing ancestor so a missing
+    // root and a missing boundary compare on the same real base (on macOS
+    // even os.tmpdir() sits behind /var -> /private/var).
+    const boundaryReal = await realpathNearestExisting(this.writeBoundaryFor(root));
+    const rootReal = await realpathNearestExisting(root);
+    if (!isPathInside(rootReal, boundaryReal)) {
+      return { error: `${root} resolves to ${rootReal}, outside ${boundaryReal}` };
+    }
+
+    await fs.mkdir(root, { recursive: true });
+    // Backstop against a symlink swapped in between the check and the mkdir:
+    // the root now exists, so this resolves the full path. Do not leave the
+    // directory we just created behind (best effort; rmdir only removes it
+    // when empty).
+    const rootRealAfter = await fs.realpath(root);
+    if (!isPathInside(rootRealAfter, boundaryReal)) {
+      await fs.rmdir(root).catch(() => {});
+      return { error: `${root} resolves to ${rootRealAfter}, outside ${boundaryReal}` };
+    }
+
+    try {
+      await fs.mkdir(targetDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") return { error: `${targetDir} already exists` };
+      throw error;
+    }
+
+    const dirReal = await fs.realpath(targetDir);
+    if (!isPathInside(dirReal, rootReal)) {
+      // Best effort: do not leave the directory we just created behind.
+      await fs.rmdir(targetDir).catch(() => {});
+      return { error: `${targetDir} resolves to ${dirReal}, outside ${boundaryReal}` };
+    }
+
+    return { dir: targetDir };
+  }
+
+  /** The containment boundary for writes into `root` (the worktree top in repo mode). */
+  private writeBoundaryFor(root: string): string {
+    if (this.repoWriteBoundary && this.projectSkillsDir
+      && path.resolve(root) === path.resolve(this.projectSkillsDir)) {
+      return this.repoWriteBoundary;
+    }
+    return root;
+  }
+
+  /**
+   * Whether the repo write root is withheld because Pi has not trusted the
+   * project. The single trust notion shared by the write gate and the read
+   * gate in `collectLocations`.
+   */
+  private repoRootUntrusted(): boolean {
+    return Boolean(this.repoWriteBoundary) && !this.repoWriteTrusted;
+  }
+
+  /**
+   * Why a repo-mode write is refused, or null when it may proceed.
+   *
+   * Pi loads a project's `.agents/skills` only after the project is trusted.
+   * Writing without trust would produce a skill the agent never sees (the same
+   * silent write-loss the shadowing guard refuses elsewhere), so the write fails
+   * with an actionable error instead of quietly landing in the home store.
+   */
+  private untrustedRepoRefusal(): string | null {
+    if (!this.repoRootUntrusted()) return null;
+    return `Refusing to write to ${this.projectSkillsDir}: Pi has not trusted this project, so a skill saved there would not load. `
+      + `Trust the project (Pi asks on launch, /trust saves the answer) or set projectSkillsLocation to "home".`;
+  }
+
+  /** Refusal for mutating a file that already lives in the repo write root. */
+  private repoRootMutationRefusal(filePath: string): string | null {
+    return this.isInRepoWriteRoot(filePath) ? this.untrustedRepoRefusal() : null;
+  }
+
+  /**
+   * A repo skill hidden from reads by the trust gate must still refuse
+   * edits/deletes/moves with the actionable trust error instead of a bare
+   * "not found". Existence-only probe at the repo root — no skill content is
+   * read, so this cannot leak repository content to the model.
+   */
+  private async hiddenRepoSkillRefusal(skillId: string): Promise<string | null> {
+    if (!this.repoRootUntrusted() || !this.projectSkillsDir) return null;
+    const parsed = parseSkillId(skillId);
+    if (!parsed || parsed.scope !== "project" || parsed.projectName !== (this.projectName ?? "")) return null;
+    const candidate = path.join(this.projectSkillsDir, parsed.slug, "SKILL.md");
+    return (await exists(candidate)) ? this.untrustedRepoRefusal() : null;
+  }
+
+  private isInRepoWriteRoot(filePath: string): boolean {
+    if (!this.repoWriteBoundary || !this.projectSkillsDir) return false;
+    const root = path.resolve(this.projectSkillsDir);
+    return isPathInside(path.resolve(filePath), root);
+  }
+
+  /** Human label for a project root, as supplied by the caller. */
+  private labelForRoot(root: string): string | null {
+    return this.projectRootLabels[path.resolve(root)] ?? null;
+  }
+
+  /**
+   * The discovered root that actually contains `filePath` — the write root,
+   * a read root, or the global root. Used as the cleanup boundary so removing
+   * a skill stored in a read root (e.g. the home store in repo mode) still
+   * prunes its empty parent directories instead of skipping cleanup.
+   */
+  private rootContaining(filePath: string): string | null {
+    const roots = [this.globalSkillsDir, this.projectSkillsDir, ...this.projectReadDirs];
+    for (const root of roots) {
+      if (root && filePath.startsWith(root + path.sep)) return root;
+    }
+    return null;
   }
 
   private async removeEmptyParents(startDir: string, stopDir: string | null): Promise<void> {

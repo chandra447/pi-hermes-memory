@@ -44,6 +44,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.llmThinkingOverride, undefined);
     assert.strictEqual(config.standingInstructionsEnabled, true);
     assert.strictEqual(config.skillsEnabled, true);
+    assert.strictEqual(config.projectSkillsLocation, "home");
     // Retention is disabled by default so existing history is never silently
     // deleted; a positive value opts in, 0/omitted disables.
     assert.strictEqual(config.sessionRetentionDays, 0);
@@ -193,6 +194,18 @@ describe("loadConfig", () => {
     for (const value of [true, false, "false", 0, null]) {
       fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ skillsEnabled: value }));
       assert.strictEqual(loadConfig(TEST_CONFIG_PATH).skillsEnabled, value !== false);
+    }
+  });
+
+  it("only accepts home/repo projectSkillsLocation overrides", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of ["home", "repo"]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ projectSkillsLocation: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).projectSkillsLocation, value);
+    }
+    for (const value of ["Repo", "repository", "", true, 0, null, "/tmp/skills"]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ projectSkillsLocation: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).projectSkillsLocation, "home");
     }
   });
 
