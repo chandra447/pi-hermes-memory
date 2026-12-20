@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="1336" viewBox="0 0 700 1336" role="img" aria-labelledby="rv-title rv-desc" preserveAspectRatio="xMidYMid meet" font-family="'Avenir Next', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" fill="#13233f">
+  <title id="rv-title">Background review</title>
+  <desc id="rv-desc">Turn and tool-call counters trigger one background review when at least three user turns exist. A snapshot of the conversation and current memory becomes a prompt asking for JSON operations. Direct in-process completion is the default and falls back to a restricted subprocess on failure, except for empty operations or abort. Both paths apply operations through the scanner-guarded memory write tools. Malformed output, unsafe content, invalid targets, and shutdown are rejected or skipped without saving memory.</desc>
+  <defs>
+    <marker id="rv-arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="rv-arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="6" y="6" width="688" height="1324" rx="24" fill="#fbf8f1" stroke="#e6decd" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="40" y="38" width="9" height="9" rx="2" fill="#d97706"/>
+  <text x="56" y="48" font-size="12" font-weight="700" letter-spacing="1.3" fill="#0b5f59">PI HERMES MEMORY · ARCHITECTURE</text>
+  <text x="40" y="86" font-size="28" font-weight="700" fill="#13233f">Background review</text>
+  <text x="40" y="112" font-size="14" fill="#42526d">How turns become save-or-reject decisions without blocking the session.</text>
+
+  <!-- Header line illustration: activity pulse window -->
+  <g aria-hidden="true">
+    <rect x="566" y="42" width="94" height="64" rx="11" fill="#fffdf9" stroke="#13233f" stroke-width="1.6"/>
+    <line x1="566" y1="56" x2="660" y2="56" stroke="#13233f" stroke-width="1.2" opacity="0.4"/>
+    <circle cx="576" cy="49" r="1.7" fill="#d97706"/>
+    <circle cx="583" cy="49" r="1.7" fill="#0f766e"/>
+    <circle cx="590" cy="49" r="1.7" fill="#13233f"/>
+    <path d="M576 81 H589 L595 66 L603 94 L611 72 L617 81 H640" fill="none" stroke="#0f766e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="646" cy="81" r="3.2" fill="#d97706"/>
+  </g>
+  <line x1="40" y1="134" x2="660" y2="134" stroke="#e6decd" stroke-width="1.4"/>
+
+  <!-- Step 1: triggers -->
+  <rect x="36" y="154" width="628" height="158" rx="16" fill="#fffdf9" stroke="#ded5c4" stroke-width="1.4"/>
+  <circle cx="64" cy="184" r="16" fill="#0f766e"/>
+  <text x="64" y="189" font-size="13.5" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+  <text x="92" y="190" font-size="18.5" font-weight="700" fill="#13233f">Trigger gates</text>
+  <rect x="460" y="172" width="186" height="24" rx="8" fill="#f3eee3" stroke="#e6decd"/>
+  <text x="636" y="188" font-size="12" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" fill="#42526d" text-anchor="end">turn_end · message_end</text>
+
+  <text x="62" y="218" font-size="13.3" fill="#33445f">message_end counts user turns; turn_end counts turns + assistant tool-call blocks.</text>
+
+  <!-- Cadence boxes -->
+  <rect x="66" y="230" width="146" height="46" rx="10" fill="#e3f4f0" stroke="#8ccbc3" stroke-width="1.2"/>
+  <text x="139" y="250" font-size="14.5" font-weight="700" fill="#13233f" text-anchor="middle">10 turns</text>
+  <text x="139" y="266" font-size="12" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" fill="#0b5f59" text-anchor="middle">nudgeInterval</text>
+
+  <text x="225" y="258" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">or</text>
+
+  <rect x="238" y="230" width="146" height="46" rx="10" fill="#e3f4f0" stroke="#8ccbc3" stroke-width="1.2"/>
+  <text x="311" y="250" font-size="14.5" font-weight="700" fill="#13233f" text-anchor="middle">15 tool calls</text>
+  <text x="311" y="266" font-size="12" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" fill="#0b5f59" text-anchor="middle">nudgeToolCalls</text>
+
+  <text x="400" y="258" font-size="12" font-weight="700" fill="#0b5f59" text-anchor="middle">and</text>
+
+  <rect x="414" y="230" width="160" height="46" rx="10" fill="#e3f4f0" stroke="#8ccbc3" stroke-width="1.2"/>
+  <text x="494" y="250" font-size="14.5" font-weight="700" fill="#13233f" text-anchor="middle">≥3 user turns</text>
+  <text x="494" y="266" font-size="12" fill="#0b5f59" text-anchor="middle">required minimum</text>
+
+  <text x="62" y="298" font-size="12.3" fill="#49586e">Also: reviewEnabled, no review in flight, session live. Counters reset on start.</text>
+
+  <!-- Arrow 1 -->
+  <line x1="350" y1="319" x2="350" y2="349" stroke="#0f766e" stroke-width="2" marker-end="url(#rv-arrowTeal)"/>
+  <text x="364" y="338" font-size="12" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" fill="#42526d">review due</text>
+
+  <!-- Step 2: snapshot and prompt -->
+  <rect x="36" y="358" width="628" height="152" rx="16" fill="#fffdf9" stroke="#ded5c4" stroke-width="1.4"/>
+  <circle cx="64" cy="388" r="16" fill="#0f766e"/>
+  <text x="64" y="393" font-size="13.5" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+  <text x="92" y="394" font-size="18.5" font-weight="700" fill="#13233f">Snapshot &amp; prompt</text>
+  <rect x="525" y="376" width="121" height="24" rx="8" fill="#f3eee3" stroke="#e6decd"/>
+  <text x="636" y="392" font-size="12" fill="#42526d" text-anchor="end">session branch</text>
+  <!-- speech bubble illustration -->
+  <g aria-hidden="true">
+    <rect x="476" y="378" width="28" height="18" rx="5" fill="#e3f4f0" stroke="#0f766e" stroke-width="1.4"/>
+    <path d="M483 396 L483 403 L490 396" fill="#f5fbf9" stroke="#0f766e" stroke-width="1.4" stroke-linejoin="round"/>
+    <circle cx="484" cy="387" r="1.4" fill="#0f766e"/>
+    <circle cx="490" cy="387" r="1.4" fill="#0f766e"/>
+    <circle cx="496" cy="387" r="1.4" fill="#0f766e"/>
+  </g>
+
+  <g font-size="13.2" fill="#33445f">
+    <text x="62" y="426">Reads branch; needs ≥4 parts. Tags [USER] / [ASSISTANT]; each message ≤500 chars.</text>
+    <text x="62" y="446">Lazy mode initializes memory before reading the stores.</text>
+    <text x="62" y="466">Prompt: current memory, user profile, project memory (if bound), conversation.</text>
+    <text x="62" y="486">Asks for JSON {operations:[...]}: add / replace / remove → memory, user, project, failure.</text>
+  </g>
+
+  <!-- Arrow 2 -->
+  <line x1="350" y1="517" x2="350" y2="555" stroke="#0f766e" stroke-width="2" marker-end="url(#rv-arrowTeal)"/>
+  <text x="364" y="538" font-size="12" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" fill="#42526d">prompt</text>
+
+  <!-- Step 3: direct review -->
+  <rect x="32" y="560" width="282" height="288" rx="16" fill="#fffdf9" stroke="#ded5c4" stroke-width="1.4"/>
+  <circle cx="54" cy="590" r="14" fill="#0f766e"/>
+  <text x="54" y="594.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="middle">3</text>
+  <text x="78" y="595" font-size="16.2" font-weight="700" fill="#13233f">Direct · default</text>
+
+  <g font-size="12.9" fill="#33445f">
+    <text x="50" y="624">• Model chain: override →</text>
+    <text x="50" y="642">  fallbacks → active model.</text>
+    <text x="50" y="660">• In-process completion, 120 s;</text>
+    <text x="50" y="678">  parse last valid operations JSON.</text>
+    <text x="50" y="696">• Success applies operations;</text>
+    <text x="50" y="714">  notify only if appliedCount &gt; 0;</text>
+    <text x="50" y="732">  no child process starts.</text>
+    <text x="50" y="750">• Empty operations or abort:</text>
+    <text x="50" y="768">  stop cleanly, no fallback.</text>
+    <text x="50" y="786">• Other failure: next model,</text>
+    <text x="50" y="804">  then subprocess.</text>
+  </g>
+
+  <!-- Fallback arrow between transports -->
+  <rect x="318" y="614" width="60" height="22" rx="11" fill="#fdf1d7" stroke="#e7b25a" stroke-width="1.1"/>
+  <text x="348" y="629.5" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">fallback</text>
+  <line x1="316" y1="646" x2="376" y2="646" stroke="#b45309" stroke-width="2" marker-end="url(#rv-arrowAmber)"/>
+
+  <!-- Step 4: subprocess fallback -->
+  <rect x="382" y="560" width="282" height="288" rx="16" fill="#fffdf9" stroke="#ded5c4" stroke-width="1.4"/>
+  <circle cx="404" cy="590" r="14" fill="#0f766e"/>
+  <text x="404" y="594.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
+  <text x="428" y="595" font-size="16.2" font-weight="700" fill="#13233f">Subprocess fallback</text>
+
+  <g font-size="12.9" fill="#33445f">
+    <text x="400" y="624">• Forced by reviewTransport =</text>
+    <text x="400" y="642">  subprocess, or when direct fails.</text>
+    <text x="400" y="660">• pi -p --no-session; prompt</text>
+    <text x="400" y="678">  passed in a mode-0600 temp file.</text>
+    <text x="400" y="696">• Session cwd + active or override</text>
+    <text x="400" y="714">  model; 120 s + 5 s watchdog grace.</text>
+    <text x="400" y="732">• Only memory_add, memory_replace,</text>
+    <text x="400" y="750">  memory_remove; --exclude-tools</text>
+    <text x="400" y="768">  mcp__*; no shell, file, or MCP tools.</text>
+    <text x="400" y="786">• Exit 0 + output → notify;</text>
+    <text x="400" y="804">  empty or "nothing to save" → silent.</text>
+  </g>
+
+  <!-- Arrows to side-effect writes -->
+  <line x1="173" y1="854" x2="173" y2="890" stroke="#0f766e" stroke-width="2" marker-end="url(#rv-arrowTeal)"/>
+  <text x="187" y="876" font-size="12.3" fill="#42526d">operations</text>
+  <line x1="523" y1="854" x2="523" y2="890" stroke="#0f766e" stroke-width="2" marker-end="url(#rv-arrowTeal)"/>
+  <text x="509" y="876" font-size="12.3" fill="#42526d" text-anchor="end">tool calls</text>
+
+  <!-- Step 5: side-effect writes -->
+  <rect x="36" y="896" width="628" height="160" rx="16" fill="#fffdf9" stroke="#ded5c4" stroke-width="1.4"/>
+  <circle cx="64" cy="926" r="16" fill="#0f766e"/>
+  <text x="64" y="931" font-size="13.5" font-weight="700" fill="#ffffff" text-anchor="middle">5</text>
+  <text x="92" y="932" font-size="18.5" font-weight="700" fill="#13233f">Side-effect writes</text>
+  <rect x="540" y="914" width="106" height="24" rx="8" fill="#f3eee3" stroke="#e6decd"/>
+  <text x="636" y="930" font-size="12" fill="#42526d" text-anchor="end">memory tools</text>
+
+  <g font-size="13.3" fill="#33445f">
+    <text x="62" y="960">Subprocess allowlist: <tspan font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12.4">memory_add · memory_replace · memory_remove</tspan></text>
+    <text x="62" y="982">Direct applies the same store operations in-process. Every write passes the scanner.</text>
+    <text x="62" y="1003">Unsafe content is rejected; invalid fields or a missing project store are skipped.</text>
+    <text x="62" y="1024">Valid writes: lock → verified Markdown → SQLite mirror. Abort stops remaining ops.</text>
+  </g>
+
+  <!-- Arrow to rejection panel -->
+  <line x1="350" y1="1064" x2="350" y2="1100" stroke="#0f766e" stroke-width="2" marker-end="url(#rv-arrowTeal)"/>
+  <text x="364" y="1086" font-size="12.3" fill="#42526d">rejected or skipped → nothing written</text>
+
+  <!-- Rejection & stop paths panel -->
+  <rect x="36" y="1106" width="628" height="200" rx="16" fill="#fff8e8" stroke="#e7c98c" stroke-width="1.4"/>
+  <rect x="36" y="1126" width="5" height="26" rx="2.5" fill="#d97706"/>
+  <text x="62" y="1144" font-size="18" font-weight="700" fill="#92400e">Rejection &amp; stop paths</text>
+  <!-- warning triangle illustration -->
+  <g aria-hidden="true">
+    <path d="M636 1120 L654 1150 H618 Z" fill="#fdf1d7" stroke="#b45309" stroke-width="1.5" stroke-linejoin="round"/>
+    <line x1="636" y1="1131" x2="636" y2="1141" stroke="#92400e" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="636" cy="1146" r="1.7" fill="#92400e"/>
+  </g>
+
+  <g font-size="12.9" fill="#5c3a12">
+    <text x="62" y="1172">• Malformed JSON or schema → parse_error: try the next model, then subprocess;</text>
+    <text x="62" y="1193">  if both fail, one warning appears and nothing is saved.</text>
+    <text x="62" y="1214">• Unsafe content → scanner returns Blocked: ...; that operation is skipped, nothing written.</text>
+    <text x="62" y="1235">• Invalid action/target or missing project store is skipped; empty operations stop silently.</text>
+    <text x="62" y="1256">• Shutdown cancels review, waits ≤1 s, and stays silent; no fallback or new review starts.</text>
+  </g>
+</svg>

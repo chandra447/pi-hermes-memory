@@ -1,0 +1,164 @@
+---
+title: Sessions
+description: Search indexed Pi conversation history with session_search, including legacy snippets and opt-in anchor mode.
+---
+
+## Session history indexing
+
+Pi session history is indexed into SQLite with FTS5 full-text search so the agent can search across past conversations. Indexed messages include user and assistant conversation content, session project context, timestamps, and message roles; tool results are not stored as searchable conversation messages.
+
+Indexing happens automatically:
+
+- **During the active session**: after messages finish, the extension schedules a non-blocking live index pass that adds any missing messages from the current session.
+- **On shutdown**: the active session file is indexed once more within a bounded shutdown window so the final turns are searchable.
+- **At startup**: a bounded incremental backfill checks stored file metadata and parses only session files that do not have matching metadata, capped at 50 files per pass. Non-session JSONL files are sniffed out and skipped rather than treated as parse errors.
+
+To bulk-import existing sessions manually, run:
+
+```text
+/memory-index-sessions
+```
+
+The command scans the configured sessions directory, indexes session files that are not already up to date, and reports sessions processed, indexed, skipped, non-session files skipped, messages indexed, project totals, and any errors. It also honors the configured retention window and session exclusions, so a manual reindex does not re-add sessions that retention has expired.
+
+Two search tools use SQLite for different purposes:
+
+| Tool | Searches | Capacity |
+|---|---|---|
+| `memory_search` | Extended durable memory store | Unlimited, keyword-based |
+| `session_search` | Past conversation messages | Unlimited indexed history |
+
+Use `memory_search` for facts, preferences, decisions, and lessons the extension saved as memory. Use `session_search` to find what was discussed or tried in earlier conversations.
+
+## `session_search` in legacy mode
+
+Legacy mode is the default (`"sessionSearch": { "variant": "legacy" }`). The `session_search` tool accepts structured arguments:
+
+| Argument | Required | Behavior |
+|---|---|---|
+| `query` | Yes | Natural-language text or specific search terms |
+| `project` | No | Filter by project name |
+| `role` | No | Filter by `"user"` or `"assistant"` |
+| `limit` | No | Number of results, default 10, minimum 1, maximum 20 |
+| `snippetChars` | No | Maximum characters per result snippet, default 1,200, minimum 100, maximum 4,000 |
+
+Example:
+
+```json
+{
+  "query": "how did we fix the flaky upload test",
+  "project": "web-app",
+  "role": "assistant",
+  "limit": 5,
+  "snippetChars": 800
+}
+```
+
+Results are bounded conversation snippets with session dates, project names, and roles. Large messages are truncated with a note showing their original character count. Whole output is capped at roughly 50 KB with a truncation notice, so very broad queries stay bounded; refine the query or lower `limit` if output is truncated.
+
+Search behavior:
+
+- Multi-word natural-language queries work, as they do for `memory_search`.
+- Exact phrases can be requested with quotes, for example `"memory search"`.
+- Advanced FTS operators such as `OR`, `AND`, and `NOT` work when you need explicit control.
+- Natural-language terms are searched narrowly first and broadened when no narrow match is found, with a literal substring fallback for terms that tokenized search cannot match.
+- FTS5 uses the trigram tokenizer, so CJK substrings are searchable.
+
+When no sessions have been indexed yet, the tool returns a message directing you to `/memory-index-sessions`.
+
+## Anchor search mode
+
+For users who prefer source anchors over snippets, set `sessionSearch.variant` to `"anchors"` in the config file and start a new session (or reload Pi):
+
+```json
+{
+  "sessionSearch": {
+    "variant": "anchors"
+  }
+}
+```
+
+In anchor mode, the same `session_search` tool changes shape. It accepts a Markdown request in a single `markdown` argument, reads session JSONL files directly instead of querying the SQLite message index, and returns compact line-range anchors rather than summaries or message previews.
+
+### Anchor request format
+
+The Markdown request supports scalar fields and list sections:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `from` | Date or ISO timestamp | Start of the time window, inclusive |
+| `to` | Date or ISO timestamp | End of the time window, inclusive |
+| `cwd` | Path string | Filter sessions by working directory |
+| `limit` | Positive integer | Maximum anchors to return, default 50, maximum 100 |
+| `all` | List of `- item` lines | Every term must match |
+| `any` | List of `- item` lines | At least one listed term must match |
+| `exclude` | List of `- item` lines | Remove ranges containing matching terms |
+
+Fields must appear once, list sections use `field:` followed by `- item` lines, and at least one constraint is required among `from`, `to`, `cwd`, `all`, or `any`. Dates can be `YYYY-MM-DD` or ISO timestamps.
+
+Example request:
+
+```text
+from: 2026-05-14
+to: 2026-05-15
+cwd: /path/to/project
+limit: 20
+
+all:
+- alpha
+
+any:
+- beta
+- gamma
+
+exclude:
+- delta
+```
+
+Example tool call:
+
+```json
+{
+  "markdown": "from: 2026-05-14\nto: 2026-05-15\ncwd: /path/to/project\nlimit: 20\n\nall:\n- alpha\n\nany:\n- beta\n- gamma\n\nexclude:\n- delta"
+}
+```
+
+### Anchor output and limits
+
+The output is plain text with a count, an optional message, and one anchor per line in `path:startLine-endLine` form followed by a short reason:
+
+```text
+count: 2
+anchors:
+- /home/user/.pi/agent/sessions/web-app/session-abc.jsonl:120-145 — matches alpha and beta in this session range
+- /home/user/.pi/agent/sessions/web-app/session-def.jsonl:18-30 — matches alpha and gamma in this session range
+```
+
+Anchor mode is intentionally bounded and strict:
+
+- It scans session `.jsonl` files under the sessions root and validates each request field, rejecting unknown fields, duplicate fields, empty list items, invalid dates, and invalid limits with a clear error.
+- Requests with no time, cwd, or text constraint are rejected as too broad.
+- Scans are capped at 5,000 session files and 500,000 lines. Exceeding a cap returns an error asking you to add `from`/`to`, `cwd`, `all`, or `any` constraints rather than silently truncating.
+- It returns line ranges, not message text pasted into the result; use the anchor path and line numbers to read the relevant source directly.
+
+## Retention, exclusions, and indexing scope
+
+By default, `sessionRetentionDays` is `0`, which disables session pruning. Existing searchable history is never silently deleted unless you opt in by setting `sessionRetentionDays` to a positive number. When enabled, sessions older than the window are pruned at startup, and the backfill and manual index command skip expired files so they are not re-indexed.
+
+`sessionIndexExclude` accepts first-level directory names under the sessions root (exact names or `*` globs) to skip while indexing. Entries with path separators, empty values, or `..` segments are rejected with a warning because they would not match any first-level directory.
+
+`userMessageCustomTypes` adds custom Pi user message types to include when parsing sessions. See [Configuration](./configuration.mdx) for the full setting list and defaults.
+
+## Concrete session search workflows
+
+1. **Recall an earlier design discussion.** Ask: "Search past sessions for the auth migration decision." The agent calls `session_search` with `query` terms, gets dated snippets with project context, and can then read the relevant session file if needed.
+2. **Find a previous debugging attempt.** Use a natural-language query such as `"flaky upload test timeout"`, optionally with `role: "assistant"` to focus on conclusions or `role: "user"` to find your own instructions.
+3. **Find source ranges instead of previews.** In anchor mode, request `cwd` plus `all`/`any` terms over a date range. The agent receives `path:startLine-endLine` anchors and can inspect those exact lines in the JSONL file.
+4. **Narrow broad queries.** If legacy output truncates, lower `limit` or `snippetChars` and refine the query. If anchor mode reports scan caps, add `from`/`to`, `cwd`, or text constraints.
+
+## Related pages
+
+- [Memory](./memory.mdx) for `memory_search`, durable memory stores, and project scoping.
+- [Configuration](./configuration.mdx) for `sessionSearch`, `sessionRetentionDays`, and `sessionIndexExclude`.
+- [Storage](./storage.mdx) for the SQLite database and session index details.
+- [Performance](./performance.mdx) for indexing and search behavior under load.

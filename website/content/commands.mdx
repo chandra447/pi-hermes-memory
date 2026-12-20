@@ -1,0 +1,277 @@
+---
+title: Commands
+description: Every pi-hermes-memory slash command, including interactive managers, previews, indexing, reconciliation, and command output.
+---
+
+## Command overview
+
+| Command | What it does |
+|---|---|
+| `/memory-insights` | Shows everything stored in memory, the user profile, active project memory, and recall usage |
+| `/memory-skills` | Opens an interactive skills manager for search, multi-select, move, and delete |
+| `/memory-consolidate` | Manually trigger memory consolidation for all stores and the active project |
+| `/memory-interview` | Answer a few questions to pre-fill your user profile |
+| `/memory-switch-project` | Lists project memories and their entry counts |
+| `/memory-index-sessions` | Imports past Pi sessions into the SQLite search database |
+| `/memory-sync-markdown` | Backfills and reconciles Markdown memories with the SQLite search store |
+| `/memory-preview-context` | Previews the memory policy or legacy memory blocks appended to the system prompt |
+| `/memory-pin` | Pins, lists, removes, or clears standing instructions injected into every session |
+| `/learn-memory-tool` | Opens an interactive guide that teaches the memory system |
+
+`/memory-pin` is registered only when `standingInstructionsEnabled` is `true` (the default). See [Configuration](./configuration.mdx) for every setting referenced below.
+
+## `/memory-insights`
+
+Displays the global memory and user profile, adds a project section when an active project store exists, and shows recall-usage stats when the database is available.
+
+```text
+╔══════════════════════════════════════════════╗
+║            🧠 Memory Insights                ║
+╚══════════════════════════════════════════════╝
+
+📋 MEMORY (your personal notes)
+──────────────────────────────────────────────
+1. project uses pnpm not npm
+2. test files go in __tests__/ directory
+3. user prefers dark theme for UI
+
+👤 USER PROFILE
+──────────────────────────────────────────────
+1. name: Chandrateja
+2. prefers concise answers over verbose ones
+3. codes primarily in TypeScript
+```
+
+Details:
+
+- Entries longer than 100 characters are truncated with `...`; empty sections show `(empty)`.
+- When the active project store exists, a `📁 PROJECT MEMORY: <project>` section follows the user profile.
+- When usage tracking has data, a `USAGE — global memory: <tracked> of <total> entries recalled via memory_search` section lists the top 5 recalled entries as `<rank>. <hits>x (last <YYYY-MM-DD>) — <excerpt>`. Excerpts collapse whitespace and truncate at 70 characters. An active project adds a `USAGE — project:<name>` section.
+- If nothing has been recalled yet, the usage section says `(no recorded recalls yet — usage accrues as memory_search runs)`. If recall lookup fails or no database manager is available, the section is omitted.
+- Set `usageHitTrackingEnabled` to `false` in [Configuration](./configuration.mdx) to stop recording hit counts.
+
+## `/memory-skills`
+
+Opens the interactive TUI skills manager. When the runtime has no interactive UI, it falls back to a read-only text list under a `🧠 Procedural Skills` heading, with `[G]` global, `[P]` project, and `[E]` external (read-only) sections.
+
+Features:
+
+- fuzzy search by skill name;
+- single-list view with scope badges (`[G]` global, `[P]` project, `[E]` external read-only);
+- multi-select with spacebar;
+- batch move to global or the current project;
+- batch delete with one confirmation;
+- sort modes (updated, created, name) and a category filter panel;
+- inline action summaries for partial success and conflicts.
+
+Keybindings:
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Move focus (in the filter panel, move between filter options) |
+| `space` | Toggle selection (or toggle the focused filter in the filter panel) |
+| `/` | Focus search |
+| `tab` | Switch between search and list |
+| `s` | Cycle sort mode: updated, created, name |
+| `f` | Open the filter panel for `[G]`, `[P]`, `[E]`; `enter` applies, `esc` cancels |
+| `g` | Move selected skills to global |
+| `p` | Move selected skills to project (disabled when no project is detected) |
+| `d` | Delete selected skills; confirm with `y` or cancel with `n` / `esc` |
+| `a` | Select all filtered skills |
+| `n` | Clear selection |
+| `esc` | Close the modal |
+
+Move and delete behavior:
+
+- moves are **conflict-safe**;
+- if the destination already contains the same slug, the conflicting skill stays in place;
+- batch moves use partial-success semantics: non-conflicting skills move, blocked skills are reported in the summary;
+- external loaded skills are read-only and are skipped by move and delete actions, with the skipped count reported;
+- project moves require active project context; outside a detected project directory the `p` hotkey is disabled.
+
+See [Skills](./skills.mdx) for skill scopes and `projectSkillsLocation` behavior.
+
+## `/memory-consolidate`
+
+Manually triggers consolidation for the `memory`, `user`, and `failure` stores, plus the active project store when one is bound (labeled `project:<name>`). Each target uses the configured `consolidationTimeoutMs` and the same direct/subprocess transport rules as automatic consolidation.
+
+Progress and result output:
+
+- First notification: `🔄 Starting memory consolidation for <N> target...` (with `targets` for multiple).
+- For each non-empty target: `⏳ Consolidating <label>...`.
+- Empty targets are skipped with `<label>: (empty, nothing to consolidate)`.
+- Successful targets reload from disk and report `<label>: ✅ consolidated`, optionally followed by ` (<N> rounds)` for chunked subprocess runs and ` ⚠️ partial: <reason>` for incomplete work.
+- Failed targets report `<label>: ❌ <error>`.
+- The final summary is headed `🔄 Memory Consolidation` and lists every target result:
+
+```text
+  🔄 Memory Consolidation
+  ──────────────────────────────
+  memory: ✅ consolidated
+  user: (empty, nothing to consolidate)
+  failure: ✅ consolidated
+  project:my-app: ✅ consolidated
+```
+
+Manual consolidation remains available in `policy-only` mode, where SQLite is the query authority and normal writes can exceed the Markdown export cap. See [Learning](./learning.mdx) for the automatic overflow flow.
+
+## `/memory-interview`
+
+Starts a short onboarding interview to pre-fill `USER.md`. If the profile already has entries, it first lists previews (truncated at 80 characters) and says the interview will add to or update them. It then waits for the agent to be idle and sends the interview prompt as a user message. The prompt asks onboarding questions one at a time — covering name, timezone, languages and tools, editor, communication style, work style, and anything else to remember — and instructs the agent to save answers with `memory_add` to the `user` target, using `memory_replace` for updates.
+
+## `/memory-switch-project`
+
+Lists project-memory directories in the configured `projectsMemoryDir` (default `projects-memory` under the agent root) that contain a `MEMORY.md`, sorted by name, with entry counts:
+
+```text
+  ╔══════════════════════════════════════════════╗
+  ║        📁 Project Memory — Switch           ║
+  ╚══════════════════════════════════════════════╝
+
+  Available project memories:
+
+  📁 another-project (4 entries)
+  📁 my-project (12 entries)
+
+  Use memory_add with target 'project' to manage
+  project-scoped memory. Project is auto-detected from
+  your current directory: /path/to/current/directory
+```
+
+Despite the name, this command does not persist a project selection: it only lists project memories and shows the host process working directory used for detection. The active project is auto-detected from the session working directory. If no project directory has a `MEMORY.md`, it reports that no project memories were found and explains that project memory is created with `memory_add` using target `project`.
+
+## `/memory-index-sessions`
+
+Bulk-imports past Pi sessions from the sessions directory into SQLite for `session_search`.
+
+```text
+🔍 Scanning session directories...
+📁 Found 12 session files across 3 projects (2 non-session files will be skipped)
+⏳ Indexing...
+
+✅ Session indexing complete!
+
+📊 Results:
+├─ Sessions processed: 12
+├─ Sessions indexed: 12
+├─ Sessions skipped (already indexed): 0
+├─ Non-session files skipped: 2
+└─ Messages indexed: 148
+
+📁 Projects indexed:
+├─ my-project: 8 sessions, 96 messages
+└─ another-project: 4 sessions, 52 messages
+
+📈 Database totals:
+├─ 12 sessions
+├─ 148 messages
+└─ 2 projects
+
+💡 Use the session_search tool to search across indexed sessions.
+```
+
+Details:
+
+- The preflight count uses the same filtered view as the indexer: `sessionIndexExclude` directories are dropped and non-session JSONL files are sniffed out.
+- Additional conditional result lines report `Sessions skipped (outside retention)` when `sessionRetentionDays` is positive.
+- Indexing honors `sessionRetentionDays` and `sessionIndexExclude`, so a manual reindex does not re-add expired sessions.
+- Up to 3 errors are listed under `⚠️ Errors (<N>):`, followed by `... and <N> more` when truncated; fatal failures notify `❌ Session indexing failed: <message>`.
+- Non-session files are skipped silently during processing and counted separately.
+
+See [Sessions](./sessions.mdx) for automatic backfill, exclusions, and retention behavior.
+
+## `/memory-sync-markdown`
+
+Forces a reconciliation of the SQLite memory mirror with authoritative Markdown files for global memory, user profile, failures, and project stores.
+
+```text
+🔄 Reconciling the SQLite search mirror with Markdown memories...
+
+✅ Markdown → SQLite sync complete!
+
+📊 Results:
+├─ Files scanned: 5
+├─ Entries scanned: 32
+├─ Imported into SQLite: 3
+├─ Skipped as duplicates: 29
+└─ Removed orphaned rows: 1
+
+📁 Project memories scanned: 2
+
+💡 Re-running this command is safe — existing SQLite rows are de-duplicated.
+```
+
+Details:
+
+- Success reports files scanned, entries scanned, imported rows, skipped duplicates, removed orphaned rows, and the project count when projects were scanned; up to 5 warnings are shown.
+- Reconciliation is idempotent and repairs content drift while preserving unrelated targets and projects. Project scopes that are missing or symlinked are reconciled as empty without reading outside the projects-memory root.
+- Failures notify `❌ Markdown sync failed: <message>` with error severity. A partial scope failure reports how many scopes failed, identifies the first scope failure, and tells you to re-run to retry failed scopes; successful scopes keep their rows and no completion-success text is shown.
+
+Use this when memories predate the SQLite mirror or search looks stale. See [Storage](./storage.mdx) for the mirror model.
+
+## `/memory-preview-context`
+
+Shows what the extension appends to the system prompt so you can verify prompt injection without seeing Pi's hidden system prompt.
+
+In `policy-only` mode (default):
+
+- displays `Mode: policy-only` and `Policy style: <style>`;
+- prints the resolved policy prompt for `full`, `compact`, or `custom` (custom text with non-whitespace content, otherwise compact fallback);
+- for `none`, prints `No memory policy context is injected for this policy style.`;
+- states that full Markdown memories are not injected in this mode;
+- appends `── STANDING INSTRUCTIONS (always injected) ──` when pinned instructions render, including an omission warning when entries exceed the budget;
+- ends with `Blocks shown: <count>`.
+
+In `legacy-inject` mode:
+
+- prints `Injected Context Preview`;
+- shows `── MEMORY + USER + RECENT FAILURES ──` when non-empty;
+- shows `── PROJECT MEMORY (<name>) ──` when an active project block is non-empty;
+- appends the standing instructions block;
+- if no blocks exist, prints `No memory context blocks are currently injected.`;
+- ends with `Blocks shown: <count>`.
+
+The preview never shows core hidden system instructions. See [Configuration](./configuration.mdx) and [Memory](./memory.mdx) for policy styles and standing instructions.
+
+## `/memory-pin`
+
+Manages user-authored standing instructions in `STANDING.md`, injected into every session in every memory mode when `standingInstructionsEnabled` is `true`.
+
+```text
+/memory-pin never run find / or other root-wide filesystem searches
+/memory-pin                     # list what is pinned and how much budget is left
+/memory-pin remove 2            # drop one by 1-based position
+/memory-pin clear               # drop all
+/memory-pin list                # same as bare /memory-pin
+```
+
+Details:
+
+- Hard budget: 20 entries and 2,000 characters of newline-joined text, separate from `memoryCharLimit` and `userCharLimit`. Adds that would exceed either cap are refused with no change.
+- Each instruction is normalized (whitespace collapsed, optional leading `-` or `*` bullet stripped), deduplicated case-insensitively, and stored one per line.
+- Empty instructions, instructions starting with `#`, unsafe content rejected by the content scanner, and duplicates are refused.
+- Only `/memory-pin` or a direct file edit can write the file; no memory tool, background review, consolidation, or correction capture writes to it.
+- A hand-edited file over budget is truncated at injection time, and the rendered block itself states how many instructions were omitted. List output shows entry/character usage, how many are injected, and the file path.
+- Setting `standingInstructionsEnabled` to `false` removes the command and drops injection without altering `STANDING.md`.
+
+## `/learn-memory-tool`
+
+Opens an interactive selection menu titled `Pi Hermes Memory Guide` with these sections:
+
+- `📦 What Gets Saved`
+- `🔧 Tools Available`
+- `📋 Commands`
+- `✅ Best Practices`
+- `🔄 How Memory Flows`
+- `🏗️ Architecture`
+- `❓ Troubleshooting`
+
+Selecting a section notifies the guide content, covering storage targets and limits, available memory/skill/search tools, the command list, what to save versus skip, the session memory lifecycle and legacy mode, policy-only versus legacy prompt architecture, and common troubleshooting remedies. Cancelling the menu returns without notifying.
+
+## Related pages
+
+- [Configuration](./configuration.mdx) — settings and lifecycle diagnostics.
+- [Storage](./storage.mdx) — where commands write data, migration, and privacy.
+- [Memory](./memory.mdx) — memory targets, policy modes, and standing instructions.
+- [Skills](./skills.mdx) — procedural skills and scope rules.
+- [Sessions](./sessions.mdx) — session indexing, backfill, and search.

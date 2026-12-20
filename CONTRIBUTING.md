@@ -100,6 +100,10 @@ Run `npm test` if you changed shared code such as `src/types.ts`, `src/config.ts
 checks that every `src/` file is in the code map, and checks that code literals quoted in a spec still exist in
 `src/`. Run it on Node 22.20 or newer.
 
+## Documentation
+
+User and contributor guides live in `website/content/` and publish to <https://chandra447.github.io/pi-hermes-memory/> on merge to `main`. The root README is a short overview that links there. When you change user-visible behavior, update the matching page in the same PR. Preview with `mise run docs` or `cd website && npm install && npm run dev`.
+
 ## Pull requests
 
 - Use a conventional commit title such as `fix(store): verify a published write`.

@@ -1,0 +1,185 @@
+---
+title: Learning
+description: Understand failure categories, correction capture, background review, consolidation, and direct versus subprocess LLM transports.
+---
+
+## Failure memory and lesson categories
+
+The extension learns from failures, corrections, and insights. Failure memory is stored in `failures.md` with twice the character budget of ordinary memory (10,000 chars by default) and participates in consolidation.
+
+| Category | What it stores | Example |
+|---|---|---|
+| `failure` | What did not work and why | "Tried localStorage for tokens — XSS vulnerability" |
+| `correction` | User corrections | "Use pnpm, not npm" |
+| `insight` | Learnings from experience | "Auth0 SDK handles refresh tokens automatically" |
+| `preference` | User preferences | "Prefers dark theme" |
+| `convention` | Project conventions | "Monorepo uses turborepo" |
+| `tool-quirk` | Tool-specific knowledge | "CI needs --frozen-lockfile" |
+
+Write these with `memory_add` using `target: "failure"`, plus optional `category` and `failure_reason`:
+
+```json
+{
+  "target": "failure",
+  "category": "convention",
+  "content": "Run package installs with pnpm --frozen-lockfile in CI.",
+  "failure_reason": "npm ci rewrote the lockfile and broke the build."
+}
+```
+
+If `category` is omitted, failure writes default to `"failure"`. When a project is active, correction and failure entries are attributed to that project so `memory_search` can retrieve them with the project filter or with `target: "failure"`. Search lesson memory by category:
+
+```text
+memory_search({ query: "lockfile CI", target: "failure", category: "tool-quirk" })
+memory_search({ query: "pnpm", target: "failure", category: "correction" })
+```
+
+In `legacy-inject` mode, recent failures are also injected directly into the prompt within the configured age and entry limits (`failureInjectionEnabled`, `failureInjectionMaxAgeDays` default 7, `failureInjectionMaxEntries` default 5). In the default policy-only mode, the memory policy tells the agent when to search failures instead of injecting them, and `/memory-preview-context` shows the selected policy or legacy blocks.
+
+## How the learning loop works
+
+1. **Direct writes**: The agent saves durable facts, preferences, conventions, and lessons proactively with `memory_add`, `memory_replace`, or `memory_remove`.
+2. **Correction capture**: When you correct the agent, it can save what went wrong immediately instead of waiting for the next background review.
+3. **Background review**: Every so often, the extension reviews recent conversation activity and extracts memories worth keeping.
+4. **Consolidation**: When a store grows past its budget, consolidation merges related entries and removes stale ones.
+5. **Procedural learning**: Reusable how-to workflows are saved separately as skills through `skill_manage` (see [Skills](./skills.mdx)).
+
+## Correction detection
+
+When you correct the agent, correction detection saves immediately — no waiting for the background review. Detection runs in two layers over user messages:
+
+- **Strong patterns** always trigger: for example "don't do that", "not like that", "I said ...", "I told you ...", "we already discussed ...", "please don't ...", or "that's not what I ...".
+- **Weak patterns** trigger only when followed by a directive word or phrase: for example "no, use yarn instead", "wrong, try this", "actually, fix the test first", or "stop, do it this way".
+- **Negative patterns** suppress a match even when a positive pattern appears: for example "no worries", "no problem", "no thanks", "no need", "actually looks great", or "stop there".
+
+Typical behavior:
+
+| You say | Result |
+|---|---|
+| "don't do that" | Immediate save |
+| "no, use yarn instead" | Immediate save |
+| "actually, fix the test first" | Immediate save |
+| "I said use pnpm" | Immediate save |
+| "no worries" | Not a correction — ignored |
+| "actually looks great" | Not a correction — ignored |
+
+The detector queues the correction when the user message ends and acts at the end of the turn so it has the surrounding conversation context. Saves are rate limited to one per three turns. The save uses the configured LLM transport to decide whether to add or replace memory and emits a "Correction detected — memory updated" notification when it saved something. Separately, the directive text is also saved as a failure memory with category `correction` and reason "User corrected the agent", scoped to the active project when one exists.
+
+Configuration options:
+
+- `"correctionDetection": false` disables the detector.
+- `correctionStrongPatterns`, `correctionWeakPatterns`, `correctionNegativePatterns` replace the default regex source lists. Omitting a field keeps its defaults; `[]` disables that group.
+- `correctionDirectiveWords` replaces the words considered directive after a weak pattern match.
+
+## Background review
+
+Background review is the periodic learning loop that extracts durable memories from recent conversation activity. It is enabled by default (`reviewEnabled: true`).
+
+Triggers are activity-based, not just turn-based:
+
+- Every `nudgeInterval` turns (default 10), **or**
+- Every `nudgeToolCalls` tool calls (default 15), whichever comes first.
+
+Both counters reset after each review trigger. A review also waits until there have been at least three user turns in the session and does not start while another review is already active. If messages cannot be counted for tool calls, the turn threshold still applies.
+
+A review collects conversation parts, current memory, the user profile, and active project memory, asks the configured LLM for memory operations, and applies them through the same memory tools and stores. When at least one entry is saved, Pi shows "Memory auto-reviewed and updated". If both transports fail, a warning names the direct failure and the subprocess failure and suggests checking the active model/provider or setting `llmModelOverride`.
+
+Related settings include `reviewRecentMessages` (number of recent conversation messages included; `0` means all) and `reviewTransport` (described below).
+
+## Consolidation
+
+Consolidation is the process that merges related memory entries, removes outdated or superseded ones, and keeps the most important facts so a store stays useful and within budget. The consolidation prompt emphasizes:
+
+- Merge related entries into concise combined entries.
+- Remove outdated or superseded entries; entries older than 30 days without recent references are candidates for removal.
+- Keep frequently referenced and important facts.
+- Preserve user preferences and corrections with the highest priority.
+
+Entry metadata tracks created and last-referenced dates. When `usageHitTrackingEnabled` and `consolidationUsageSignals` are enabled (both default `true`), `memory_search` records per-entry recall counts and the consolidation prompt includes usage signals so the model can tell which entries are actually load-bearing. Usage tracking does not change search ranking or results.
+
+Consolidation targets each store independently: global memory, user profile, failure memory, and — when a project is active — project memory. Failure memory has its own 2× budget so it does not get over-merged down to the memory limit.
+
+### Automatic consolidation in `legacy-inject` mode
+
+In `legacy-inject` mode the Markdown character caps are enforced. When a write would exceed the cap:
+
+1. The store returns a capacity error and starts an overflow grace window (`overflowGraceMs`, default 180,000 ms). During the grace window, automatic consolidation is deferred so you can run `/memory-consolidate` manually first; retrying the write after the grace window triggers consolidation.
+2. With the default `memoryOverflowStrategy: "auto-consolidate"`, the extension runs consolidation for that target, reloads memory from disk, and retries the original save.
+3. If consolidation succeeds and the retry fits, the write succeeds.
+4. If consolidation fails, the original capacity error is returned with the specific failure reason appended: timeout or termination, spawn failure, non-zero exit, lock contention, or a run that freed no space.
+5. If consolidation succeeds but still does not free enough room, the retry fails and reports that consolidation did not free enough space. A partial chunked run reports that it is incomplete.
+6. If core Markdown memory is full and consolidation cannot free space, the write still fails. Failed core writes are not silently spilled into SQLite-only storage.
+
+Other overflow strategies are `"reject"` (return the capacity error without automatic consolidation) and `"fifo-evict"` (rotate the oldest entries out to fit the new one, reporting the evicted entries in the tool result). `autoConsolidate` remains as a legacy boolean alias for choosing `"auto-consolidate"` versus `"reject"` when `memoryOverflowStrategy` is not set.
+
+Concurrent writes and consolidation are serialized by locks. If another session is consolidating the same target, the write reports that the entry was not saved and asks you to retry shortly instead of failing with a misleading generic error. A contended consolidation that finishes and frees space avoids running a duplicate second pass.
+
+### Automatic consolidation in `policy-only` mode
+
+In `policy-only` mode SQLite is the query authority, so ordinary adds, replacements, and mutation plans can exceed the Markdown export cap without an inline capacity error. Under the default `auto-consolidate` strategy, the write always lands and returns an advisory note instead of an error.
+
+To keep an over-budget store from growing unnoticed, crossing the budget goal opens an overflow episode in a per-store `.overflow-episodes.json` sidecar. The write path never runs an LLM consolidation inline. At the next session start, once the episode is older than `overflowGraceMs` (default 180,000 ms), consolidation runs once for that episode. A 30-minute cooldown bounds how often a fresh episode may re-arm, and the episode closes whether consolidation frees space or not. This matches the "consolidate manually first" grace window; run `/memory-consolidate` during it if you want to handle the overflow yourself.
+
+### Manual consolidation
+
+Run this at any time:
+
+```text
+/memory-consolidate
+```
+
+The command consolidates all non-empty targets: global memory, user profile, failure memory, and active project memory when a project is bound. It reports per-target success or failure, including chunk rounds and any partial-progress warning, then reloads each store from disk. Manual consolidation uses the direct transport by default (with subprocess fallback), while the automatic over-capacity and overflow-sweep paths always use the subprocess transport because they run without extension-runtime model access.
+
+Optional consolidation settings:
+
+- `consolidationTimeoutMs` defaults to 180,000 ms and applies to both automatic and manual runs. Lower values make loadConfig warn because consolidation includes process boot plus a full LLM turn.
+- `consolidationChunking` defaults to `false`. When `true`, the subprocess path splits stores larger than `consolidationChunkChars` (default 4,000 chars, minimum 500) into bounded head slices that share one overall `consolidationTimeoutMs` budget, reloading from disk between rounds so partial progress is retained. At most 6 rounds run, and progress stops at the capacity goal. Each slice prompt tells the child to modify only listed entries; out-of-scope disappearances are reported, not resurrected.
+- `autoConsolidationWarnOnFailure` defaults to `true` and logs a warning on session console when automatic consolidation fails.
+
+## Direct and subprocess LLM transports
+
+Background review, session flush (before compaction and shutdown), correction save, and the manual `/memory-consolidate` command all use the same LLM transport choice. By default `reviewTransport` is `"direct"`.
+
+### Direct transport (default)
+
+Direct mode runs an in-process completion through Pi's model side-channel (`completeSimple`, or `modelRegistry.streamSimple` when the host provides it). It sends a small JSON-only prompt and applies returned memory operations directly in the extension, without spawning a child `pi` process. This keeps the main session's system prompt, tools, and LLM prefix cache intact and avoids subprocess startup cost and argv concerns on the common path.
+
+Direct calls resolve credentials from Pi's model registry at call time, including provider-registered providers and ambient credentials, and forward session attribution headers where the provider needs them (for example OpenCode). Model overrides and fallback chains configured for background work are honored: `llmModelOverride` can name a primary model or an array whose first entry is primary and rest are fallbacks, and `llmFallbackModels` adds fallback models. `llmThinkingOverride` controls thinking level.
+
+If direct mode cannot run or fails — for example no model, no auth, provider error, unparseable response, or a consolidation attempt that did not actually free space — the operation falls back to the subprocess path. Some terminal cases stop instead of retrying: an aborted call, an empty completion that returned nothing in either channel (which would fail the same way in a child), or a direct review result that succeeded with nothing chosen to save.
+
+### Subprocess fallback
+
+The subprocess path runs `pi -p --no-session` with a prompt built for the operation. It is restricted to memory operations by construction:
+
+- Child argv passes `--tools memory_add,memory_replace,memory_remove` and `--exclude-tools mcp__*`, so a background child cannot edit files, run commands, modify skills, or reach MCP tools even when the fallback model is weak.
+- Child processes skip the injected memory policy in policy-only mode because that policy advertises tools a child cannot call. In legacy-inject mode they still receive the injected memory and project blocks. Standing instructions apply in both modes, including the standing instructions block for children in policy-only mode.
+- Children keep your current project working directory, because the memory tools bind the project store from it. With file and shell tools unreachable, they can only write memory entries.
+- Child extension loading uses `--no-extensions` plus only this extension and configured or detected provider/auth adapter sources, so settings.json packages do not leak into the child while subscription auth adapters still work.
+- Prompts (which can include current memory, profile, project memory, and transcript excerpts) are passed through a private temporary file rather than the command line and deleted after the child exits.
+- Child process trees are wrapped in a watchdog that enforces the timeout and escalates from `SIGTERM` to a whole-tree `SIGKILL` if a child ignores termination.
+
+Set `reviewTransport` only when you need to override the default:
+
+| Value | Behavior |
+|---|---|
+| `"direct"` (default) | Try in-process completion first and fall back to the subprocess path on failure |
+| `"subprocess"` | Always use `pi -p` for every LLM-driven memory operation (the pre-PR #92 behavior) |
+
+Automatic over-capacity consolidation triggered from the memory store and the policy-only overflow sweep always use the subprocess path, since they run without extension-runtime model access. The manual `/memory-consolidate` command has runtime access and uses direct mode by default.
+
+## Concrete learning workflows
+
+1. **Correct the agent once.** Say "No, use pnpm not npm." Correction detection saves a preference/correction memory and a failure entry immediately. In a later session, `memory_search({ "query": "package manager pnpm" })` can surface the preference so you do not repeat the correction.
+2. **Let a debugging session teach future sessions.** After a multi-tool debugging task, background review runs at the next turn/tool-call threshold and saves durable lessons such as the root cause and the command that verified the fix.
+3. **Keep lesson memory searchable.** Write explicit failure entries with a category and `failure_reason` so future searches with `category: "tool-quirk"` or `target: "failure"` find the exact class of problem.
+4. **Recover a full store.** If a legacy-inject write fails because memory is at its cap, run `/memory-consolidate` during the grace window, then retry the write. In policy-only mode, watch for the over-budget advisory or run `/memory-consolidate` when you want the store tightened up.
+5. **Use a cheaper background model if needed.** Set `llmModelOverride` (and optional `llmFallbackModels`) so review, flush, correction capture, and consolidation use a specific model without changing your main session model. If you want to bypass direct completion entirely, set `reviewTransport: "subprocess"`.
+
+## Related pages
+
+- [Memory](./memory.mdx) for stores, limits, search filters, and standing instructions.
+- [Skills](./skills.mdx) for procedural skill creation and organization.
+- [Sessions](./sessions.mdx) for session history search and indexing.
+- [Configuration](./configuration.mdx) for all settings and defaults.
+- [Architecture](./architecture.mdx) for lifecycle hooks and storage internals.

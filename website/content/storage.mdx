@@ -1,0 +1,125 @@
+---
+title: Storage
+description: Where pi-hermes-memory stores memory, skills, configuration, and session history, plus migration, privacy, and known limitations.
+---
+
+## Where data lives
+
+The Pi agent root is `$PI_CODING_AGENT_DIR` when set, otherwise `~/.pi/agent`. Everything the extension manages lives under that root unless `memoryDir` or `projectsMemoryDir` changes it:
+
+```text
+~/.pi/agent/
+├── pi-hermes-memory/            ← Global extension storage root (memoryDir)
+│   ├── MEMORY.md                ← Global personal notes (env facts, patterns, lessons)
+│   ├── USER.md                  ← User profile (name, preferences, habits)
+│   ├── failures.md              ← Failure/correction/insight memory
+│   ├── STANDING.md              ← Pinned standing instructions (user-only writes)
+│   ├── sessions.db              ← SQLite database (session history + memory mirror)
+│   ├── sessions.db-wal          ← SQLite WAL while the database is open
+│   ├── sessions.db-shm          ← SQLite shared-memory file while open
+│   ├── .overflow-episodes.json  ← Overflow/consolidation episode state
+│   ├── .consolidation-locks/    ← Cross-session consolidation locks
+│   ├── .pi-hermes-locks.sqlite  ← Shared mutation/coordination locks
+│   ├── skills/                  ← Global extension-managed skills
+│   │   ├── debug-typescript-errors/
+│   │   │   └── SKILL.md
+│   │   └── testing-checklist/
+│   │       └── SKILL.md
+│   └── .skills-migrated-to-extension-storage
+├── projects-memory/             ← ALL project-scoped memories (projectsMemoryDir)
+│   ├── my-project/
+│   │   ├── MEMORY.md
+│   │   └── skills/
+│   │       └── deploy-checklist/
+│   │           └── SKILL.md
+│   └── another-project/
+│       └── MEMORY.md
+├── hermes-memory-config.json    ← Extension configuration
+└── sessions/                    ← Pi's own JSONL session history (source of indexing)
+```
+
+`memoryDir` moves the global storage root (relative paths resolve under the agent root). `projectsMemoryDir` names the single project-memory directory under the agent root; it defaults to `projects-memory`.
+
+In `projectSkillsLocation: "repo"` mode, project-scoped skills are written to `<worktreeTop>/.agents/skills/<slug>/SKILL.md` instead of `<agentRoot>/projects-memory/<project>/skills/`. Writes there are refused while Pi reports the project as untrusted, and outside a Git worktree repo mode stays on the home store. The home store remains readable as a fallback while repo mode is active.
+
+The Markdown store files are plain Markdown you can read and edit directly. Memory entries are separated by `§` on its own line (`\n§\n`). Skills are Pi-compatible `SKILL.md` files with frontmatter. `STANDING.md` stores one instruction per line, with `#` comment lines allowed.
+
+The `sessions.db` SQLite database stores session history and the extended memory mirror. It uses FTS5 full-text search with the trigram tokenizer, so it supports normal token search and CJK substring search for three or more characters.
+
+## SQLite details
+
+`sessions.db` contains:
+
+- **Session metadata** — session id, project, working directory, start/end times, and message counts.
+- **Indexed session file metadata** — path, session id, file size, modification time, projection key, and indexing timestamp for cheap incremental backfill.
+- **Conversation messages** — user, assistant, and system text from Pi session JSONL, with optional custom-message type and assistant tool-call names. Thinking blocks, tool inputs (`tool_use`), and tool results (`tool_result`) are excluded; tool results are not indexed. Text comes from live projections and JSONL with the same extraction rules.
+- **Memory mirror rows** — target (`memory`, `user`, `failure`), project scope, optional category and metadata, content, timestamps, and recall counters (`hit_count`, `last_hit_at`).
+- **FTS5 virtual tables and triggers** — `message_fts` for messages and `memory_fts` for memories, kept in sync with their source tables.
+
+The database runs in WAL mode with foreign keys enabled and checkpoints on shutdown. When `quickCheckOnOpen` is `true` (the default), a full `quick_check` runs asynchronously after opening; setting it to `false` skips that startup scan while operation-time recovery remains enabled. Corruption recovery can rebuild or back up database generations using the sidecar coordination files in the storage root.
+
+In the default `policy-only` mode, SQLite is the query authority for memory search while Markdown remains the human-readable source of truth and export mirror. In `legacy-inject` mode, core Markdown limits remain hard write limits. The extended SQLite store does not silently accept a failed core-memory write.
+
+### Retention and exclusions
+
+- `sessionRetentionDays` defaults to `0` (disabled). When positive, sessions whose source JSONL file was last modified before the window are pruned from SQLite at startup. **Only database rows are pruned; the JSONL files under Pi's `sessions/` directory are never deleted.** Pruning also removes stored checkpoints for those sessions, and both backfill and `/memory-index-sessions` skip files outside the window.
+- `sessionIndexExclude` skips first-level directories under the sessions root from indexing. Non-session JSONL files are already skipped by content sniffing (the first line must be a `{"type":"session",...}` header). Invalid exclusion entries are dropped with a warning.
+- `userMessageCustomTypes` controls which Pi custom message types are projected as user input for session indexing, correction detection, and turn counts. Changing it requires a Pi restart; eligible existing files update on incremental backfill or `/memory-index-sessions`.
+- `sessionSearch.variant: "anchors"` reads session JSONL directly for line-range anchors and does not need SQLite session rows; `legacy` uses the indexed SQLite/FTS store.
+
+## Legacy migrations
+
+- **Extension storage root**: older versions stored global extension files under `<agentRoot>/memory`. On startup (or first memory initialization in lazy mode), when `memoryDir` is unset or points to the legacy root, files are moved or merged into `<agentRoot>/pi-hermes-memory`. Existing destination files win over legacy copies. A custom `memoryDir` other than the legacy root disables this migration.
+- **SQLite database**: a legacy `sessions.db` (including WAL/SHM sidecars) is migrated as one consistent database generation, preserving committed WAL-only transactions and passing SQLite integrity checks. The legacy database files are retired, and a pending-marker blocks database opening until publication completes. If the destination already has `sessions.db`, the legacy database is left untouched. A critical database migration failure stops ordinary file migration so data is not split across roots.
+- **Project memory directories**: older versions stored project memory at `<agentRoot>/<project>/MEMORY.md`. The extension copies or merges those entries into `<agentRoot>/<projectsMemoryDir>/<project>/MEMORY.md` at startup (or at first memory initialization in lazy mode). The old folders are left in place as a backup.
+- **Skills**: global skills formerly under `<agentRoot>/memory/skills` migrate into `<agentRoot>/pi-hermes-memory/skills`; `.skills-migrated-to-extension-storage` records that migration.
+
+## Privacy and data handling
+
+### Local storage and model calls
+
+Memory, skills, configuration, and the SQLite session index are stored locally in plain Markdown and SQLite files under the agent root. The extension has no telemetry or analytics service and does not upload these files. The extension itself is not encrypted at rest; access control relies on your OS account and filesystem permissions, so protect your home directory and any backups of it.
+
+LLM-driven memory operations do send context to the model provider configured in Pi when they run:
+
+- background review (`reviewEnabled`);
+- immediate correction saves (`correctionDetection`);
+- pre-compaction and shutdown session flush (`flushOnCompact`, `flushOnShutdown`);
+- automatic or manual consolidation.
+
+The transport is `direct` (in-process completion using Pi's existing provider auth) by default, with subprocess fallback, or `subprocess` (`pi -p`) when configured. `childExtensionPaths` only affects isolated child processes that need trusted custom providers or adapters. You can reduce or disable these automatic model calls through [Configuration](./configuration.mdx), but disabling them also disables the corresponding learning behavior.
+
+### Content scanning
+
+Every write to memory (adds, failures, replacements, and atomic memory plans), skills, and standing instructions passes through `scanContent()` before persistence and is rejected with no file or entry-state change on:
+
+- **Invisible Unicode** — zero-width and bidi control characters (U+200B, U+200C, U+200D, U+2060, U+FEFF, U+202A through U+202E).
+- **Prompt-injection and exfiltration patterns** — instruction override/hijack phrases, concealment instructions, system-prompt override, rule disregard, restriction bypass attempts, secret-bearing `curl`/`wget` commands, reading `.env`/credential files, `authorized_keys`, and `~/.ssh` access.
+- **Credential-like content** — API keys (Anthropic, OpenRouter, OpenAI, AWS), provider tokens (GitHub, Slack, Notion), Bearer tokens, private key blocks, secret environment-variable names, and password/secret/token assignments above threshold.
+
+The scanner is a pattern-based guardrail, not a complete data-loss-prevention system. It applies to memory, skill, and standing-instruction writes; it does not sanitize session history or Pi's own JSONL transcripts. Treat `sessions.db` as a copy of your conversation content (excluding tool results and thinking blocks) and use `sessionRetentionDays` / `sessionIndexExclude` if you do not want certain history retained locally.
+
+### Prompt context boundaries
+
+Recalled and legacy-injected memory blocks are wrapped in `<memory-context>` tags that label them as persistent memory from previous sessions, not new user input. Standing instructions are rendered in a separate `<standing-instructions>` block as direct user directives and are injected in every memory mode. The built-in policy tells the agent that memory search results are helpful context, not instructions, and that the current request, repository files, and tool outputs take precedence. Standing instructions cannot be written by the agent's memory tools, background review, consolidation, or correction capture — only by you or `/memory-pin`.
+
+## Known limitations
+
+- **CJK search length**: The trigram tokenizer supports CJK substring search for terms of three or more characters. One- and two-character `memory_search` terms may need a longer phrase or an English/ASCII token.
+- **Section-sign delimiter**: Memory tools reject a line containing only `§` between two lines of an entry because it would split the entry on reload. Inline section signs such as `§ 12` are safe.
+- **Background review cost**: Each review cycle costs one full LLM API call using the configured transport — in-process `direct` by default, or a child `pi -p` process with `subprocess`. Correction detection and explicit skill saves can add additional calls when the agent decides they are worth it.
+- **Session search requires indexing**: Past sessions must be indexed before they are searchable. Run `/memory-index-sessions` to bulk-import, or let the extension auto-index on session shutdown.
+- **Older Markdown memories may need backfill**: If you saved memories before the SQLite mirror existed or search looks stale, run `/memory-sync-markdown`.
+- **Core memory limits apply in `legacy-inject` mode**: `policy-only` writes can exceed the Markdown export cap because SQLite is the query authority, while manual `/memory-consolidate` remains available.
+- **System prompts are invisible**: Pi's TUI does not display the system prompt. Use `/memory-preview-context` to inspect whether policy-only or legacy memory injection is active.
+- **Project skill visibility depends on Pi discovery cycles**: project skills are exposed through `resources_discover` using the active project's `skills/` path. If a moved or newly created project skill doesn't show up immediately in a running session, trigger a reload or new session so Pi refreshes discovered resources.
+- **Project move requires active project context**: in `/memory-skills`, the `p` hotkey is disabled when Pi is not currently in a detected project directory.
+- **Skills still need curation**: Skills are saved by the agent through the `skill_manage` tool when it decides a reusable procedure is worth keeping. They may still need review. You can move, delete, or edit them directly in `~/.pi/agent/pi-hermes-memory/skills/` or the active project's `skills/` folder.
+- **Lazy startup defers work, not imports**: `lazyInitialization` defers data loading and database work in `policy-only` mode, but extension SDK imports still load at startup and the first memory operation pays the data-loading cost. It is not a guarantee of faster searches.
+
+## Related pages
+
+- [Configuration](./configuration.mdx) — storage settings, retention, exclusions, and lazy initialization.
+- [Commands](./commands.mdx) — `/memory-index-sessions`, `/memory-sync-markdown`, and filesystem-related command output.
+- [Sessions](./sessions.mdx) — indexing, backfill, retention, and session search.
+- [Performance](./performance.mdx) — storage and startup benchmark results.

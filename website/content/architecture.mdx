@@ -1,0 +1,56 @@
+---
+title: How it works
+description: Follow a session from startup to shutdown, and a memory write from the tool call to disk.
+---
+
+## The short version
+
+Pi Hermes Memory keeps two copies of what it learns. Markdown files hold memories you can read and edit by hand. A SQLite database indexes those memories and your past sessions so the agent can search them quickly. The extension keeps the two in step and treats Markdown as the source of truth.
+
+| Component | What it does | Where it lives |
+|---|---|---|
+| Memory tools | `memory_add`, `memory_replace`, `memory_remove` and `memory_search` | Registered with Pi at startup |
+| Markdown store | Global memory, user profile, failures, standing instructions and project memory | `~/.pi/agent/pi-hermes-memory/` and `projects-memory/` |
+| Search index | SQLite FTS5 tables for memories and session messages | `sessions.db` beside the Markdown files |
+| Content scanner | Blocks secrets and prompt-injection patterns before anything is stored | Every memory and skill write |
+| Session indexer | Streams Pi session files into the search index | Runs after each message and at shutdown |
+| Background review | Asks a model which durable facts a conversation produced | Every few turns, off the main reply |
+| Skills | Reusable procedures in Pi-native `SKILL.md` files | Global, project or repository folders |
+
+## 1. A session starts
+
+![A session from startup to shutdown](/pi-hermes-memory/diagrams/lifecycle.svg)
+
+1. Pi loads the extension and registers tools, commands and event handlers. With lazy initialization, nothing touches disk yet.
+2. On the first memory operation, the extension migrates any legacy layout, reconciles Markdown into SQLite and loads the memory snapshot. Concurrent first calls share that one attempt.
+3. In `legacy-inject` mode, the snapshot goes into the system prompt once and stays frozen for the session, so Pi's prompt cache stays valid. In the default `policy-only` mode, the prompt carries a short policy and the agent searches memory when it needs it.
+4. A worker thread checks the database integrity in the background. A large database no longer stalls startup.
+
+## 2. The agent saves a fact
+
+![A memory write from tool call to disk](/pi-hermes-memory/diagrams/storage.svg)
+
+1. The tool call arrives with the text to remember and a scope: user, global, project or failure.
+2. The content scanner rejects secrets, credentials and injection attempts. Nothing rejected reaches disk.
+3. The store takes a cross-process lock on the Markdown file, so two Pi sessions cannot overwrite each other.
+4. It writes a temporary file and renames it into place. A crash leaves either the old file or the new one, never half of each.
+5. It reads the file back. The tool reports success only if the change is on disk. If another editor changed the file meanwhile, the store replans from what is there and retries, at most twice.
+6. The SQLite mirror is updated from that same verified read, so search reflects what the file contains.
+
+## 3. Pi learns in the background
+
+![Background review from conversation turns to memory tools](/pi-hermes-memory/diagrams/review.svg)
+
+Every few turns, or after a burst of tool calls, the extension asks a model to review the recent conversation. The review can call only the three memory write tools, and every call passes through the same scanner and lock as a call the agent makes itself. Corrections such as "no, use pnpm" are noticed and saved as failure memories so the same mistake is less likely next time. When a store grows past its budget, consolidation merges related entries at the next session start, off the reply path. See [Learning](./learning.mdx) for the triggers and settings.
+
+## 4. History becomes searchable
+
+Each finished message is indexed a moment later, after Pi has written it to the session file. The indexer reads only the new bytes since its last checkpoint, writes in small batches and yields between them. If another Pi process holds the database, a write waits at most 25 ms and retries later instead of freezing the interface. `session_search` then finds past discussions by keyword. See [Sessions](./sessions.mdx).
+
+## 5. The session ends
+
+Shutdown stops new indexing, finishes or cancels background work within a five-second budget, indexes the final messages and closes the database cleanly. Interrupted consolidation stays eligible for the next session. Other Pi sessions using the same database keep working.
+
+## Why Effect
+
+Steps 2, 3 and 5 involve deadlines, retries, cancellation and cleanup that must also happen when something fails. The extension uses [Effect](https://effect.website/) for that coordination and plain TypeScript everywhere else. The [RFC](https://github.com/chandra447/pi-hermes-memory/blob/main/docs/rfcs/0001-effect.md) explains the decision and its limits.

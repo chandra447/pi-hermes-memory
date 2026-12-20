@@ -65,6 +65,8 @@ requirements. MODIFIED, REMOVED and RENAMED deltas need maintainer approval.
 | `openspec/specs/` | One normative spec per capability (17 today) |
 | `openspec/code-map.yaml` | Maps every `src/` file to exactly one capability. Add new files here |
 | `scripts/` | Release and check scripts. `ensure-dev.mjs` is the only one that ships in the package |
+| `website/` | Fumapress documentation site, deployed to GitHub Pages. Pages are `website/content/*.mdx`; not shipped in the package |
+| `mise.toml` | Optional task shortcuts (`mise run check`, `mise run test -- <files>`, `mise run docs`) |
 
 Specs are normative and the README explains. If a README claim has no backing requirement, add the requirement or cut
 the claim.
