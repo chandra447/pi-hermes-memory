@@ -2,6 +2,7 @@
 // Run from a development checkout: node --import tsx scripts/benchmark-storage.mjs [--profile full] [--plan] [--budget-file path]
 // Measures storage operations on disposable synthetic data. Never prints stored content.
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -165,7 +166,7 @@ function spawnChild(args, timeoutMs, onStdout) {
   const child = spawn(process.execPath, ["--import", "tsx", SELF, "--child", ...args], {
     cwd: REPO_ROOT,
     env: process.env,
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: args[0] === "writer" ? ["ignore", "pipe", "inherit", "ipc"] : ["ignore", "pipe", "inherit"],
   });
   ACTIVE_CHILDREN.add(child);
   let stdout = "";
@@ -185,7 +186,7 @@ function spawnChild(args, timeoutMs, onStdout) {
       onStdout?.(stdout);
     });
     child.once("error", (error) => finish(reject, new Error(rawError(error))));
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       if (code === 0) finish(resolve);
       else {
         const parsed = parseMarker(stdout);
@@ -196,12 +197,37 @@ function spawnChild(args, timeoutMs, onStdout) {
   return { child, stdout: () => stdout, exited };
 }
 
-async function runWriter(args) {
-  const proc = spawnChild(args, 60_000);
-  await proc.exited;
-  const parsed = parseMarker(proc.stdout());
-  if (!parsed?.ok) throw new Error(parsed?.error ?? "child output invalid");
-  return parsed;
+// Include all writers in the same interval. Opening a manager runs schema checks;
+// closing one runs a WAL checkpoint. Neither belongs in another writer's workload.
+async function runWriters(dir, plan) {
+  const workers = Array.from({ length: plan.writers }, (_, index) =>
+    spawnChild(["writer", dir, String(plan.writerWrites), String(index)], 60_000));
+  async function barrier(phase) {
+    await Promise.all(workers.map(async ({ child, exited }) => {
+      const message = await Promise.race([once(child, "message"), exited]);
+      if (message?.[0] !== phase) throw new Error(`writer exited before ${phase}`);
+    }));
+    for (const { child } of workers) child.send(phase);
+  }
+  try {
+    await barrier("ready");
+    await barrier("done");
+    await Promise.all(workers.map(worker => worker.exited));
+    return workers.map(worker => {
+      const result = parseMarker(worker.stdout());
+      if (!result?.ok) throw new Error(result?.error ?? "child output invalid");
+      return result;
+    });
+  } finally {
+    for (const { child } of workers) if (child.connected) child.kill();
+    await Promise.allSettled(workers.map(worker => worker.exited));
+  }
+}
+
+async function reachBarrier(phase) {
+  const reply = once(process, "message");
+  process.send(phase);
+  await reply;
 }
 
 async function withLockChild(dbPath, holdMs, action) {
@@ -281,8 +307,7 @@ async function runChild(args) {
   if (mode === "writer") {
     const memoryDir = args[1];
     const count = Number(args[2]);
-    const startAt = Number(args[3]);
-    const index = Number(args[4]);
+    const index = Number(args[3]);
     let manager;
     let writes = 0;
     let busyErrors = 0;
@@ -294,7 +319,7 @@ async function runChild(args) {
       manager = new DatabaseManager(memoryDir);
       manager.setQuickCheckOnOpen(false);
       manager.getDb();
-      await sleep(Math.max(0, startAt - Date.now()));
+      await reachBarrier("ready");
       const started = performance.now();
       for (let i = 0; i < count; i++) {
         try {
@@ -306,6 +331,7 @@ async function runChild(args) {
         }
       }
       const ms = performance.now() - started;
+      await reachBarrier("done");
       process.stdout.write(`\n${MARKER}${JSON.stringify({ ok: true, writes, busyErrors, ms })}${END}\n`);
     } catch (error) {
       process.stdout.write(`\n${MARKER}${JSON.stringify({ ok: false, error: rawError(error), writes, busyErrors })}${END}\n`);
@@ -575,11 +601,8 @@ async function main(argv) {
       const prime = openManager(dir);
       prime.getDb();
       prime.close();
-      const startAt = Date.now() + 150;
       const started = performance.now();
-      const results = await Promise.all(Array.from({ length: plan.writers }, (_, index) =>
-        runWriter(["writer", dir, String(plan.writerWrites), String(startAt), String(index)])
-          .catch((error) => ({ writes: 0, busyErrors: 0, error: rawError(error) }))));
+      const results = await runWriters(dir, plan);
       const totalMs = performance.now() - started;
       const writes = results.reduce((sum, item) => sum + (item.writes ?? 0), 0);
       const busyErrors = results.reduce((sum, item) => sum + (item.busyErrors ?? 0), 0);
