@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ENTRY_DELIMITER } from "../src/constants.js";
+import { acquireMarkdownMutationLock } from "../src/store/markdown-mutation-lock.js";
+import { rmTestDirSync } from "./helpers/cleanup.js";
 import { migrateLegacyProjectMemoryDirs } from "../src/project-memory-migration.js";
 
 describe("project memory migration reliability", () => {
@@ -17,7 +19,28 @@ describe("project memory migration reliability", () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
+  });
+
+  it("defers a locked destination and includes the completed write on retry", async () => {
+    const legacy = path.join(agentRoot, "project-a", "MEMORY.md");
+    const target = path.join(agentRoot, "projects-memory", "project-a", "MEMORY.md");
+    for (const file of [legacy, target]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(legacy, "legacy");
+    fs.writeFileSync(target, "before");
+    const writer = await acquireMarkdownMutationLock(target);
+    try {
+      const result = migrateLegacyProjectMemoryDirs(agentRoot);
+      assert.equal(result.failures[0]?.retryable, true);
+      assert.equal(fs.readFileSync(target, "utf8"), "before");
+      assert.equal(fs.readFileSync(legacy, "utf8"), "legacy");
+      fs.writeFileSync(target, "completed");
+    } finally {
+      writer.release();
+    }
+    assert.equal(migrateLegacyProjectMemoryDirs(agentRoot).merged, 1);
+    assert.equal(migrateLegacyProjectMemoryDirs(agentRoot).skipped, 1);
+    assert.equal(fs.readFileSync(target, "utf8"), `completed${ENTRY_DELIMITER}legacy`);
   });
 
   it("keeps the destination unchanged on rename failure and retries once", () => {

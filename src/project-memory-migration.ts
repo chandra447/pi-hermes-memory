@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ENTRY_DELIMITER, MEMORY_FILE } from "./constants.ts";
 import { measureLifecycleSync } from "./lifecycle-timing.ts";
+import { tryAcquireMarkdownMutationLock } from "./store/markdown-mutation-lock.ts";
 
 const MIGRATION_TEMP_PREFIX = ".pi-hermes-migration-";
 const MIGRATION_TEMP_PATTERN = /^\.pi-hermes-migration-(\d+)-[0-9a-fA-F-]{36}\.tmp$/;
@@ -137,6 +138,35 @@ function isLegacyProjectDir(agentRoot: string, projectsMemoryDir: string, name: 
   return fs.existsSync(dir) && fs.statSync(dir).isDirectory() && fs.existsSync(path.join(dir, MEMORY_FILE));
 }
 
+function mergeProjectFile(
+  target: string,
+  legacy: string[],
+  options: ProjectMemoryMigrationOptions,
+): "copied" | "merged" | "skipped" {
+  const lease = tryAcquireMarkdownMutationLock(target);
+  if (!lease) throw new ProjectWriteError("write-failed", "Project memory is in use; retry migration later.");
+  try {
+    cleanAbandonedTemps(path.dirname(target));
+    if (!fs.existsSync(target)) {
+      writeEntries(target, legacy, options);
+      return "copied";
+    }
+    const entries = readEntries(target);
+    const originalCount = entries.length;
+    const seen = new Set(entries);
+    for (const entry of legacy) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      entries.push(entry);
+    }
+    if (entries.length === originalCount) return "skipped";
+    writeEntries(target, entries, options);
+    return "merged";
+  } finally {
+    lease.release();
+  }
+}
+
 function migrateLegacyProjectMemoryDirsInternal(
   agentRoot: string,
   projectsMemoryDir: string,
@@ -163,37 +193,9 @@ function migrateLegacyProjectMemoryDirsInternal(
     const targetFile = path.join(projectsRoot, name, MEMORY_FILE);
 
     try {
-      cleanAbandonedTemps(path.dirname(targetFile));
       const legacyEntries = readEntries(legacyFile);
-      if (legacyEntries.length === 0) {
-        result.skipped++;
-        continue;
-      }
-
-      if (!fs.existsSync(targetFile)) {
-        writeEntries(targetFile, legacyEntries, options);
-        result.copied++;
-        continue;
-      }
-
-      const targetEntries = readEntries(targetFile);
-      const mergedEntries = [...targetEntries];
-      const seen = new Set(targetEntries);
-
-      for (const entry of legacyEntries) {
-        if (!seen.has(entry)) {
-          seen.add(entry);
-          mergedEntries.push(entry);
-        }
-      }
-
-      if (mergedEntries.length === targetEntries.length) {
-        result.skipped++;
-        continue;
-      }
-
-      writeEntries(targetFile, mergedEntries, options);
-      result.merged++;
+      const outcome = legacyEntries.length ? mergeProjectFile(targetFile, legacyEntries, options) : "skipped";
+      result[outcome]++;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const code = err instanceof ProjectWriteError ? err.code : "read-failed";

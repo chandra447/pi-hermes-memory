@@ -57,6 +57,13 @@ Cross-filesystem legacy file moves SHALL copy into a temporary entry beside the 
 - **WHEN** a recursive directory merge fails after moving part of the directory
 - **THEN** the next migration moves the remaining entries, removes emptied legacy directories, and keeps the previously moved and pre-existing destination files
 
+### Requirement: Project migration coordinates with active writers
+Project migration SHALL hold the destination mutation lock while reading and publishing a merge. If the lock is held, migration SHALL report a retryable failure without changing either file.
+
+#### Scenario: Another session is writing project memory
+- **WHEN** migration encounters a locked destination and the writer finishes before the next migration
+- **THEN** the next pass keeps the writer's entry and imports the legacy entries once
+
 ### Requirement: Interrupted SQLite generation recovery
 When a pending marker records an interrupted migration, the next attempt under the lease SHALL preflight legacy conflicts before restoring, restore free legacy paths, delete only owned destination entries, discard stale staging, and retry. It SHALL preserve concurrent or recreated legacy files and completed owned destinations as manual recovery; complete owned publications alone SHALL finalize and clean artifacts. Old markers SHALL keep conservative recovery.
 
