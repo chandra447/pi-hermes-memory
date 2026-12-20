@@ -14,6 +14,7 @@ import {
   syncMemoryEntry,
   replaceSyncedMemories,
   removeSyncedMemories,
+  removeExactSyncedMemories,
   parseMarkdownMemoryEntry,
   formatFailureMemoryContent,
   reconcileMarkdownMemoryScope,
@@ -668,6 +669,50 @@ describe('sqlite-memory-store', () => {
       assert.strictEqual(result.matched, 1);
       const all = getMemories(dbManager);
       assert.ok(all.some((entry) => entry.content === 'prefers pnpm over npm and bun when needed'));
+    });
+
+    it('scopes replace and remove to the null project for global rows', () => {
+      addMemory(dbManager, 'shared token global');
+      addMemory(dbManager, 'shared token project', 'memory', 'project-a');
+
+      const replaced = replaceSyncedMemories(dbManager, 'shared token', {
+        content: 'updated token global',
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(replaced.matched, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'shared token project'));
+
+      addMemory(dbManager, 'exact token', 'memory', null);
+      addMemory(dbManager, 'exact token', 'memory', 'project-a');
+      const exactRemoved = removeExactSyncedMemories(dbManager, 'exact token', {
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(exactRemoved.removed, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'exact token'));
+
+      const removed = removeSyncedMemories(dbManager, 'shared token project', {
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(removed.removed, 0);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'shared token project'));
+
+      const projectReplaced = replaceSyncedMemories(dbManager, 'shared token project', {
+        content: 'updated token project',
+        target: 'memory',
+        project: 'project-a',
+      });
+      assert.strictEqual(projectReplaced.matched, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === null && entry.content === 'updated token global'));
+
+      const projectRemoved = removeSyncedMemories(dbManager, 'shared token', {
+        target: 'memory',
+        project: 'project-a',
+      });
+      assert.strictEqual(projectRemoved.removed, 0);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === null && entry.content === 'updated token global'));
     });
 
     it('normalizes pasted memory_search lines during remove matching', () => {
