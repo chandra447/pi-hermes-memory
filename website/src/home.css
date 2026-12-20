@@ -40,10 +40,9 @@
 .lab-content {padding:22px 28px 10px;border-top:1px solid #ffffff20}
 .lab-content p {color:#ffbd6a}
 .lab-content h2 {font-size:clamp(19px,1.8vw,23px);font-weight:500;line-height:1.28;margin-top:9px;min-height:3.9em;text-wrap:pretty}
-.controls {padding:0 28px;font-size:14px}
+.controls {padding:0 28px 26px;font-size:14px}
 #next {background:#83e6bf;color:#093431;padding:12px 18px;border-radius:9px}
 #reset {color:#b7dcd0}
-.disclaimer {font-size:12px;color:#b6d3cd;margin:17px 28px 22px}
 .explore,.inside,.landing footer {border-top:1px solid var(--line)}
 .explore {padding:54px 0 68px}
 .landing :is(.inside,.explore) h2 {font-size:clamp(32px,3.5vw,48px);line-height:1.1;letter-spacing:-.055em;font-weight:650;margin:14px 0 28px}
@@ -56,5 +55,5 @@
 .links a {padding:13px 0;border-bottom:1px solid var(--line);font-size:18px}
 .landing footer {padding:28px 0;font-size:14px}
 @media(max-width:850px){.intro,.inside,.routes{grid-template-columns:1fr}.intro{gap:42px}.landing nav{gap:14px}.landing nav a:nth-child(2){display:none}.pitch h1{font-size:clamp(42px,10vw,72px)}.intro,.inside,.explore{padding:40px 0}.sheet{width:min(65%,290px)}.landing header{min-height:72px}.brand{font-size:17px;gap:7px}.brand img{width:30px}.actions{flex-wrap:wrap}}
-@media(max-width:520px){.landing nav a:nth-child(3){display:none}.landing .actions{gap:14px;font-size:14px}.landing .primary{padding:12px 15px}.install{padding-left:10px}.demo-top,.lab-content,.controls{padding-inline:20px}.disclaimer{margin-inline:20px}.landing{padding-inline:16px}.sheet{width:70%}.demo{border-radius:19px}.install code{overflow-wrap:anywhere}}
+@media(max-width:520px){.landing nav a:nth-child(3){display:none}.landing .actions{gap:14px;font-size:14px}.landing .primary{padding:12px 15px}.install{padding-left:10px}.demo-top,.lab-content,.controls{padding-inline:20px}.landing{padding-inline:16px}.sheet{width:70%}.demo{border-radius:19px}.install code{overflow-wrap:anywhere}}
 @media(prefers-reduced-motion:reduce){.landing *{transition:none}}

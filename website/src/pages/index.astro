@@ -43,13 +43,12 @@ const sections = [
         </div>
         <div class="lab-content" aria-live="polite"><p id="tool">01 · Remember</p><h2 id="caption">“Remember that we use pnpm for tests.”</h2></div>
         <div class="controls"><button id="next">Save fact →</button><button id="reset" aria-label="Restart example">↺ Reset</button></div>
-        <p class="disclaimer">Browser simulation · No Pi connection or data saved</p>
       </section>
     </section>
     <section class="explore"><p class="eyebrow">In practice</p><h2>What should Pi remember?</h2>
       <div class="routes">{sections.map(([n,title,body,slug]) => <a href={`${base}/${slug}/`}><span>{n} ↗</span><h3>{title}</h3><p>{body}</p></a>)}</div>
     </section>
-    <section class="inside"><div><p class="eyebrow">Under the hood</p><h2>Follow a write from prompt to disk.</h2><p>Markdown holds the entries you can edit. SQLite makes them searchable. See how a write is checked, what can fail and where the extension retries.</p><a href={`${base}/architecture/`}>Explore the illustrated guide →</a></div>
+    <section class="inside"><div><p class="eyebrow">Under the hood</p><h2>Follow a write from prompt to disk.</h2><p>Markdown holds the entries you can edit. SQLite makes them searchable. See how a write is checked, what can fail and where the extension retries.</p><a href={`${base}/architecture/`}>Step through the architecture →</a></div>
       <div class="links"><a href={`${base}/learning/`}>Background review <span>↗</span></a><a href={`${base}/performance/`}>Benchmarks & reliability <span>↗</span></a><a href={`${base}/configuration/`}>Configuration <span>↗</span></a><a href={`${base}/contributing/`}>Contributor walkthrough <span>↗</span></a></div>
     </section>
   </main>
