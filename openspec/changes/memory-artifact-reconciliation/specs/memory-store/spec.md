@@ -12,9 +12,9 @@ A successful mutation SHALL append one line per entry identity it added or remov
 - **WHEN** a replacement matches no entry, a delete fails, or a plan carries no operations
 - **THEN** no ledger line is appended
 
-#### Scenario: Last record decides an identity
-- **WHEN** an identity was removed and later added again
-- **THEN** the ledger reports it as acknowledged rather than removed
+#### Scenario: Latest record time decides an identity
+- **WHEN** an identity was removed and later added again, in any append order
+- **THEN** the record with the later `at` decides, file order only breaks a tie, and the ledger reports the identity as acknowledged
 
 #### Scenario: Rotation bounds the file
 - **WHEN** appending would exceed 2 MiB

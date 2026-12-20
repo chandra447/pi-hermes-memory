@@ -156,6 +156,20 @@ describe("entry ledger", { concurrency: 1 }, () => {
     assert.equal(state.acknowledged.has(memoryEntryId(key, "memory", raw)), true);
   });
 
+  it("resolves by record time, not append order", async () => {
+    const raw = "re-added before an older removal landed";
+    const key = await ensureMemoryLedgerKey(globalDir);
+    const id = memoryEntryId(key, "memory", raw);
+    // The ack happened later but the removal was flushed last.
+    await appendMemoryLedger(globalDir, [
+      memoryLedgerRecord(key, "memory", "ack", raw, 2000),
+      memoryLedgerRecord(key, "memory", "remove", raw, 1000),
+    ]);
+    const state = await readMemoryLedger(globalDir);
+    assert.equal(state.acknowledged.has(id), true);
+    assert.equal(state.removed.has(id), false);
+  });
+
   it("skips the append instead of growing past the cap when rotation fails", async () => {
     const key = await ensureMemoryLedgerKey(globalDir);
     const filler = `${JSON.stringify({ v: 1, at: 1, op: "ack", target: "memory", id: "a".repeat(64) })}\n`;

@@ -78,18 +78,28 @@ async function readKey(keyPath: string): Promise<Buffer | null> {
   }
 }
 
-function parseRecords(content: string, into: Map<string, MemoryLedgerOp>): void {
+type ResolvedRecord = { op: MemoryLedgerOp; at: number; seq: number };
+
+function parseRecords(content: string, into: Map<string, ResolvedRecord>, startSeq: number): number {
+  let seq = startSeq;
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
+    seq++;
     try {
       const record = JSON.parse(line) as Partial<MemoryLedgerRecord>;
       if (record.v !== 1 || typeof record.id !== "string" || record.id.length === 0) continue;
       if (record.op !== "ack" && record.op !== "remove") continue;
-      into.set(record.id, record.op);
+      // A flush can land after a newer mutation, so `at` decides and file order
+      // only breaks ties. `at` is stamped while the mutation still held the lock.
+      const at = typeof record.at === "number" ? record.at : 0;
+      const current = into.get(record.id);
+      if (current && (current.at > at || (current.at === at && current.seq > seq))) continue;
+      into.set(record.id, { op: record.op, at, seq });
     } catch {
       // A torn or hand-edited line is skipped; the remaining records stay valid.
     }
   }
+  return seq;
 }
 
 /** Read the rotated generation first, so the current file wins for a repeated id. */
@@ -98,16 +108,17 @@ export async function readMemoryLedger(memoryDir: string): Promise<MemoryLedgerS
   const acknowledged = new Set<string>();
   const removed = new Set<string>();
   if (!key) return { acknowledged, removed, key };
-  const ops = new Map<string, MemoryLedgerOp>();
+  const resolved = new Map<string, ResolvedRecord>();
+  let seq = 0;
   for (const name of [MEMORY_LEDGER_ROTATED_FILE, MEMORY_LEDGER_FILE]) {
     try {
-      parseRecords(await fs.readFile(path.join(memoryDir, name), "utf-8"), ops);
+      seq = parseRecords(await fs.readFile(path.join(memoryDir, name), "utf-8"), resolved, seq);
     } catch {
       // Missing or unreadable generations leave earlier records in force.
     }
   }
-  for (const [id, op] of ops) {
-    if (op === "remove") removed.add(id);
+  for (const [id, record] of resolved) {
+    if (record.op === "remove") removed.add(id);
     else acknowledged.add(id);
   }
   return { acknowledged, removed, key };

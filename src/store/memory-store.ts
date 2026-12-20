@@ -200,7 +200,12 @@ export class MemoryStore {
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
   private ledgerState: MemoryLedgerState | null = null;
   private ledgerStampValue: string | undefined;
-  private pendingLedgerEntries: Array<{ target: "memory" | "user" | "failure"; op: "ack" | "remove"; raw: string }> = [];
+  private pendingLedgerEntries: Array<{
+    target: "memory" | "user" | "failure";
+    op: "ack" | "remove";
+    raw: string;
+    at: number;
+  }> = [];
 
   constructor(private config: MemoryConfig) {}
 
@@ -1421,14 +1426,15 @@ export class MemoryStore {
   ): void {
     const beforeIdentities = new Set(check.before.map((entry) => this.entryIdentity(entry)));
     const afterIdentities = new Set(check.after.map((entry) => this.entryIdentity(entry)));
+    const at = Date.now();
     for (const entry of check.after) {
       if (!beforeIdentities.has(this.entryIdentity(entry))) {
-        this.pendingLedgerEntries.push({ target, op: "ack", raw: entry });
+        this.pendingLedgerEntries.push({ target, op: "ack", raw: entry, at });
       }
     }
     for (const entry of check.before) {
       if (!afterIdentities.has(this.entryIdentity(entry))) {
-        this.pendingLedgerEntries.push({ target, op: "remove", raw: entry });
+        this.pendingLedgerEntries.push({ target, op: "remove", raw: entry, at });
       }
     }
   }
@@ -1440,7 +1446,7 @@ export class MemoryStore {
     this.pendingLedgerEntries = [];
     try {
       const key = await ensureMemoryLedgerKey(this.memoryDir);
-      const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw));
+      const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw, entry.at));
       await appendMemoryLedger(this.memoryDir, records);
       // The stamp belongs to this read: re-statting here would cover a concurrent
       // append the reload never saw and leave the cache stale until the next change.
