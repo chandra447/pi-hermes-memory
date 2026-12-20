@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Acknowledged writes leave a durable, content-free trail** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): a successful mutation appends one line per entry it added or removed to `<memoryDir>/.memory-ledger.jsonl`, holding a SHA-256 of the entry identity rather than its text. Failed and no-op mutations record nothing, and the file rotates to `.memory-ledger.1.jsonl` at 2 MiB.
+- **`/memory-reconcile` reports entries that survive only in snapshots.** It classifies each snapshot-only entry as removed deliberately, unaccounted (acknowledged and never removed), or unknown, accepts extra archive paths to search for a recoverable copy, and never re-imports anything.
+
+### Changed
+- **Snapshot retention stops preferring reconciled removals** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): an artifact whose only absent entry the ledger recorded as removed no longer displaces a present-only artifact, so the absent-entry preference is spent on entries that were acknowledged and never removed.
+
 ### Fixed
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
 

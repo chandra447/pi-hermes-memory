@@ -24,6 +24,7 @@ import {
   DEFAULT_OVERFLOW_COOLDOWN_MS,
   DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS,
   DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
+  FAILURE_FILE,
   MEMORY_FILE,
   USER_FILE,
 } from "../constants.ts";
@@ -39,6 +40,22 @@ import type {
 import { AGENT_ROOT } from "../paths.ts";
 import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.ts";
 import { readOverflowEpisodes, updateOverflowEpisodes } from "./overflow-episodes.ts";
+import {
+  decodeArtifactEntries,
+  decodeMemoryEntry,
+  memoryEntryIdentity,
+  memoryEntryId,
+  recoveryArtifactPattern,
+  retiredArtifactPattern,
+  conflictArtifactPattern,
+} from "./memory-artifacts.ts";
+import {
+  appendMemoryLedger,
+  memoryLedgerRecord,
+  readMemoryLedger,
+  type MemoryLedgerRecord,
+  type MemoryLedgerState,
+} from "./entry-ledger.ts";
 
 const MAX_EXTERNAL_WRITE_RETRIES = 2;
 const RECOVERY_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -179,6 +196,7 @@ export class MemoryStore {
   private consolidator: ((target: "memory" | "user" | "failure", signal?: AbortSignal) => Promise<ConsolidationResult>) | null = null;
   private overflowSince: Partial<Record<"memory" | "user" | "failure", number>> = {};
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
+  private ledgerState: MemoryLedgerState | null = null;
 
   constructor(private config: MemoryConfig) {}
 
@@ -204,7 +222,7 @@ export class MemoryStore {
 
   private pathFor(target: "memory" | "user" | "failure"): string {
     if (target === "user") return path.join(this.memoryDir, USER_FILE);
-    if (target === "failure") return path.join(this.memoryDir, "failures.md");
+    if (target === "failure") return path.join(this.memoryDir, FAILURE_FILE);
     return path.join(this.memoryDir, MEMORY_FILE);
   }
 
@@ -1183,17 +1201,7 @@ export class MemoryStore {
    * Falls back to today's date for legacy entries without metadata.
    */
   private decodeEntry(raw: string): { text: string; created: string; lastReferenced: string; project: string | null } {
-    const match = raw.match(/^(.*?)\s*<!--\s*created=([^,]+),\s*last=([^,>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
-    if (match) {
-      let project: string | null = null;
-      if (match[4]) {
-        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch {}
-      }
-      return { text: match[1].trim(), created: match[2].trim(), lastReferenced: match[3].trim(), project };
-    }
-    // Legacy entry without metadata — use today as default
-    const today = new Date().toISOString().split("T")[0];
-    return { text: raw.trim(), created: today, lastReferenced: today, project: null };
+    return decodeMemoryEntry(raw);
   }
 
   /** Strip metadata comment from entry text for display. */
@@ -1369,8 +1377,62 @@ export class MemoryStore {
   }
 
   private entryIdentity(raw: string): string {
-    const decoded = this.decodeEntry(raw);
-    return JSON.stringify([decoded.text, decoded.project ?? null]);
+    return memoryEntryIdentity(raw);
+  }
+
+  private async loadLedgerState(): Promise<MemoryLedgerState> {
+    if (!this.ledgerState) {
+      try {
+        this.ledgerState = await readMemoryLedger(this.memoryDir);
+      } catch {
+        this.ledgerState = { acknowledged: new Set(), removed: new Set() };
+      }
+    }
+    return this.ledgerState;
+  }
+
+  /**
+   * Record what this mutation deliberately added and removed. Best effort: a
+   * ledger failure leaves the write acknowledged and its entries unclassified.
+   */
+  private async recordLedgerMutation(
+    target: "memory" | "user" | "failure",
+    check: PublicationCheck,
+  ): Promise<void> {
+    const beforeIds = new Set(check.before.map((entry) => memoryEntryId(target, entry)));
+    const afterIds = new Set(check.after.map((entry) => memoryEntryId(target, entry)));
+    const records: MemoryLedgerRecord[] = [];
+    for (const entry of check.after) {
+      if (!beforeIds.has(memoryEntryId(target, entry))) {
+        records.push(memoryLedgerRecord(target, "ack", entry));
+      }
+    }
+    for (const entry of check.before) {
+      if (!afterIds.has(memoryEntryId(target, entry))) {
+        records.push(memoryLedgerRecord(target, "remove", entry));
+      }
+    }
+    if (records.length === 0) return;
+    try {
+      await appendMemoryLedger(this.memoryDir, records);
+      const state = await this.loadLedgerState();
+      for (const record of records) {
+        if (record.op === "remove") {
+          state.acknowledged.delete(record.id);
+          state.removed.add(record.id);
+        } else {
+          state.removed.delete(record.id);
+          state.acknowledged.add(record.id);
+        }
+      }
+    } catch {
+      this.ledgerState = null;
+    }
+  }
+
+  /** Identities this store recorded as deliberately removed. */
+  private async removedEntryIds(): Promise<Set<string>> {
+    return (await this.loadLedgerState()).removed;
   }
 
   private publishedChangesSurvive(before: string[], after: string[], current: string[]): boolean {
@@ -1425,6 +1487,9 @@ export class MemoryStore {
     const verified = result.success && verification
       ? this.verifyPublication(target, result, state, verification)
       : result;
+    if (verified.success && verification) {
+      await this.recordLedgerMutation(target, verification);
+    }
     this.setEntries(target, [...new Set(state.entries)]);
     this.fileFingerprints[storagePath] = state.fingerprint;
     const finalized = verified.success
@@ -1708,9 +1773,7 @@ export class MemoryStore {
 
   private async shouldReuseRecoverySnapshot(filePath: string): Promise<boolean> {
     const directory = path.dirname(filePath);
-    const escapedName = path.basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-    const recoveryPattern = new RegExp(`^\\.${escapedName}\\.recovery-\\d+-${uuidPattern}$`, "i");
+    const recoveryPattern = recoveryArtifactPattern(path.basename(filePath));
     try {
       const names = await fs.readdir(directory);
       const mtimes = await Promise.all(
@@ -1749,39 +1812,51 @@ export class MemoryStore {
   }
 
   private decodeArtifactEntries(content: string): string[] {
-    return content.trim()
-      ? content.split(ENTRY_DELIMITER).map((entry) => entry.trim()).filter(Boolean)
-      : [];
+    return decodeArtifactEntries(content, ENTRY_DELIMITER);
   }
 
+  /** An absent entry only counts as unexplained when the ledger has no removal for it. */
   private async artifactHasAbsentEntry(
     artifactPath: string,
-    liveKeys: Set<string>,
+    liveIds: Set<string>,
+    removedIds: Set<string>,
     strict = false,
   ): Promise<boolean> {
     try {
       const state = await fs.lstat(artifactPath);
       if (!state.isFile() || state.size > RECOVERY_MAX_BYTES) return false;
       const raw = await fs.readFile(artifactPath, "utf-8");
-      return this.decodeArtifactEntries(raw).some((entry) => !liveKeys.has(this.entryIdentity(entry)));
+      return this.decodeArtifactEntries(raw).some((entry) => {
+        const id = memoryEntryId(this.ledgerTargetFor(artifactPath), entry);
+        return !liveIds.has(id) && !removedIds.has(id);
+      });
     } catch (error) {
       if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return false;
     }
   }
 
+  /** Map a store file to its ledger target; the ledger id includes the target. */
+  private ledgerTargetFor(filePath: string): "memory" | "user" | "failure" {
+    const name = path.basename(filePath);
+    if (name === USER_FILE) return "user";
+    if (name === FAILURE_FILE) return "failure";
+    return "memory";
+  }
+
   private async pruneArtifactCandidates(
     candidates: Array<{ path: string; state: { mtimeMs: number; size: number } }>,
-    liveKeys: Set<string>,
+    liveIds: Set<string>,
     limits: { maxCount: number; maxBytes: number; ageCutoffMs: number },
     strict = false,
   ): Promise<RecoveryPruneCounts> {
     const counts: RecoveryPruneCounts = { absentEntryArtifactsRetained: 0, absentEntryArtifactsDropped: 0 };
+    const removalIds = await this.removedEntryIds();
     const absenceCache = new Map<string, Promise<boolean>>();
     const isAbsent = (item: { path: string }): Promise<boolean> => {
       let pending = absenceCache.get(item.path);
       if (!pending) {
-        pending = this.artifactHasAbsentEntry(item.path, liveKeys, strict);
+        pending = this.artifactHasAbsentEntry(item.path, liveIds, removalIds, strict);
         absenceCache.set(item.path, pending);
       }
       return pending;
@@ -1841,14 +1916,10 @@ export class MemoryStore {
   ): Promise<RecoveryPruneCounts> {
     const counts: RecoveryPruneCounts = { absentEntryArtifactsRetained: 0, absentEntryArtifactsDropped: 0 };
     const directory = path.dirname(filePath);
-    const escapedName = path.basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-    const recoveryPattern = new RegExp(`^\\.${escapedName}\\.recovery-\\d+-${uuidPattern}$`, "i");
-    const retiredPattern = new RegExp(`^\\.${escapedName}\\.retired-\\d+-${uuidPattern}$`, "i");
-    const conflictPattern = new RegExp(
-      `^\\.${escapedName}\\.conflict-local-\\d+-[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
-      "i",
-    );
+    const fileName = path.basename(filePath);
+    const recoveryPattern = recoveryArtifactPattern(fileName);
+    const retiredPattern = retiredArtifactPattern(fileName);
+    const conflictPattern = conflictArtifactPattern(fileName);
     const activeCutoff = Date.now() - RECOVERY_ACTIVE_GRACE_MS;
     try {
       const names = await fs.readdir(directory);
@@ -1886,7 +1957,8 @@ export class MemoryStore {
         }
       }
 
-      const liveKeys = new Set((liveEntries ?? []).map((entry) => this.entryIdentity(entry)));
+      const ledgerTarget = this.ledgerTargetFor(filePath);
+      const liveKeys = new Set((liveEntries ?? []).map((entry) => memoryEntryId(ledgerTarget, entry)));
       const retiredNames = (await fs.readdir(directory)).filter((name) => retiredPattern.test(name));
       const retired = await Promise.all(retiredNames.map(async (name) => {
         const retiredPath = path.join(directory, name);
