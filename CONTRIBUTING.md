@@ -91,6 +91,8 @@ npm run check:spec
 
 Use `npm test -- <files>` for focused runs. Each file and its child processes get a temporary home, Pi agent directory and session directory. The runner removes them on exit. Direct `tsx` invocations bypass this protection.
 
+The Node runner works on Windows, macOS and Linux. It runs all selected files even after a failure and lists failed files at the end. `TEST_TIMEOUT` sets the per-file timeout in seconds (default `120`, `0` disables it). CI runs the suite and the installed upgrade rehearsal on Linux and Windows.
+
 Run `npm test` if you changed shared code such as `src/types.ts`, `src/config.ts` or `src/store/db.ts`. Run
 `npm run check:min-sdk` if you changed anything that imports from Pi.
 

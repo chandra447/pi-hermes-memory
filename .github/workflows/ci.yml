@@ -48,9 +48,13 @@ jobs:
       - run: npm run check:min-sdk
 
   test:
-    name: Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: ${{ matrix.os == 'windows-latest' && 'Windows tests' || 'Tests' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -63,8 +67,12 @@ jobs:
       - run: npm test
 
   production:
-    name: Production Install
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os == 'windows-latest' && 'Windows upgrade' || 'Production Install' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

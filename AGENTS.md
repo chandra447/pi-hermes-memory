@@ -75,7 +75,7 @@ the claim.
 - A fix ships a test that fails before the change and passes after.
 - Tests use temp directories. They never write to the real home directory or to this repo's `.agents/`.
 - Tests make no external network calls.
-- `tests/run-all.sh` runs each file in its own tsx process, so a test file cannot depend on another.
+- `npm test -- <files>` runs each file via `scripts/run-tests.mjs` in its own process and temporary home. Use it instead of direct `tsx` for storage tests.
 
 ## Releasing
 

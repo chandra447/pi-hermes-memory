@@ -36,7 +36,9 @@ const server = createServer((req, res) => {
 });
 
 function npm(args, cwd) {
-  return execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
+  // npm scripts expose the CLI entry point. Windows cannot exec a .cmd shim directly.
+  const cli = process.env.npm_execpath;
+  return execFileSync(cli ? process.execPath : "npm", cli ? [cli, ...args] : args, {
     cwd, encoding: "utf8", timeout: 180_000, stdio: ["ignore", "pipe", "inherit"],
   });
 }
