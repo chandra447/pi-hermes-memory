@@ -1,11 +1,13 @@
-import { measureLifecycleSync } from '../lifecycle-timing.js';
-import type { DatabaseManager } from '../store/db.js';
+import { runAbortable } from '../effect/boundary.ts';
+import { delayAndRun, waitForIndex } from '../effect/clock.ts';
+import { measureLifecycleSync } from '../lifecycle-timing.ts';
+import type { DatabaseManager } from '../store/db.ts';
 import {
   indexChangedSessions,
   needsBackfill,
   touchBackfillTimestamp,
   type BulkIndexResult,
-} from '../store/session-indexer.js';
+} from '../store/session-indexer.ts';
 
 export const SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS = 5000;
 export const SESSION_BACKFILL_MAX_FILES = 50;
@@ -73,7 +75,6 @@ export function scheduleSessionBackfill(
   options: ScheduleSessionBackfillOptions = {},
 ): boolean {
   const state = options.state ?? sessionBackfillState;
-  const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
   const needsBackfillFn = options.needsBackfillFn ?? needsBackfill;
   const indexSessionsFn = options.indexSessionsFn ?? indexChangedSessions;
   const maxFilesToIndex = options.maxFilesToIndex ?? SESSION_BACKFILL_MAX_FILES;
@@ -100,28 +101,27 @@ export function scheduleSessionBackfill(
     return false;
   }
 
+  const run = () => {
+    measureLifecycleSync('session-backfill.callback', () => {
+      try {
+        const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex, retentionCutoffMs, excludeDirs: options.sessionIndexExclude });
+        if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
+        notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
+      } catch (err) {
+        notifyBestEffort(
+          options.notify,
+          `⚠️ Session backfill failed: ${err instanceof Error ? err.message : String(err)}`,
+          'warning',
+        );
+      } finally {
+        state.inProgress = false;
+        state.promise = null;
+      }
+    });
+  };
+
   state.inProgress = true;
-  state.promise = new Promise<void>((resolve) => {
-    setTimeoutFn(() => {
-      measureLifecycleSync('session-backfill.callback', () => {
-        try {
-          const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex, retentionCutoffMs, excludeDirs: options.sessionIndexExclude });
-          if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
-          notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
-        } catch (err) {
-          notifyBestEffort(
-            options.notify,
-            `⚠️ Session backfill failed: ${err instanceof Error ? err.message : String(err)}`,
-            'warning',
-          );
-        } finally {
-          state.inProgress = false;
-          state.promise = null;
-          resolve();
-        }
-      });
-    }, 0);
-  });
+  state.promise = runAbortable(delayAndRun(0, options.setTimeoutFn, run));
 
   return true;
 }
@@ -149,15 +149,5 @@ export async function waitForSessionBackfill(
     return true;
   }
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timeout = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
+  return runAbortable(waitForIndex(promise, timeoutMs));
 }

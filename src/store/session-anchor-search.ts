@@ -1,5 +1,5 @@
-import { getMessageText } from "../types.js";
-import { userMessageFromEntry } from "../user-message.js";
+import { getMessageText } from "../types.ts";
+import { userMessageFromEntry } from "../user-message.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 

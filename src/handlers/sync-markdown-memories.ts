@@ -6,18 +6,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { DatabaseManager } from '../store/db.js';
+import { DatabaseManager } from '../store/db.ts';
 import {
   reconcileMarkdownFailureScopes,
   reconcileMarkdownMemoryScope,
-} from '../store/sqlite-memory-store.js';
-import { ENTRY_DELIMITER, MEMORY_FILE, USER_FILE } from '../constants.js';
-import { AGENT_ROOT } from '../paths.js';
+} from '../store/sqlite-memory-store.ts';
+import { ENTRY_DELIMITER, MEMORY_FILE, USER_FILE } from '../constants.ts';
+import { AGENT_ROOT } from '../paths.ts';
 import {
   migrateExtensionRoot,
   type ExtensionRootMigrationOptions,
-} from '../extension-root-migration.js';
-import { withMarkdownMutationLock } from '../store/markdown-mutation-lock.js';
+} from '../extension-root-migration.ts';
+import { withMarkdownMutationLock } from '../store/markdown-mutation-lock.ts';
 
 export interface BackfillCounters {
   filesScanned: number;

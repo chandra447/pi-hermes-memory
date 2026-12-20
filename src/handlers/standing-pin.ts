@@ -8,8 +8,8 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { STANDING_MAX_CHARS, STANDING_MAX_ENTRIES } from "../constants.js";
-import type { StandingInstructions } from "../store/standing-instructions.js";
+import { STANDING_MAX_CHARS, STANDING_MAX_ENTRIES } from "../constants.ts";
+import type { StandingInstructions } from "../store/standing-instructions.ts";
 
 const SUBCOMMANDS = ["list", "remove", "clear"] as const;
 

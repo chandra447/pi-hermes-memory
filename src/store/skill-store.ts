@@ -10,7 +10,7 @@
 import * as fs from "node:fs/promises";
 import type { Stats } from "node:fs";
 import * as path from "node:path";
-import { scanContent } from "./content-scanner.js";
+import { scanContent } from "./content-scanner.ts";
 import {
   buildSkillId,
   exists,
@@ -22,9 +22,9 @@ import {
   slugify,
   today,
   tokenizeForSimilarity,
-} from "./skill-utils.js";
-import type { SkillDocument, SkillIndex, SkillResult, SkillScope } from "../types.js";
-import { AGENT_ROOT } from "../paths.js";
+} from "./skill-utils.ts";
+import type { SkillDocument, SkillIndex, SkillResult, SkillScope } from "../types.ts";
+import { AGENT_ROOT } from "../paths.ts";
 
 interface SkillStoreOptions {
   /** Where this extension writes global skills. Never Pi's own root. */

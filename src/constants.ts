@@ -8,6 +8,7 @@ export const ENTRY_DELIMITER = "\n§\n";
 
 // ─── Directory names ───
 export const DEFAULT_PROJECTS_MEMORY_DIR = "projects-memory";
+export const DATABASE_CLOSED_MESSAGE = 'Memory session has shut down';
 
 // ─── Character limits (not tokens — model-independent) ───
 export const DEFAULT_MEMORY_CHAR_LIMIT = 5000;

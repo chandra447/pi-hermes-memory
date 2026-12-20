@@ -15,7 +15,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import { DATABASE_CLOSED_MESSAGE } from "../store/db.js";
+import { DATABASE_CLOSED_MESSAGE } from "../constants.ts";
 
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new Error("Memory operation aborted");
@@ -77,7 +77,8 @@ export function makeTaskOwner(): TaskOwner {
       if (closed) throw new Error(DATABASE_CLOSED_MESSAGE);
       const fiber = track(effect);
       const onAbort = () => fiber.interruptUnsafe();
-      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       try {
         return settle(await Effect.runPromise(Fiber.await(fiber)), signal);
       } finally {

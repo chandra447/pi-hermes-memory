@@ -6,7 +6,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { resolveProjectsRoot } from "./paths.js";
+import { resolveProjectsRoot } from "./paths.ts";
 
 export interface ProjectInfo {
   /** Project name (directory basename), or null if not in a project. */

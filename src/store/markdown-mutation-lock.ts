@@ -1,9 +1,9 @@
 import * as path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
-import { runAbortable } from "../effect/boundary.js";
-import { AtomicLockCoordinator, type AtomicLockLease } from "./atomic-lock-coordinator.js";
-import { canonicalStoragePath } from "./canonical-storage-path.js";
+import { runAbortable } from "../effect/boundary.ts";
+import { AtomicLockCoordinator, type AtomicLockLease } from "./atomic-lock-coordinator.ts";
+import { canonicalStoragePath } from "./canonical-storage-path.ts";
 
 const MUTATION_WAIT_MS = 5_000;
 const MUTATION_STALE_MS = 300_000;

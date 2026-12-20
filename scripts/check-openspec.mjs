@@ -52,6 +52,8 @@ const read = (rel) => readFileSync(join(root, rel), "utf8");
 function walk(dir) {
   const out = [];
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+    // Open files unlinked on NFS may remain visible until their last reader exits.
+    if (/^\.nfs[0-9a-f.]+$/i.test(entry.name)) continue;
     const rel = `${dir}/${entry.name}`;
     if (entry.isDirectory()) out.push(...walk(rel));
     else if (entry.isFile()) out.push(rel);

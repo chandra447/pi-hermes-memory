@@ -85,6 +85,8 @@ npm via OIDC trusted publishing, GitHub Release). Recovery paths and trusted-pub
 
 ## Effect
 
+Use the real `.ts` filenames for relative imports in `src/`. Pi loads these files directly. A `.js` suffix makes jiti probe for missing files on each startup.
+
 Effect v4 (`effect`, pinned) is used only where a module needs a timeout or deadline, a retry schedule, interruption, scoped release of a resource, or structured concurrency. Synchronous code stays plain TypeScript: SQLite access, config, paths, project detection, prompt building, the content scanner and parsers. Design and rationale: `openspec/changes/migrate-to-effect/design.md` (archived to `openspec/changes/archive/` once merged).
 
 `node_modules/effect/AGENTS.md` and `node_modules/effect/src` are the API reference. Never use an API you have not found there. This repo deviates from that guide:

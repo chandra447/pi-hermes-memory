@@ -1,10 +1,11 @@
 ## Why
 
-The extension's reliability bugs cluster in hand-written async orchestration: timers that overflow Node's limit (#320), a shared consolidation deadline whose minimum-time check fails for short budgets (#332), retries across fallback models (#242), unbounded retry loops (#330), database handles closed while queued work still runs (#313), and lock connections never closed on shutdown or reload (#335). Each fix re-implements timeouts, retries, cancellation or cleanup by hand, and each review re-derives the same invariants. Effect v4 provides these as tested building blocks (`Effect.timeout`, `Schedule`, interruption, `Scope`) and puts failures in type signatures.
+Several handlers implement their own deadlines and cancellation. A timer firing after shutdown previously triggered closed-database warnings (#313). SDK hosts also retain lock connections after session disposal (#335). Use Effect to give asynchronous work explicit ownership and preserve the synchronous storage APIs.
 
 ## What Changes
 
 - Add `effect` 4.2.1 (no dependencies of its own) as a runtime dependency, pinned exactly.
+- Use `.ts` paths for relative source imports to avoid repeated jiti probes for missing `.js` files.
 - Rewrite the async orchestration modules on Effect: the markdown mutation lock wait, child-process prompts and the model fallback chain, background review, correction detection, session flush, consolidation, background session indexing, memory initialization, and extension startup/shutdown.
 - Keep synchronous code (SQLite access, config, paths, project detection, prompt building, scanner, parsers) as plain TypeScript.
 - Add `src/effect/` with the only Promise boundary (`runAbortable`), a `Clock` built from injectable time functions, and the per-instance runtime.
@@ -20,7 +21,7 @@ None.
 
 ### Modified Capabilities
 
-None. Behavior is preserved (`skip_specs: true`); the baseline specs under `openspec/specs/` are the contract. The two lifecycle changes above (closing lock connections, interrupting sweeps at shutdown) are resource cleanup that no spec or test asserts the opposite of.
+- `extension-lifecycle` adds session cleanup for lock handles and overflow sweeps.
 
 ## Impact
 

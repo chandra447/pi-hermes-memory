@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { DatabaseManager } from '../store/db.js';
-import { searchMemories, getMemoryStats, recordSearchHits } from '../store/sqlite-memory-store.js';
-import type { MemoryCategory } from '../types.js';
-import { createSharedToolResultRenderer } from './shared-output-view.js';
-import { searchResultView } from './tool-result-views.js';
+import { DatabaseManager } from '../store/db.ts';
+import { searchMemories, getMemoryStats, recordSearchHits } from '../store/sqlite-memory-store.ts';
+import type { MemoryCategory } from '../types.ts';
+import { createSharedToolResultRenderer } from './shared-output-view.ts';
+import { searchResultView } from './tool-result-views.ts';
 
 interface SearchResult {
   success: boolean;

@@ -21,8 +21,8 @@ import type {
   SqliteOpenOptions,
   SqliteRunResult,
   SqliteStatement,
-} from './types.js';
-import { assertNotPromise } from './assert-not-promise.js';
+} from './types.ts';
+import { assertNotPromise } from './assert-not-promise.ts';
 
 type NodeSqliteModule = typeof import('node:sqlite');
 

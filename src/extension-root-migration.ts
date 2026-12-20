@@ -2,9 +2,9 @@ import fs from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { AtomicLockCoordinator, type AtomicLockLease } from "./store/atomic-lock-coordinator.js";
-import { canonicalStoragePathSync } from "./store/canonical-storage-path.js";
-import { openSqliteDatabase } from "./store/sqlite/index.js";
+import { AtomicLockCoordinator, type AtomicLockLease } from "./store/atomic-lock-coordinator.ts";
+import { canonicalStoragePathSync } from "./store/canonical-storage-path.ts";
+import { openSqliteDatabase } from "./store/sqlite/index.ts";
 
 const DATABASE_FILES = ["sessions.db", "sessions.db-wal", "sessions.db-shm"] as const;
 const DATABASE_MIGRATION_PENDING_FILE = ".sessions-db-migration-pending";

@@ -1,4 +1,4 @@
-import { userMessageFromEntry } from "../user-message.js";
+import { userMessageFromEntry } from "../user-message.ts";
 import fs from 'node:fs';
 import path from 'node:path';
 

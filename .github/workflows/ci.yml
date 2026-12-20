@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, chore/openspec-adoption]
 
 jobs:
   check:
@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci
 
       # Packs the extension, installs it without dev or peer dependencies, and
       # loads it through Pi's real jiti loader. Catches runtime dependencies

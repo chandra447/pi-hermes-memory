@@ -13,8 +13,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { scanContent } from "./content-scanner.js";
-import { normalizeMemoryLookupText } from "./memory-lookup.js";
+import { scanContent } from "./content-scanner.ts";
+import { normalizeMemoryLookupText } from "./memory-lookup.ts";
 import {
   ENTRY_DELIMITER,
   DEFAULT_MEMORY_CHAR_LIMIT,
@@ -25,7 +25,7 @@ import {
   DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
   MEMORY_FILE,
   USER_FILE,
-} from "../constants.js";
+} from "../constants.ts";
 import type {
   MemoryConfig,
   MemoryResult,
@@ -34,10 +34,10 @@ import type {
   MemoryCategory,
   MemoryMutationOperation,
   MemoryOverflowStrategy,
-} from "../types.js";
-import { AGENT_ROOT } from "../paths.js";
-import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.js";
-import { readOverflowEpisodes, writeOverflowEpisodes } from "./overflow-episodes.js";
+} from "../types.ts";
+import { AGENT_ROOT } from "../paths.ts";
+import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.ts";
+import { readOverflowEpisodes, writeOverflowEpisodes } from "./overflow-episodes.ts";
 
 const MAX_EXTERNAL_WRITE_RETRIES = 2;
 const RECOVERY_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -312,7 +312,7 @@ export class MemoryStore {
    * every subsequent write. The existing lock/deferred/reload machinery is
    * reused unchanged — `deferred` is another session's work, not a failure.
    */
-  async runOverflowSweep(): Promise<OverflowSweepResult> {
+  async runOverflowSweep(signal?: AbortSignal): Promise<OverflowSweepResult> {
     const result: OverflowSweepResult = { attempted: 0, consolidated: 0, deferred: 0, failed: 0, notes: [] };
     if (!this.overflowSweepEnabled()) return result;
 
@@ -323,15 +323,18 @@ export class MemoryStore {
       } catch {
         continue;
       }
+      if (signal?.aborted) break;
       if (!open) continue;
 
       const now = Date.now();
       if (now - open.episode.openAt < this.overflowGraceMs()) continue;
 
       result.attempted++;
-      const consolidation = await this.consolidator!(target).catch(
+      const consolidation = await this.consolidator!(target, signal).catch(
         (err): ConsolidationResult => ({ consolidated: false, error: `consolidator threw ${String(err).slice(0, 200)}` }),
       );
+      // Leave an interrupted episode eligible for the next session.
+      if (signal?.aborted) break;
 
       try {
         const state = await readOverflowEpisodes(this.memoryDir);

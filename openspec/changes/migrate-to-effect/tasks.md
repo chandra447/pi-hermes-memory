@@ -16,27 +16,28 @@ Waves 2 and later also run `node scripts/benchmark-pi-loader.mjs . 5`; the media
 
 ## 2. Exemplar
 
-- [ ] 2.1 Mutation lock wait on Effect (`markdown-mutation-lock.ts`). Verify: `tests/store/markdown-mutation-lock.test.ts`, `tests/store/memory-store.test.ts`, `tests/store/atomic-lock-coordinator.test.ts`.
+- [x] 2.1 Mutation lock wait on Effect (`markdown-mutation-lock.ts`). Verify: `tests/store/markdown-mutation-lock.test.ts`, `tests/store/memory-store.test.ts`, `tests/store/atomic-lock-coordinator.test.ts`.
 
 ## 3. Orchestration slices
 
-- [ ] 3.1 Child process and model chain. Verify: `tests/handlers/pi-child-process.test.ts`, `tests/handlers/review-memory-ops.test.ts`, `tests/handlers/thinking-max.test.ts`.
-- [ ] 3.2 Background review and correction detection. Verify: `tests/handlers/background-review.test.ts`, `tests/handlers/correction-detector.test.ts`, `tests/handlers/lazy-memory-hooks.test.ts`.
-- [ ] 3.3 Session flush. Verify: `tests/handlers/session-flush.test.ts`.
-- [ ] 3.4 Consolidation. Verify: `tests/handlers/auto-consolidate.test.ts`.
-- [ ] 3.5 Background indexing. Verify: `tests/handlers/session-backfill.test.ts`, `tests/handlers/session-live-index.test.ts`.
-- [ ] 3.6 Memory initialization. Verify: `tests/memory-initialization.test.ts`, `tests/lazy-startup.test.ts`.
+- [x] 3.1 Child process and model chain. Verify: `tests/handlers/pi-child-process.test.ts`, `tests/handlers/review-memory-ops.test.ts`, `tests/handlers/thinking-max.test.ts`.
+- [x] 3.2 Background review and correction detection. Verify: `tests/handlers/background-review.test.ts`, `tests/handlers/correction-detector.test.ts`, `tests/handlers/lazy-memory-hooks.test.ts`.
+- [x] 3.3 Session flush. Verify: `tests/handlers/session-flush.test.ts`.
+- [x] 3.4 Consolidation. Verify: `tests/handlers/auto-consolidate.test.ts`.
+- [x] 3.5 Background indexing. Verify: `tests/handlers/session-backfill.test.ts`, `tests/handlers/session-live-index.test.ts`.
+- [x] 3.6 Memory initialization. Verify: `tests/memory-initialization.test.ts`, `tests/lazy-startup.test.ts`.
 
 ## 4. Runtime
 
-- [ ] 4.1 Per-instance runtime, background fiber set, lock-connection ownership, bounded idempotent disposal in `src/index.ts`. Verify: `tests/index.test.ts`, `tests/lazy-startup.test.ts`, `tests/project-rebinding.test.ts`, plus a new test that reloads the extension twice and finds no open lock connections or timers.
+- [x] 4.1 Track sweeps and lock sessions in `src/index.ts`. Run `tests/effect/reload.test.ts`, `tests/effect/sweep.test.ts`, `tests/store/atomic-lock-session-lifetime.test.ts` and the lazy startup suite. Check overlapping sessions and retry after interruption.
+- [x] 4.2 Resolve internal imports by their shipped `.ts` names. Verify with the loader benchmark, minimum SDK and production install.
 
 ## 5. Release gates
 
-- [ ] 5.1 Full suite: `npm test`.
-- [ ] 5.2 `npm run check:min-sdk` and `npm run check:production`.
-- [ ] 5.3 Startup under Pi's jiti loader within +15% of the baseline (median of 5 fresh processes).
-- [ ] 5.4 `openspec validate --all --strict`.
+- [x] 5.1 Full suite: `npm test`.
+- [x] 5.2 `npm run check:min-sdk` and `npm run check:production`.
+- [x] 5.3 Startup under Pi's jiti loader within +15% of the baseline (median of 5 fresh processes).
+- [x] 5.4 `openspec validate --all --strict`.
 
 ## Follow-up (separate change)
 

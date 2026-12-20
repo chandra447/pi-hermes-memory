@@ -6,10 +6,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { SkillStore } from "../store/skill-store.js";
-import { SKILL_TOOL_DESCRIPTION } from "../constants.js";
-import { createSharedToolResultRenderer } from "./shared-output-view.js";
-import { skillResultView } from "./tool-result-views.js";
+import { SkillStore } from "../store/skill-store.ts";
+import { SKILL_TOOL_DESCRIPTION } from "../constants.ts";
+import { createSharedToolResultRenderer } from "./shared-output-view.ts";
+import { skillResultView } from "./tool-result-views.ts";
 
 function normalizeTextList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];

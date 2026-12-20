@@ -1,7 +1,7 @@
-import { MEMORY_POLICY_PROMPT, MEMORY_POLICY_PROMPT_COMPACT } from "./constants.js";
-import type { MemoryConfig } from "./types.js";
-import type { MemoryStore } from "./store/memory-store.js";
-import type { StandingInstructions } from "./store/standing-instructions.js";
+import { MEMORY_POLICY_PROMPT, MEMORY_POLICY_PROMPT_COMPACT } from "./constants.ts";
+import type { MemoryConfig } from "./types.ts";
+import type { MemoryStore } from "./store/memory-store.ts";
+import type { StandingInstructions } from "./store/standing-instructions.ts";
 
 type MemoryPolicyConfig = Pick<MemoryConfig, "memoryPolicyStyle" | "memoryPolicyCustomText"> & { skillsEnabled?: boolean };
 

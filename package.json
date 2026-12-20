@@ -9,6 +9,7 @@
   },
   "files": [
     "src",
+    "!src/**/.nfs*",
     "scripts/ensure-dev.mjs",
     "docs/images",
     "README.md",

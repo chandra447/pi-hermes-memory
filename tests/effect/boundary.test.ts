@@ -40,11 +40,12 @@ describe("makeTaskOwner", () => {
   it("drains finished work and reports background failures without throwing", async () => {
     const owner = makeTaskOwner();
     const errors: unknown[] = [];
-    owner.fork(Effect.fail(new StoreLocked({ message: "busy" })), (error) => errors.push(error));
+    const failure = new StoreLocked({ message: "busy" });
+    owner.fork(Effect.fail(failure), (error) => errors.push(error));
     owner.fork(Effect.sleep("5 millis"));
     assert.equal(await owner.drain(1_000), true);
     assert.equal(owner.size, 0);
-    assert.deepEqual(errors.map((error) => (error as StoreLocked).message), ["busy"]);
+    assert.deepEqual(errors, [failure]);
   });
 
   it("drain gives up after the limit while work is still running", async () => {
