@@ -661,6 +661,7 @@ PI_TIMING=1 pi
 - `live-index.callback`
 - `shutdown.flush`, `shutdown.active-index`, `shutdown.index-waits`, and `shutdown.database-close`
 - `database.open`, `database.quick-check`, and `database.checkpoint`
+- `storage.<tool>.success` or `storage.<tool>.failure` for memory writes, memory search and SQLite session search. This includes any wait for initialization. The timing line omits arguments, results and error messages.
 
 The deferred backfill, live-index, and integrity-check spans may appear after startup spans because they run on later timer turns. `/reload` does not run `shutdown.flush`; other shutdown reasons keep the configured direct completion and subprocess fallback. Use the measured spans before changing indexing, checkpoint, or synchronization policy.
 

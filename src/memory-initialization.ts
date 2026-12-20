@@ -6,6 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import { runAbortable } from "./effect/boundary.ts";
 import { DATABASE_CLOSED_MESSAGE } from "./constants.ts";
+import { measureStorageTool } from "./lifecycle-timing.ts";
 
 type MemoryContext = Pick<ExtensionContext, "cwd">;
 export type EnsureMemoryReady = (ctx: MemoryContext, signal?: AbortSignal) => Promise<void>;
@@ -158,7 +159,9 @@ export function withMemoryInitialization(
       pi.registerTool({
         ...tool,
         async execute(id, params, signal, onUpdate, ctx) {
-          return initialization.run(ctx, () => tool.execute(id, params, signal, onUpdate, ctx), signal);
+          return measureStorageTool(tool.name, () =>
+            initialization.run(ctx, () => tool.execute(id, params, signal, onUpdate, ctx), signal),
+          );
         },
       });
     },
