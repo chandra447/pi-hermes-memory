@@ -44,6 +44,43 @@ npx -y @fission-ai/openspec@2.4.1 new change <slug>
 
 A change that sets `skip_specs: true` must also set `x-skip-reason: <why>` in `.openspec.yaml`.
 
+## Worked example — a cancellable retry
+
+Suppose a background task should retry when a second Pi session holds a write lock. Start with [OpenSpec](https://openspec.dev/) and find the affected module in [the code map](openspec/code-map.yaml). Read its current requirements and check for a pending change under `openspec/changes/`. A new retry timer falls under T2.
+
+```bash
+npx -y @fission-ai/openspec@2.4.1 new change retry-background-write
+npx -y @fission-ai/openspec@2.4.1 status --change retry-background-write
+```
+
+In the proposal, specify which error is retryable, the total time budget and what callers see when it expires. In the design, name the session that owns the task and describe what releases the lock. Add a scenario to the capability delta, for example
+
+```markdown
+## ADDED Requirements
+
+### Requirement: Stop pending retries on shutdown
+The extension SHALL cancel a pending background write retry when its session closes.
+
+#### Scenario: Shutdown during a retry delay
+- **WHEN** the session closes while a write waits to retry
+- **THEN** no further write starts and a second session can acquire the lock
+```
+
+Run `npx -y @fission-ai/openspec@2.4.1 validate retry-background-write --strict`. After proposal approval, write the failing test. Drive the delay through the injected clock. Assert the attempt count, the returned error and the second session’s ability to write.
+
+### Implementing the change with Effect
+
+Read the [Effect RFC](docs/rfcs/0001-effect.md), the [repository conventions](AGENTS.md#effect) and the installed `node_modules/effect/AGENTS.md`. Use the version pinned in `package.json`. The following files show the patterns in use.
+
+| Concern | Pattern | Example |
+|---|---|---|
+| Pi calls a tool | Keep the Promise interface and pass the caller’s signal to `runAbortable` | [Promise boundary](src/effect/boundary.ts) |
+| A retry needs a delay | Import `effect/Effect` directly, use `Effect.sleep` and bound attempts and elapsed time | [Clock and test seams](src/effect/clock.ts) |
+| A write needs a lock | Use the existing scoped helper so errors and cancellation release the lease | [Markdown lock](src/store/markdown-mutation-lock.ts) |
+| A task outlives a tool call | Assign it to a session owner and close the owner on shutdown | [Session initialization](src/memory-initialization.ts) |
+
+Keep pure transformations in plain TypeScript. Run `npx tsx --test tests/effect/*.test.ts` and the tests for the changed module. For storage or loader changes also run `npm run check:production -- --upgrade` to exercise an installed upgrade and restart. Include the change slug, scenario names and test results in the PR.
+
 ## Checks before you open the PR
 
 ```bash
@@ -61,7 +98,7 @@ checks that every `src/` file is in the code map, and checks that code literals 
 
 ## Pull requests
 
-- The PR title is a conventional commit: `fix(store): ...`, `feat(config): ...`, `docs: ...`.
+- Use a conventional commit title such as `fix(store): verify a published write`.
 - Fill in the PR template. It asks for the tier, the capabilities touched and the checks you ran.
 - Add a line to `[Unreleased]` in `CHANGELOG.md` for any user-visible change.
 - Keep one concern per PR.

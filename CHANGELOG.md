@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `PI_TIMING=1` reports elapsed time and success or failure for memory writes, memory search and SQLite session search. Timing lines omit tool arguments and results.
+
 ### Fixed
+- Memory writes check the published Markdown before reporting success. Concurrent edits trigger bounded retries (#294, based on #330 by @joshua-zyy).
+- Writes reject an embedded `\n§\n` separator before it can split one memory into two entries on disk.
+- Startup checks file-backed SQLite databases in a worker. Live session indexing limits time spent waiting for writers and processes session files incrementally (#254, #315, based on #228 by @Noir-Lime).
+- Concurrent skill changes use shared locks. Interrupted migrations can retry without replacing an existing destination.
+- A failed Markdown sync identifies the affected scope. Lazy initialization retries on the next request. Interrupted database moves check for conflicting files before restoring a generation.
 - Shutdown cancels background overflow consolidation and leaves interrupted work eligible for the next session.
 - The last session releases idle lock database connections on shutdown or reload (#335).
 - Replacing, removing or evicting a global memory keeps matching project memories visible in search.
