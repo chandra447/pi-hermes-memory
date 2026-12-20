@@ -20,7 +20,7 @@ or add a `src/` file.
 
 ## Contribution contract
 
-Pick a tier by contract impact, not by commit type. Details and examples are in `CONTRIBUTING.md`.
+Pick a tier by contract impact, not by commit type. Details and examples are in `website/content/contributing.mdx`.
 
 | Tier | Use when | You add |
 |---|---|---|
