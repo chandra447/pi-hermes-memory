@@ -413,7 +413,7 @@ describe('session-indexer', () => {
     it('excludeDirs skips whole first-level directories regardless of content', () => {
       const sessionsDir = path.join(tmpDir, 'sessions');
       // Even a session-shaped file inside an excluded dir must not be indexed.
-      writeJsonlSession(path.join(sessionsDir, 'nope-*', 's9.jsonl'), 's9');
+      writeJsonlSession(path.join(sessionsDir, 'nope-excluded', 's9.jsonl'), 's9');
       writeJsonlSession(path.join(sessionsDir, 'project-a', 's1.jsonl'), 's1');
 
       const result = indexChangedSessions(dbManager, sessionsDir, { excludeDirs: ['nope-*'] });

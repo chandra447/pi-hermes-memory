@@ -14,6 +14,7 @@ import {
 import { ENTRY_DELIMITER, MDSYNC_METADATA_KEY_PREFIX } from '../../src/constants.js';
 import { addMemory, getMemories, reconcileMarkdownMemoryScope, searchMemories } from '../../src/store/sqlite-memory-store.js';
 import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.js';
+import { canonicalStoragePathSync } from '../../src/store/canonical-storage-path.js';
 import { MemoryStore } from '../../src/store/memory-store.js';
 import { rmTestDirSync } from "../helpers/cleanup.js";
 
@@ -233,7 +234,7 @@ describe('memory sqlite sync + markdown backfill', () => {
     fs.writeFileSync(memoryFile, 'stale memory', 'utf-8');
     addMemory(dbManager, 'stale memory');
 
-    const identity = fs.realpathSync(memoryFile);
+    const identity = canonicalStoragePathSync(memoryFile);
     const coordinator = new AtomicLockCoordinator(path.join(path.dirname(path.dirname(identity)), '.pi-hermes-locks.sqlite'));
     const lease = coordinator.tryAcquire(`mutation:${identity}`, { staleMs: 300_000 });
     assert.ok(lease);

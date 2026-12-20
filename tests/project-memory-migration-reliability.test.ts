@@ -127,10 +127,11 @@ describe("project memory migration reliability", () => {
     const destination = path.join(targetDir, "MEMORY.md");
     fs.writeFileSync(destination, ["shared", "new only"].join(ENTRY_DELIMITER), "utf-8");
     fs.chmodSync(destination, 0o600);
+    const expectedMode = fs.statSync(destination).mode & 0o777;
 
     const result = migrateLegacyProjectMemoryDirs(agentRoot);
 
     assert.equal(result.failures.length, 0);
-    assert.equal(fs.statSync(destination).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(destination).mode & 0o777, expectedMode);
   });
 });

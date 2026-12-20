@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../src");
 
@@ -45,12 +45,13 @@ describe("SQLite loading is deferred past extension load", () => {
   it("imports the extension-load module graph without loading node:sqlite", () => {
     // Dynamic import: the specifiers are absolute paths built at runtime so the
     // poisoned require hook is installed before the graph is evaluated.
+    const moduleUrls = [
+      path.join(srcRoot, "extension-root-migration.ts"),
+      path.join(srcRoot, "store/db.ts"),
+      path.join(srcRoot, "store/atomic-lock-coordinator.ts"),
+    ].map((specifier) => pathToFileURL(specifier).href);
     const body = [
-      `for (const specifier of ${JSON.stringify([
-        path.join(srcRoot, "extension-root-migration.ts"),
-        path.join(srcRoot, "store/db.ts"),
-        path.join(srcRoot, "store/atomic-lock-coordinator.ts"),
-      ])}) {`,
+      `for (const specifier of ${JSON.stringify(moduleUrls)}) {`,
       "  await import(specifier);",
       "}",
       'console.log("IMPORTED_OK");',
@@ -62,8 +63,11 @@ describe("SQLite loading is deferred past extension load", () => {
   });
 
   it("still fails loudly when SQLite is actually used", () => {
+    const coordinatorUrl = pathToFileURL(
+      path.join(srcRoot, "store/atomic-lock-coordinator.ts"),
+    ).href;
     const body = [
-      `const { AtomicLockCoordinator } = await import(${JSON.stringify(path.join(srcRoot, "store/atomic-lock-coordinator.ts"))});`,
+      `const { AtomicLockCoordinator } = await import(${JSON.stringify(coordinatorUrl)});`,
       'const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-lazy-sqlite-use-"));',
       'new AtomicLockCoordinator(path.join(dir, "locks.sqlite")).tryAcquire("k", { staleMs: 1000 });',
     ].join("\n");

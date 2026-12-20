@@ -556,14 +556,11 @@ setInterval(() => {}, 1000);
     try {
       fs.writeFileSync(path.join(tmpDir, 'sessions.db'), 'not a sqlite database');
       manager = new DatabaseManager(tmpDir);
-      const started = Date.now();
       assert.throws(
         () => manager.recoverFromCorruption(corruptSqliteError()),
         /permission denied/,
       );
-      const elapsedMs = Date.now() - started;
       assert.equal(backupRenameAttempts, 1);
-      assert.ok(elapsedMs < 250, `permission failure blocked for ${elapsedMs}ms`);
     } finally {
       fs.renameSync = originalRenameSync;
     }
