@@ -1,14 +1,18 @@
-# Contributor shortcuts. `mise run <task>`; plain npm commands still work.
+# `mise run <task>` matches what CI runs; plain npm commands still work.
 [tools]
 node = "24"
 
 [tasks.install]
-description = "Install extension and docs dependencies"
-run = ["npm ci", "npm ci --prefix website"]
+description = "Install extension dependencies"
+run = "npm ci"
 
 [tasks.check]
 description = "Type check and Effect conventions"
 run = "npm run check"
+
+[tasks.min-sdk]
+description = "Type check against the oldest supported Pi SDK"
+run = "npm run check:min-sdk"
 
 [tasks.test]
 description = "Run tests in isolated homes; pass files to narrow: mise run test -- tests/x.test.ts"
@@ -22,10 +26,23 @@ run = "npm run check:spec"
 description = "Quick storage benchmark on synthetic data"
 run = "node --import tsx scripts/benchmark-storage.mjs"
 
+[tasks.production]
+description = "Pack and smoke-test a production install"
+run = "npm run check:production"
+
+[tasks.upgrade]
+description = "Rehearse an installed upgrade from npm"
+run = "npm run check:production -- --upgrade"
+
 [tasks.verify]
 description = "Everything CI runs on Linux except the min-SDK check"
 depends = ["check", "spec", "test"]
 run = "npm run check:production -- --upgrade"
+
+[tasks.docs-install]
+description = "Install documentation site dependencies"
+dir = "website"
+run = "npm ci"
 
 [tasks.docs]
 description = "Serve the documentation site locally"
