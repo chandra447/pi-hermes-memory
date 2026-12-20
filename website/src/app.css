@@ -2,6 +2,7 @@
 @import "@fontsource-variable/dm-sans";
 @import "@fontsource-variable/space-grotesk";
 @import "@fontsource/ibm-plex-mono/latin-500.css";
+@import "./components/system-map.css";
 
 :root {
   --display: 'Space Grotesk Variable',sans-serif;

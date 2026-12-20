@@ -9,6 +9,7 @@ export default defineConfig({
   integrations: [
     press({
       collections: { docs: { dir: "content" } },
+      components: "./src/mdx-components.tsx",
     }),
   ],
   vite: {
