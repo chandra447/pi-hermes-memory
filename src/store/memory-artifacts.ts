@@ -6,7 +6,7 @@
  * reconcile report both use these helpers; neither restores entries.
  */
 
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 export type MemoryArtifactKind = "recovery" | "retired" | "conflict";
 
@@ -42,9 +42,13 @@ export function memoryEntryIdentity(raw: string): string {
   return JSON.stringify([decoded.text, decoded.project ?? null]);
 }
 
-/** Stable ledger id: one entry in one target file, independent of metadata dates. */
-export function memoryEntryId(target: string, raw: string): string {
-  return createHash("sha256")
+/**
+ * Ledger id: HMAC of one entry in one target file, independent of metadata
+ * dates. The per-directory key keeps a short entry from being recovered out of
+ * the ledger with a word list.
+ */
+export function memoryEntryId(key: Uint8Array, target: string, raw: string): string {
+  return createHmac("sha256", key)
     .update(JSON.stringify([target, memoryEntryIdentity(raw)]))
     .digest("hex");
 }

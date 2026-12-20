@@ -3,16 +3,19 @@
  * removed, one line per entry identity (#294).
  *
  * Without it, an entry present in a snapshot but absent from the live file is
- * indistinguishable from an entry the user deleted on purpose. Records hold a
- * hash of the entry identity and never the entry text.
+ * indistinguishable from an entry the user deleted on purpose. Records hold an
+ * HMAC of the entry identity under a random per-directory key and never the
+ * entry text.
  */
 
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { memoryEntryId } from "./memory-artifacts.ts";
 
 export const MEMORY_LEDGER_FILE = ".memory-ledger.jsonl";
 export const MEMORY_LEDGER_ROTATED_FILE = ".memory-ledger.1.jsonl";
+export const MEMORY_LEDGER_KEY_FILE = ".memory-ledger.key";
 export const MEMORY_LEDGER_MAX_BYTES = 2 * 1024 * 1024;
 
 export type MemoryLedgerOp = "ack" | "remove";
@@ -28,15 +31,51 @@ export interface MemoryLedgerRecord {
 export interface MemoryLedgerState {
   acknowledged: Set<string>;
   removed: Set<string>;
+  /** Null when the directory has no key yet, so no record can be verified. */
+  key: Buffer | null;
+}
+
+export class MemoryLedgerRotationError extends Error {
+  constructor(cause?: unknown) {
+    super("Memory ledger rotation failed; the record was not appended.");
+    this.name = "MemoryLedgerRotationError";
+    this.cause = cause;
+  }
 }
 
 export function memoryLedgerRecord(
+  key: Uint8Array,
   target: MemoryLedgerRecord["target"],
   op: MemoryLedgerOp,
   raw: string,
   at = Date.now(),
 ): MemoryLedgerRecord {
-  return { v: 1, at, op, target, id: memoryEntryId(target, raw) };
+  return { v: 1, at, op, target, id: memoryEntryId(key, target, raw) };
+}
+
+/** Create the per-directory key on first use; concurrent creators settle on the winner. */
+export async function ensureMemoryLedgerKey(memoryDir: string): Promise<Buffer> {
+  const keyPath = path.join(memoryDir, MEMORY_LEDGER_KEY_FILE);
+  const existing = await readKey(keyPath);
+  if (existing) return existing;
+  await fs.mkdir(memoryDir, { recursive: true });
+  try {
+    await fs.writeFile(keyPath, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const created = await readKey(keyPath);
+  if (!created) throw new Error("Memory ledger key could not be created.");
+  return created;
+}
+
+async function readKey(keyPath: string): Promise<Buffer | null> {
+  try {
+    const text = (await fs.readFile(keyPath, "utf-8")).trim();
+    return /^[0-9a-f]{64}$/i.test(text) ? Buffer.from(text, "hex") : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseRecords(content: string, into: Map<string, MemoryLedgerOp>): void {
@@ -55,6 +94,10 @@ function parseRecords(content: string, into: Map<string, MemoryLedgerOp>): void 
 
 /** Read the rotated generation first, so the current file wins for a repeated id. */
 export async function readMemoryLedger(memoryDir: string): Promise<MemoryLedgerState> {
+  const key = await readKey(path.join(memoryDir, MEMORY_LEDGER_KEY_FILE));
+  const acknowledged = new Set<string>();
+  const removed = new Set<string>();
+  if (!key) return { acknowledged, removed, key };
   const ops = new Map<string, MemoryLedgerOp>();
   for (const name of [MEMORY_LEDGER_ROTATED_FILE, MEMORY_LEDGER_FILE]) {
     try {
@@ -63,32 +106,50 @@ export async function readMemoryLedger(memoryDir: string): Promise<MemoryLedgerS
       // Missing or unreadable generations leave earlier records in force.
     }
   }
-  const acknowledged = new Set<string>();
-  const removed = new Set<string>();
   for (const [id, op] of ops) {
     if (op === "remove") removed.add(id);
     else acknowledged.add(id);
   }
-  return { acknowledged, removed };
+  return { acknowledged, removed, key };
+}
+
+async function rotate(memoryDir: string): Promise<void> {
+  const ledgerPath = path.join(memoryDir, MEMORY_LEDGER_FILE);
+  const rotatedPath = path.join(memoryDir, MEMORY_LEDGER_ROTATED_FILE);
+  try {
+    await fs.rename(ledgerPath, rotatedPath);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+  }
+  // A held-open handle (common on Windows) fails the first rename; one retry
+  // keeps the bound instead of letting the file grow.
+  await fs.rename(ledgerPath, rotatedPath);
 }
 
 /**
  * Append records, rotating the previous generation when the file would exceed
- * its bound. Callers treat a failure as "no record": classification then falls
- * back to unknown, never to a false loss or a false removal.
+ * its bound. Callers treat a failed rotation as "no record" instead of writing
+ * past the cap: classification then falls back to unknown, never to a false
+ * loss or a false removal.
  */
 export async function appendMemoryLedger(memoryDir: string, records: MemoryLedgerRecord[]): Promise<void> {
   if (records.length === 0) return;
   const ledgerPath = path.join(memoryDir, MEMORY_LEDGER_FILE);
-  const content = records.map((record) => JSON.stringify(record)).join("\n") + "\n";
+  const bytes = Buffer.byteLength(records.map((record) => JSON.stringify(record)).join("\n") + "\n");
   await fs.mkdir(memoryDir, { recursive: true });
+  let size = 0;
   try {
-    const state = await fs.stat(ledgerPath);
-    if (state.size + Buffer.byteLength(content) > MEMORY_LEDGER_MAX_BYTES) {
-      await fs.rename(ledgerPath, path.join(memoryDir, MEMORY_LEDGER_ROTATED_FILE)).catch(() => undefined);
-    }
-  } catch {
-    // No current generation yet.
+    size = (await fs.stat(ledgerPath)).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  await fs.appendFile(ledgerPath, content, { mode: 0o600 });
+  if (size > 0 && size + bytes > MEMORY_LEDGER_MAX_BYTES) {
+    try {
+      await rotate(memoryDir);
+    } catch (error) {
+      throw new MemoryLedgerRotationError(error);
+    }
+  }
+  await fs.appendFile(ledgerPath, records.map((record) => JSON.stringify(record)).join("\n") + "\n", { mode: 0o600 });
 }

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Durable entry ledger
-A successful mutation SHALL append one line per entry identity it added or removed to `<memoryDir>/.memory-ledger.jsonl`. Each line SHALL carry `v`, `at`, `op` (`ack` or `remove`), `target`, and a SHA-256 of the identity, and SHALL carry no entry text. The ledger SHALL rotate to `.memory-ledger.1.jsonl` at 2 MiB keeping one generation.
+A successful mutation SHALL append one line per entry identity it added or removed to `<memoryDir>/.memory-ledger.jsonl`. Each line SHALL carry `v`, `at`, `op` (`ack` or `remove`), `target`, and an HMAC-SHA-256 of the identity under a random 32-byte key in `<memoryDir>/.memory-ledger.key`, and SHALL carry no entry text. The ledger SHALL rotate to `.memory-ledger.1.jsonl` at 2 MiB keeping one generation.
 
 #### Scenario: Acknowledged add and deliberate removal are recorded
 - **WHEN** an add and then a removal succeed for a memory entry
@@ -19,6 +19,15 @@ A successful mutation SHALL append one line per entry identity it added or remov
 #### Scenario: Rotation bounds the file
 - **WHEN** appending would exceed 2 MiB
 - **THEN** the current generation becomes `.memory-ledger.1.jsonl`, the new line lands in a fresh file, and older history is dropped
+
+#### Scenario: Identity hash resists a word list
+- **WHEN** a short entry is recorded
+- **THEN** the line holds an HMAC under the directory's key, so the text cannot be recovered by hashing candidates
+- **AND** the key file is created with owner-only permissions and never contains entry text
+
+#### Scenario: Failed rotation skips the append
+- **WHEN** the rotation rename fails twice, for example because a held-open handle blocks it
+- **THEN** the record is not appended and the ledger does not grow past its bound
 
 ## MODIFIED Requirements
 

@@ -11,6 +11,7 @@ import {
   MEMORY_LEDGER_MAX_BYTES,
   MEMORY_LEDGER_ROTATED_FILE,
   appendMemoryLedger,
+  ensureMemoryLedgerKey,
   memoryLedgerRecord,
   readMemoryLedger,
 } from "../../src/store/entry-ledger.js";
@@ -88,15 +89,35 @@ describe("entry ledger", { concurrency: 1 }, () => {
 
   it("uses the final record for an identity, so a re-add clears a removal", async () => {
     const raw = "re-added later";
-    const id = memoryEntryId("memory", raw);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    const id = memoryEntryId(key, "memory", raw);
     await appendMemoryLedger(globalDir, [
-      memoryLedgerRecord("memory", "ack", raw, 1),
-      memoryLedgerRecord("memory", "remove", raw, 2),
-      memoryLedgerRecord("memory", "ack", raw, 3),
+      memoryLedgerRecord(key, "memory", "ack", raw, 1),
+      memoryLedgerRecord(key, "memory", "remove", raw, 2),
+      memoryLedgerRecord(key, "memory", "ack", raw, 3),
     ]);
     const state = await readMemoryLedger(globalDir);
     assert.equal(state.acknowledged.has(id), true);
     assert.equal(state.removed.has(id), false);
+  });
+
+  it("keys the ledger per directory and keeps the key out of the records", async () => {
+    const store = new MemoryStore(makeConfig());
+    await store.loadFromDisk();
+    await store.add("memory", "use pnpm");
+    const key = await fs.readFile(path.join(globalDir, ".memory-ledger.key"), "utf-8");
+    assert.match(key.trim(), /^[0-9a-f]{64}$/);
+    const raw = await fs.readFile(path.join(globalDir, MEMORY_LEDGER_FILE), "utf-8");
+    assert.equal(raw.includes("use pnpm"), false);
+    const state = await readMemoryLedger(globalDir);
+    assert.equal(state.key?.toString("hex"), key.trim());
+    assert.equal(state.acknowledged.has(memoryEntryId(state.key!, "memory", "use pnpm")), true);
+  });
+
+  it("reports no key when a directory never wrote a ledger", async () => {
+    const state = await readMemoryLedger(globalDir);
+    assert.equal(state.key, null);
+    assert.equal(state.acknowledged.size, 0);
   });
 
   it("records nothing for a failed mutation", async () => {
@@ -114,7 +135,8 @@ describe("entry ledger", { concurrency: 1 }, () => {
       filler.repeat(Math.ceil(MEMORY_LEDGER_MAX_BYTES / filler.length)),
       "utf-8",
     );
-    await appendMemoryLedger(globalDir, [memoryLedgerRecord("memory", "remove", `fresh-${randomUUID()}`)]);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "remove", `fresh-${randomUUID()}`)]);
 
     const rotated = await fs.stat(path.join(globalDir, MEMORY_LEDGER_ROTATED_FILE));
     const current = await fs.stat(path.join(globalDir, MEMORY_LEDGER_FILE));
@@ -124,12 +146,28 @@ describe("entry ledger", { concurrency: 1 }, () => {
 
   it("ignores malformed lines and stays readable", async () => {
     const raw = "survives";
+    const key = await ensureMemoryLedgerKey(globalDir);
     await fs.writeFile(
       path.join(globalDir, MEMORY_LEDGER_FILE),
-      `not json\n${JSON.stringify(memoryLedgerRecord("memory", "ack", raw))}\n{"v":9}\n`,
+      `not json\n${JSON.stringify(memoryLedgerRecord(key, "memory", "ack", raw))}\n{"v":9}\n`,
       "utf-8",
     );
     const state = await readMemoryLedger(globalDir);
-    assert.equal(state.acknowledged.has(memoryEntryId("memory", raw)), true);
+    assert.equal(state.acknowledged.has(memoryEntryId(key, "memory", raw)), true);
+  });
+
+  it("skips the append instead of growing past the cap when rotation fails", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    const filler = `${JSON.stringify({ v: 1, at: 1, op: "ack", target: "memory", id: "a".repeat(64) })}\n`;
+    const growing = filler.repeat(Math.ceil(MEMORY_LEDGER_MAX_BYTES / filler.length));
+    await fs.writeFile(path.join(globalDir, MEMORY_LEDGER_FILE), growing, "utf-8");
+    // A directory in the rotated slot makes both rename attempts fail.
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_ROTATED_FILE), { recursive: true });
+
+    await assert.rejects(
+      appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "remove", "fresh")]),
+      /rotation failed/,
+    );
+    assert.equal((await fs.stat(path.join(globalDir, MEMORY_LEDGER_FILE))).size, growing.length);
   });
 });

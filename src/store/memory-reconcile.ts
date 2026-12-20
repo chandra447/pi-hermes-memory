@@ -25,6 +25,7 @@ import {
   decodeMemoryEntry,
   memoryArtifactKind,
   memoryEntryId,
+  memoryEntryIdentity,
 } from "./memory-artifacts.ts";
 import { readMemoryLedger } from "./entry-ledger.ts";
 import { listMemoryStoreDirs } from "./recovery-maintenance.ts";
@@ -49,7 +50,6 @@ export interface ReconcileFailure {
 
 export interface ReconcileFinding {
   target: MemoryTarget;
-  id: string;
   preview: string;
   classification: ReconcileClassification;
   artifacts: string[];
@@ -101,15 +101,19 @@ async function readEntriesIfPresent(filePath: string, failures: ReconcileFailure
   }
 }
 
-async function collectArchiveIds(
+function memoryEntryMatchKey(target: MemoryTarget, raw: string): string {
+  return JSON.stringify([target, memoryEntryIdentity(raw)]);
+}
+
+async function collectArchiveIdentities(
   archivePaths: string[],
   failures: ReconcileFailure[],
 ): Promise<Set<string>> {
-  const ids = new Set<string>();
+  const identities = new Set<string>();
   const addEntries = (entries: string[]): void => {
     for (const entry of entries) {
       for (const target of Object.keys(TARGET_FILES) as MemoryTarget[]) {
-        ids.add(memoryEntryId(target, entry));
+        identities.add(memoryEntryMatchKey(target, entry));
       }
     }
   };
@@ -137,13 +141,13 @@ async function collectArchiveIds(
       failures.push({ path: archivePath, message: error instanceof Error ? error.message : String(error) });
     }
   }
-  return ids;
+  return identities;
 }
 
 async function reconcileStore(
   dir: string,
   label: string,
-  archiveIds: Set<string>,
+  archiveIdentities: Set<string>,
 ): Promise<ReconcileStoreReport> {
   const report: ReconcileStoreReport = { dir, label, liveEntries: 0, findings: [], failures: [] };
   const ledger = await readMemoryLedger(dir);
@@ -160,7 +164,7 @@ async function reconcileStore(
     const fileName = TARGET_FILES[target];
     const live = await readEntriesIfPresent(path.join(dir, fileName), report.failures);
     report.liveEntries += live.length;
-    const liveIds = new Set(live.map((entry) => memoryEntryId(target, entry)));
+    const liveIdentities = new Set(live.map((entry) => memoryEntryMatchKey(target, entry)));
     const findings = new Map<string, ReconcileFinding>();
 
     for (const name of names) {
@@ -181,24 +185,24 @@ async function reconcileStore(
         continue;
       }
       for (const entry of entries) {
-        const id = memoryEntryId(target, entry);
-        if (liveIds.has(id)) continue;
-        const existing = findings.get(id);
+        const identity = memoryEntryMatchKey(target, entry);
+        if (liveIdentities.has(identity)) continue;
+        const existing = findings.get(identity);
         if (existing) {
           if (!existing.artifacts.includes(name)) existing.artifacts.push(name);
           continue;
         }
-        findings.set(id, {
+        const id = ledger.key ? memoryEntryId(ledger.key, target, entry) : null;
+        findings.set(identity, {
           target,
-          id,
           preview: preview(entry),
-          classification: ledger.removed.has(id)
+          classification: id !== null && ledger.removed.has(id)
             ? "removed"
-            : ledger.acknowledged.has(id)
+            : id !== null && ledger.acknowledged.has(id)
               ? "unaccounted"
               : "unknown",
           artifacts: [name],
-          archives: archiveIds.has(id) ? ["archive"] : [],
+          archives: archiveIdentities.has(identity) ? ["archive"] : [],
         });
       }
     }
@@ -211,11 +215,11 @@ async function reconcileStore(
 export async function reconcileMemoryArtifacts(options: ReconcileOptions): Promise<ReconcileReport> {
   const archivePaths = [...new Set(options.archivePaths ?? [])];
   const archiveFailures: ReconcileFailure[] = [];
-  const archiveIds = await collectArchiveIds(archivePaths, archiveFailures);
+  const archiveIdentities = await collectArchiveIdentities(archivePaths, archiveFailures);
   const stores: ReconcileStoreReport[] = [];
   for (const dir of await listMemoryStoreDirs(options)) {
     const label = path.resolve(dir) === path.resolve(options.globalDir) ? "global" : path.basename(dir);
-    stores.push(await reconcileStore(dir, label, archiveIds));
+    stores.push(await reconcileStore(dir, label, archiveIdentities));
   }
 
   const totals: ReconcileTotals = {

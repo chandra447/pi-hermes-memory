@@ -16,6 +16,7 @@ description: Every pi-hermes-memory slash command, including interactive manager
 | `/memory-index-sessions` | Imports past Pi sessions into the SQLite search database |
 | `/memory-sync-markdown` | Backfills and reconciles Markdown memories with the SQLite search store |
 | `/memory-preview-context` | Previews the memory policy or legacy memory blocks appended to the system prompt |
+| `/memory-reconcile` | Reports entries that survive only in recovery snapshots, optionally searching archive paths |
 | `/memory-pin` | Pins, lists, removes, or clears standing instructions injected into every session |
 | `/learn-memory-tool` | Opens an interactive guide that teaches the memory system |
 
@@ -209,6 +210,43 @@ Details:
 - Non-session files are skipped silently during processing and counted separately.
 
 See [Sessions](./sessions.mdx) for automatic backfill, exclusions, and retention behavior.
+
+## `/memory-reconcile`
+
+Reports entries that exist only in recovery snapshots, and why: the entry ledger records what the tool acknowledged and what it deliberately removed, so a snapshot-only entry is classified rather than guessed.
+
+```text
+🧭 Memory Reconcile — snapshots vs live stores
+
+📊 Totals:
+├─ Stores scanned: 2
+├─ Snapshot-only entries: 3
+├─ Removed deliberately (recorded): 1
+├─ Unaccounted (acknowledged, no recorded removal): 1
+├─ Unknown provenance: 1
+└─ Recoverable from an archive: 1
+
+⚠️ Unaccounted entries (1) — a manual edit looks the same as a loss:
+└─ [global/memory] project uses pnpm not npm — .MEMORY.md.recovery-… (also in an archive)
+
+💡 Read-only report. Nothing was re-imported; restore an entry you know was lost with the memory tool.
+```
+
+The command is read-only. It never writes to a memory file, a snapshot, or the ledger.
+
+Pass archive files or directories as arguments to check whether an entry is still recoverable elsewhere:
+
+```text
+/memory-reconcile ~/backups/memory-2026-11.md ~/backups/memory-2026-10
+```
+
+Quotes keep a path with spaces together. A directory is scanned one level deep; a copied memory directory works because its snapshots are picked up as hidden siblings.
+
+### What each class means
+
+- **Removed deliberately**: the tool recorded a removal, so the snapshot is reconciled history. Retention no longer prefers it.
+- **Unaccounted**: the tool acknowledged the entry and recorded no removal. A manual edit that deletes an entry looks the same, which is why the label says "no recorded removal".
+- **Unknown provenance**: no ledger record, which is every entry saved before the ledger existed or by an editor outside the tool.
 
 ## `/memory-sync-markdown`
 

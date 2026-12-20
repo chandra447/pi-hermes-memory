@@ -52,6 +52,7 @@ import {
 import {
   MEMORY_LEDGER_FILE,
   appendMemoryLedger,
+  ensureMemoryLedgerKey,
   memoryLedgerRecord,
   readMemoryLedger,
   type MemoryLedgerRecord,
@@ -1392,7 +1393,7 @@ export class MemoryStore {
       try {
         this.ledgerState = await readMemoryLedger(this.memoryDir);
       } catch {
-        this.ledgerState = { acknowledged: new Set(), removed: new Set() };
+        this.ledgerState = { acknowledged: new Set(), removed: new Set(), key: null };
       }
       this.ledgerStampValue = stamp;
     }
@@ -1416,21 +1417,17 @@ export class MemoryStore {
     target: "memory" | "user" | "failure",
     check: PublicationCheck,
   ): Promise<void> {
-    const beforeIds = new Set(check.before.map((entry) => memoryEntryId(target, entry)));
-    const afterIds = new Set(check.after.map((entry) => memoryEntryId(target, entry)));
-    const records: MemoryLedgerRecord[] = [];
-    for (const entry of check.after) {
-      if (!beforeIds.has(memoryEntryId(target, entry))) {
-        records.push(memoryLedgerRecord(target, "ack", entry));
-      }
-    }
-    for (const entry of check.before) {
-      if (!afterIds.has(memoryEntryId(target, entry))) {
-        records.push(memoryLedgerRecord(target, "remove", entry));
-      }
-    }
-    if (records.length === 0) return;
+    const beforeIdentities = new Set(check.before.map((entry) => this.entryIdentity(entry)));
+    const afterIdentities = new Set(check.after.map((entry) => this.entryIdentity(entry)));
+    const added = check.after.filter((entry) => !beforeIdentities.has(this.entryIdentity(entry)));
+    const removed = check.before.filter((entry) => !afterIdentities.has(this.entryIdentity(entry)));
+    if (added.length === 0 && removed.length === 0) return;
     try {
+      const key = await ensureMemoryLedgerKey(this.memoryDir);
+      const records: MemoryLedgerRecord[] = [
+        ...added.map((entry) => memoryLedgerRecord(key, target, "ack", entry)),
+        ...removed.map((entry) => memoryLedgerRecord(key, target, "remove", entry)),
+      ];
       await appendMemoryLedger(this.memoryDir, records);
       // The stamp belongs to this read: re-statting here would cover a concurrent
       // append the reload never saw and leave the cache stale until the next change.
@@ -1450,9 +1447,10 @@ export class MemoryStore {
     }
   }
 
-  /** Identities this store recorded as deliberately removed. */
-  private async removedEntryIds(): Promise<Set<string>> {
-    return (await this.loadLedgerState()).removed;
+  /** Ledger view for retention: the removed ids and the key that produced them. */
+  private async ledgerRemovals(): Promise<{ removed: Set<string>; key: Buffer | null }> {
+    const state = await this.loadLedgerState();
+    return { removed: state.removed, key: state.key };
   }
 
   private publishedChangesSurvive(before: string[], after: string[], current: string[]): boolean {
@@ -1839,8 +1837,8 @@ export class MemoryStore {
   private async artifactHasAbsentEntry(
     artifactPath: string,
     target: "memory" | "user" | "failure",
-    liveIds: Set<string>,
-    removedIds: () => Promise<Set<string>>,
+    liveKeys: Set<string>,
+    ledgerRemovals: () => Promise<{ removed: Set<string>; key: Buffer | null }>,
     strict = false,
   ): Promise<boolean> {
     try {
@@ -1848,12 +1846,11 @@ export class MemoryStore {
       if (!state.isFile() || state.size > RECOVERY_MAX_BYTES) return false;
       const raw = await fs.readFile(artifactPath, "utf-8");
       const entries = this.decodeArtifactEntries(raw);
-      if (entries.every((entry) => liveIds.has(memoryEntryId(target, entry)))) return false;
-      const removals = await removedIds();
-      return entries.some((entry) => {
-        const id = memoryEntryId(target, entry);
-        return !liveIds.has(id) && !removals.has(id);
-      });
+      const absent = entries.filter((entry) => !liveKeys.has(this.entryIdentity(entry)));
+      if (absent.length === 0) return false;
+      const { removed, key } = await ledgerRemovals();
+      if (!key) return true;
+      return absent.some((entry) => !removed.has(memoryEntryId(key, target, entry)));
     } catch (error) {
       if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return false;
@@ -1871,18 +1868,18 @@ export class MemoryStore {
   private async pruneArtifactCandidates(
     candidates: Array<{ path: string; state: { mtimeMs: number; size: number } }>,
     target: "memory" | "user" | "failure",
-    liveIds: Set<string>,
+    liveKeys: Set<string>,
     limits: { maxCount: number; maxBytes: number; ageCutoffMs: number },
     strict = false,
   ): Promise<RecoveryPruneCounts> {
     const counts: RecoveryPruneCounts = { absentEntryArtifactsRetained: 0, absentEntryArtifactsDropped: 0 };
     // The ledger is read only when a candidate reaches a keep-or-unlink decision.
-    const removedIds = () => this.removedEntryIds();
+    const ledgerRemovals = () => this.ledgerRemovals();
     const absenceCache = new Map<string, Promise<boolean>>();
     const isAbsent = (item: { path: string }): Promise<boolean> => {
       let pending = absenceCache.get(item.path);
       if (!pending) {
-        pending = this.artifactHasAbsentEntry(item.path, target, liveIds, removedIds, strict);
+        pending = this.artifactHasAbsentEntry(item.path, target, liveKeys, ledgerRemovals, strict);
         absenceCache.set(item.path, pending);
       }
       return pending;
@@ -1984,7 +1981,7 @@ export class MemoryStore {
       }
 
       const ledgerTarget = this.ledgerTargetFor(filePath);
-      const liveKeys = new Set((liveEntries ?? []).map((entry) => memoryEntryId(ledgerTarget, entry)));
+      const liveKeys = new Set((liveEntries ?? []).map((entry) => this.entryIdentity(entry)));
       const retiredNames = (await fs.readdir(directory)).filter((name) => retiredPattern.test(name));
       const retired = await Promise.all(retiredNames.map(async (name) => {
         const retiredPath = path.join(directory, name);

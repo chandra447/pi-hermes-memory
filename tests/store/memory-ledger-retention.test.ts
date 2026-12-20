@@ -7,7 +7,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 
 import { MemoryStore } from "../../src/store/memory-store.js";
 import { runRecoveryMaintenance } from "../../src/store/recovery-maintenance.js";
-import { appendMemoryLedger, memoryLedgerRecord } from "../../src/store/entry-ledger.js";
+import { appendMemoryLedger, ensureMemoryLedgerKey, memoryLedgerRecord } from "../../src/store/entry-ledger.js";
 import {
   DEFAULT_MEMORY_CHAR_LIMIT,
   DEFAULT_USER_CHAR_LIMIT,
@@ -74,7 +74,8 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
 
   it("prunes an artifact whose only absent entry was deliberately removed", async () => {
     const removed = "deliberately removed";
-    await appendMemoryLedger(globalDir, [memoryLedgerRecord("memory", "remove", removed)]);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "remove", removed)]);
     const artifact = retiredPath(1000);
     await writeArtifact(artifact, removed, 60_000);
 
@@ -88,7 +89,8 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
 
   it("still prefers an artifact holding an acknowledged entry the ledger never removed", async () => {
     const lost = "acknowledged and lost";
-    await appendMemoryLedger(globalDir, [memoryLedgerRecord("memory", "ack", lost)]);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", lost)]);
     const artifact = retiredPath(1000);
     await writeArtifact(artifact, lost, 60_000);
 
@@ -120,7 +122,8 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
       await writeArtifact(retiredPath(index, USER_FILE), "present user entry", (index + 2) * 1000);
     }
     const removed = "user entry deleted on purpose";
-    await appendMemoryLedger(globalDir, [memoryLedgerRecord("user", "remove", removed)]);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "user", "remove", removed)]);
     const artifact = retiredPath(1000, USER_FILE);
     await writeArtifact(artifact, removed, 60_000);
 
@@ -143,7 +146,8 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
 
     // A second session re-adds the entry. This store's cached ledger still says
     // "removed", so the sweep has to notice the file changed.
-    await appendMemoryLedger(globalDir, [memoryLedgerRecord("memory", "ack", raw, Date.now() + 1000)]);
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", raw, Date.now() + 1000)]);
     const result = await store.maintainRecoveryFiles();
 
     assert.equal(result.absentEntryArtifactsRetained, 1);
@@ -152,9 +156,10 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
 
   it("keeps an entry that was re-added after its removal", async () => {
     const raw = "re-added entry";
+    const key = await ensureMemoryLedgerKey(globalDir);
     await appendMemoryLedger(globalDir, [
-      memoryLedgerRecord("memory", "remove", raw, 1),
-      memoryLedgerRecord("memory", "ack", raw, 2),
+      memoryLedgerRecord(key, "memory", "remove", raw, 1),
+      memoryLedgerRecord(key, "memory", "ack", raw, 2),
     ]);
     const artifact = retiredPath(1000);
     await writeArtifact(artifact, raw, 60_000);
