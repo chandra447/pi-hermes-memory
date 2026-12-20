@@ -14,8 +14,11 @@ import {
   buildMemoryTargetRoutingGuidance,
   COMBINED_REVIEW_PROMPT,
   DIRECT_REVIEW_SYSTEM_PROMPT,
+  ENTRY_DELIMITER,
 } from "../constants.ts";
 import { MemoryStore } from "../store/memory-store.ts";
+import { scanContent } from "../store/content-scanner.ts";
+import { fenceMemoryContext } from "../prompt-context.ts";
 import { DatabaseManager } from "../store/db.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
@@ -51,6 +54,28 @@ export interface ReviewPromptInput {
   currentMemory: string;
   currentUser: string;
   currentProject: string | null;
+  currentFailures?: string;
+}
+
+const REVIEW_FAILURE_MAX_CHARS = 2_000;
+
+function formatExistingFailures(entries: string[]): string {
+  const selected: string[] = [];
+  let remaining = REVIEW_FAILURE_MAX_CHARS;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (!entry || scanContent(entry)) continue;
+    const length = entry.length + (selected.length > 0 ? ENTRY_DELIMITER.length : 0);
+    if (length > remaining) continue;
+    selected.push(entry);
+    remaining -= length;
+  }
+  return selected.join(ENTRY_DELIMITER);
+}
+
+function appendFailureMemory(sections: string[], failures: string | undefined): void {
+  if (!failures || scanContent(failures)) return;
+  sections.push("", "--- Existing Failure Memories ---", fenceMemoryContext(failures));
 }
 
 export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
@@ -74,6 +99,7 @@ export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
     );
   }
 
+  appendFailureMemory(reviewPrompt, input.currentFailures);
   reviewPrompt.push(
     "",
     "--- Conversation to Review ---",
@@ -100,6 +126,7 @@ export function buildDirectReviewUserPrompt(input: ReviewPromptInput): string {
     );
   }
 
+  appendFailureMemory(sections, input.currentFailures);
   sections.push(
     "",
     "--- Conversation to Review ---",
@@ -204,11 +231,24 @@ export function setupBackgroundReview(
     const parts = applyRecentMessageLimit(allParts, config.reviewRecentMessages);
     const activeProjectStore = resolveProjectStore(projectStore);
     const activeProjectName = resolveProjectName(projectName);
+    // Read failures from disk without touching cached entries or the frozen
+    // snapshot so failures written by another session or subprocess appear in
+    // the review prompt. Fall back to cached entries if the read fails.
+    const diskFailures = yield* Effect.result(
+      Effect.tryPromise({
+        try: () => store.readFailureEntriesForProject(activeProjectName),
+        catch: error => error,
+      }),
+    );
+    const failureEntries = Result.isFailure(diskFailures)
+      ? store.getFailureEntriesForProject(activeProjectName)
+      : diskFailures.success;
     const promptInput: ReviewPromptInput = {
       parts,
       currentMemory: store.getMemoryEntries().join("\n§\n"),
       currentUser: store.getUserEntries().join("\n§\n"),
       currentProject: activeProjectStore ? activeProjectStore.getMemoryEntries().join("\n§\n") : null,
+      currentFailures: formatExistingFailures(failureEntries),
     };
     const subprocessPrompt = buildSubprocessReviewPrompt(promptInput);
     const directPrompt = buildDirectReviewUserPrompt(promptInput);

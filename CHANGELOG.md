@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Configurable background-review timeout** (#320 by @kerfern): new `reviewCompletionTimeoutMs` setting (default `120000` ms, accepted integers `1000`–`600000`) bounds one background-review completion on both the in-process direct transport and the `pi -p` subprocess fallback. Out-of-range integers clamp to the nearest bound with one startup warning; non-integer or non-numeric values fall back to `120000` ms with one warning. The timeout still bounds one completion per transport rather than the whole review.
 
+### Fixed
+- Background review prompts now include existing failure memories for the active project and globally, bounded to 2,000 characters of whole most-recent entries, content-scanned and context-fenced (#354, based on #321 by @Yang-on-main).
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

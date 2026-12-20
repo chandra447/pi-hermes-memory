@@ -762,6 +762,43 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.equal(count, 1);
     });
 
+    it("reads only global failures and failures from the selected project", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.addFailure(`${TEST_MARKER} global lesson`, { category: "failure" });
+      await store.addFailure(`${TEST_MARKER} project A lesson`, { category: "failure", project: "project-a" });
+      await store.addFailure(`${TEST_MARKER} project B lesson`, { category: "failure", project: "project-b" });
+
+      const selected = store.getFailureEntriesForProject("project-a").join("\n");
+      assert.match(selected, /global lesson/);
+      assert.match(selected, /project A lesson/);
+      assert.doesNotMatch(selected, /project B lesson/);
+      assert.equal(store.getFailureEntriesForProject(null).length, 1);
+      assert.equal(store.getAllFailureEntries().length, 3);
+
+      const fromDisk = (await store.readFailureEntriesForProject("project-a")).join("\n");
+      assert.match(fromDisk, /global lesson/);
+      assert.match(fromDisk, /project A lesson/);
+      assert.doesNotMatch(fromDisk, /project B lesson/);
+    });
+
+    it("reads failure entries from disk without changing the frozen snapshot", async () => {
+      await writeRaw(memoryPath, `${TEST_MARKER} frozen memory`);
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const snapshot = store.formatForSystemPrompt();
+
+      const writer = new MemoryStore(makeConfig());
+      await writer.loadFromDisk();
+      await writer.add("memory", `${TEST_MARKER} writer memory`);
+      await writer.addFailure(`${TEST_MARKER} writer failure`, { category: "failure" });
+
+      const entries = await store.readFailureEntriesForProject(null);
+
+      assert.ok(entries.some((entry) => entry.includes("writer failure")));
+      assert.equal(store.formatForSystemPrompt(), snapshot);
+    });
+
     it("keeps identical failure text in global and distinct project scopes", async () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
