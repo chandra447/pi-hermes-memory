@@ -1432,6 +1432,8 @@ export class MemoryStore {
     if (records.length === 0) return;
     try {
       await appendMemoryLedger(this.memoryDir, records);
+      // The stamp belongs to this read: re-statting here would cover a concurrent
+      // append the reload never saw and leave the cache stale until the next change.
       const state = await this.loadLedgerState();
       for (const record of records) {
         if (record.op === "remove") {
@@ -1442,7 +1444,6 @@ export class MemoryStore {
           state.acknowledged.add(record.id);
         }
       }
-      this.ledgerStampValue = await this.ledgerStamp();
     } catch {
       this.ledgerState = null;
       this.ledgerStampValue = undefined;
