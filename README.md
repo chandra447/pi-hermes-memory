@@ -1,8 +1,8 @@
 <div align="center">
 
-![Pi Hermes Memory](docs/images/pi_memory.png)
+<img src="docs/images/logo.svg" alt="Pi Hermes Memory" width="96" height="96">
 
-# 🧠 Pi Hermes Memory
+# Pi Hermes Memory
 
 **Persistent memory, session search and reusable skills for the Pi coding agent**
 
