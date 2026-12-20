@@ -1,0 +1,80 @@
+---
+import '../app.css';
+import '../home.css';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const sections = [
+  ['01', 'Save a fact', 'Choose what belongs in your profile, a single project or global memory.', 'memory'],
+  ['02', 'Find a decision', 'Search past sessions for the reasoning behind an implementation.', 'sessions'],
+  ['03', 'Reuse a procedure', 'Turn a successful workflow into a skill you can inspect and edit.', 'skills'],
+];
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Pi Hermes Memory · Persistent memory for Pi</title>
+  <meta name="description" content="Give your Pi coding agent searchable memory, session history and reusable skills. Try the interactive example, then install the extension."/>
+  <link rel="icon" href={`${base}/mark.svg`}/>
+  <script is:inline>
+    if ((localStorage.getItem('theme') ?? 'system') === 'dark' || (['system',null].includes(localStorage.getItem('theme')) && matchMedia('(prefers-color-scheme: dark)').matches)) document.documentElement.classList.add('dark');
+  </script>
+</head>
+<body class="landing">
+  <header><a class="brand" href={`${base}/`}><img src={`${base}/mark.svg`} width="36" height="36" alt=""/>Pi Hermes Memory</a>
+    <nav><a href={`${base}/getting-started/`}>Docs</a><a href={`${base}/architecture/`}>How it works</a><a href="https://github.com/chandra447/pi-hermes-memory">GitHub ↗</a>
+      <button id="theme" aria-label="Toggle dark mode"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></svg></button>
+    </nav>
+  </header>
+  <main>
+    <section class="intro">
+      <div class="pitch">
+        <p class="eyebrow"><span></span> A memory extension for Pi</p>
+        <h1>New session.<br/><em>Same context.</em></h1>
+        <p class="lead">Keep project decisions, preferences and hard-won fixes in local files. Your Pi coding agent can search them when you need them again.</p>
+        <div class="install"><code>pi install npm:pi-hermes-memory</code><button id="copy" aria-label="Copy install command"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h1"/></svg></button><span id="copied" role="status"></span></div>
+        <div class="actions"><a class="primary" href={`${base}/getting-started/`}>Get started <span>→</span></a><a href={`${base}/storage/`}>What stays local?</a></div>
+      </div>
+      <section class="demo" aria-label="Interactive memory example">
+        <div class="demo-top"><span>Memory lab</span><span id="counter">01 / 03</span></div>
+        <div class="desk" aria-hidden="true">
+          <svg class="trail" viewBox="0 0 440 170" fill="none"><path d="M38 104C-66 12 163-17 237 91S509 114 394 51" stroke="#72cba5" stroke-width="2" stroke-dasharray="4 7"/><g stroke="#ffbf6b" stroke-width="3"><path d="M47 25v24M35 37h24M384 116v32M368 132h32"/></g></svg>
+          <div class="sheet back"></div><div class="sheet middle"></div>
+          <div class="sheet front"><span id="file">SESSION 01</span><strong id="fact">Run tests with pnpm.</strong><div class="rule"></div><div class="rule short"></div></div>
+        </div>
+        <div class="lab-content" aria-live="polite"><p id="tool">01 · Remember</p><h2 id="caption">“Remember that we use pnpm for tests.”</h2></div>
+        <div class="controls"><button id="next">Save fact →</button><button id="reset" aria-label="Restart example">↺ Reset</button></div>
+      </section>
+    </section>
+    <section class="explore"><p class="eyebrow">In practice</p><h2>What should Pi remember?</h2>
+      <div class="routes">{sections.map(([n,title,body,slug]) => <a href={`${base}/${slug}/`}><span>{n} ↗</span><h3>{title}</h3><p>{body}</p></a>)}</div>
+    </section>
+    <section class="inside"><div><p class="eyebrow">Under the hood</p><h2>Follow a write from prompt to disk.</h2><p>Markdown holds the entries you can edit. SQLite makes them searchable. See how a write is checked, what can fail and where the extension retries.</p><a href={`${base}/architecture/`}>Step through the architecture →</a></div>
+      <div class="links"><a href={`${base}/learning/`}>Background review <span>↗</span></a><a href={`${base}/performance/`}>Benchmarks & reliability <span>↗</span></a><a href={`${base}/configuration/`}>Configuration <span>↗</span></a><a href={`${base}/contributing/`}>Contributor walkthrough <span>↗</span></a></div>
+    </section>
+  </main>
+  <footer>Pi Hermes Memory <a href="https://github.com/chandra447/pi-hermes-memory/blob/main/LICENSE">MIT License</a></footer>
+  <script>
+    const el = (id: string) => document.getElementById(id)!;
+    el('theme').onclick = () => localStorage.setItem('theme',document.documentElement.classList.toggle('dark') ? 'dark' : 'light');
+    el('copy').onclick = async () => {
+      try { await navigator.clipboard.writeText(document.querySelector('.install code')!.textContent!); el('copied').textContent = 'Copied'; }
+      catch { el('copied').textContent = 'Select the command to copy it'; }
+      setTimeout(() => el('copied').textContent = '', 2200);
+    };
+    const steps = [
+      ['SESSION 01','Run tests with pnpm.','01 · Remember','“Remember that we use pnpm for tests.”','Save fact →'],
+      ['MEMORY.md','Use pnpm for tests.','02 · memory_add','Pi checks the write. The fact is now in project memory.','Start new session →'],
+      ['SESSION 02','No chat history','03 · Recall','“What command should I use to run the tests?”','Search memory →'],
+      ['MEMORY.md · 1 MATCH','Use pnpm for tests.','03 · memory_search','“Run pnpm test. That’s the convention you saved for this project.”','Try again ↺'],
+    ];
+    let index = 0;
+    function render(i: number) {
+      index = i;
+      ['file','fact','tool','caption','next'].forEach((id,k)=> el(id).textContent = steps[i][k]);
+      el('counter').textContent = `0${Math.min(i+1,3)} / 03`;
+      document.querySelector('.desk')!.setAttribute('data-stage',String(i));
+    }
+    el('next').onclick = () => render((index+1)%steps.length);
+    el('reset').onclick = () => render(0);
+  </script>
+</body></html>

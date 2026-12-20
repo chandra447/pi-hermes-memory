@@ -1,0 +1,8 @@
+{
+  "pages": [
+    "---Start here---", "getting-started", "architecture",
+    "---Using memory---", "memory", "sessions", "skills", "learning",
+    "---Reference---", "commands", "configuration", "storage",
+    "---Engineering---", "performance", "contributing"
+  ]
+}

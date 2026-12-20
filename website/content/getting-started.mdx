@@ -1,0 +1,113 @@
+---
+title: Getting started
+description: Install Pi Hermes Memory, run a first-session test drive, upgrade it, and check the Pi, DeepSeek Harness, and SQLite requirements.
+---
+
+## Requirements
+
+Pi Hermes Memory is a [Pi](https://github.com/earendil-works/pi) extension. You need Pi to install and use it normally. [Effect for TypeScript](https://effect.website/) ships with the extension, so you do not install or configure it separately.
+
+### SQLite runtime
+
+The SQLite store uses the runtime's built-in `node:sqlite` module. There is no native addon to install or rebuild, so the extension works with `npm install --ignore-scripts`, with Homebrew Node, and under Bun.
+
+- Requires Node 22.19 or newer.
+- Tested on Bun 1.4.5.
+- Node 22 marks `node:sqlite` as experimental; the extension hides that one warning.
+
+### DeepSeek Harness
+
+You can use persistent memory in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) through [pi2dsh](https://github.com/weijiafu14/pi2dsh). Install the plugin and start the web profile:
+
+```bash
+dsh plugin --profile web add -w pi2dsh pi-hermes-memory
+dsh web
+```
+
+If pnpm requests build approval, approve `esbuild` when it is listed, then restart `dsh web`:
+
+```bash
+dsh plugin --profile web approve-builds
+```
+
+For the headless CLI, install into `--profile headless` instead of `web`. The package manages its own memory files and SQLite store under `$DSH_HOME/pi2dsh/agent/`, using the default DSH home when `DSH_HOME` is unset.
+
+## Install
+
+Install from npm:
+
+```bash
+pi install npm:pi-hermes-memory
+```
+
+Or install from GitHub:
+
+```bash
+pi install git:github.com/chandra447/pi-hermes-memory
+```
+
+Or test a local checkout without installing it:
+
+```bash
+pi -e /path/to/pi-hermes-memory/src/index.ts
+```
+
+## First-session test drive
+
+Start or open a Pi session after installing the extension.
+
+1. Index your past Pi sessions once, so `session_search` can find earlier conversations:
+
+   ```text
+   /memory-index-sessions
+   ```
+
+   The extension also indexes sessions as they close.
+
+2. Optionally backfill older Markdown memories into the SQLite search store:
+
+   ```text
+   /memory-sync-markdown
+   ```
+
+3. Optionally answer a few onboarding questions to pre-fill your user profile:
+
+   ```text
+   /memory-interview
+   ```
+
+4. Ask the extension to remember a fact:
+
+   > Use memory_add to remember that my project codename is ZEPHYR-7741.
+
+5. Start a **new session** and ask it to recall the fact:
+
+   > Use memory_search to recall my project codename.
+
+To change or delete a saved fact, ask the agent to use `memory_replace` or `memory_remove`. The memory files are plain Markdown under `~/.pi/agent/pi-hermes-memory/`, so you can read and edit them directly. See [Memory](./memory.mdx) for the storage layout and write tools, and [Commands](./commands.mdx) for the full command list.
+
+Use `/memory-preview-context` to inspect exactly what the extension appends to the system prompt. By default the prompt receives a `<memory-policy>` that tells the agent when to call `memory_search`; full memories are not injected on every turn. See [Configuration](./configuration.mdx) to change the policy style or restore legacy injection.
+
+To learn the memory tools interactively:
+
+```text
+/learn-memory-tool
+```
+
+## Upgrades
+
+Update the extension with Pi's package commands:
+
+```bash
+pi update npm:pi-hermes-memory
+```
+
+To update all installed Pi packages instead, run `pi update --extensions`. A git package pinned to a tag or commit is skipped by bulk updates; reinstall it with the new ref using `pi install git:github.com/chandra447/pi-hermes-memory@<ref>`.
+
+Upgrades keep your Markdown memory files and SQLite database. If you are upgrading from a version that stored project memory directly at `~/.pi/agent/<project>/MEMORY.md`, the extension copies or merges those entries into `~/.pi/agent/projects-memory/<project>/MEMORY.md` on startup. The old folders stay in place as a backup. See [Storage](./storage.mdx) for the current file layout.
+
+## Development installs
+
+Installing from npm gives you the runtime package for Pi. To run type checks, tests, or the docs site, use a full git checkout instead. The published package intentionally omits `tests/`, TypeScript, and `tsconfig.json`. The [contributing guide](./contributing.mdx) covers the contributor setup and checks.
+
+The current installation and requirements details live in the [README](https://github.com/chandra447/pi-hermes-memory/blob/main/README.md).
