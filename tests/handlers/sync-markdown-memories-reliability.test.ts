@@ -12,6 +12,7 @@ import {
 } from "../../src/handlers/sync-markdown-memories.js";
 import { ENTRY_DELIMITER } from "../../src/constants.js";
 import { AtomicLockCoordinator } from "../../src/store/atomic-lock-coordinator.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe("markdown sync reliability", () => {
   let tmpDir: string;
@@ -34,7 +35,7 @@ describe("markdown sync reliability", () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   function blockMemoryWrites(shouldFail: () => boolean) {

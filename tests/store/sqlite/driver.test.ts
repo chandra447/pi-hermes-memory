@@ -9,6 +9,7 @@ import { bunSqliteDriver } from '../../../src/store/sqlite/bun-driver.js';
 import { openSqliteDatabase } from '../../../src/store/sqlite/index.js';
 import { nodeSqliteDriver } from '../../../src/store/sqlite/node-driver.js';
 import type { SqliteDriver } from '../../../src/store/sqlite/types.js';
+import { rmTestDirSync } from '../../helpers/cleanup.js';
 
 const drivers: SqliteDriver[] = [];
 if (isBuiltin('node:sqlite')) drivers.push(nodeSqliteDriver);
@@ -41,7 +42,7 @@ for (const driver of drivers) {
     });
 
     afterEach(() => {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      rmTestDirSync(tmpDir);
     });
 
     it('returns plain-object rows, run() results and undefined for a missing row', () => {
@@ -287,7 +288,13 @@ for (const driver of drivers) {
           db.close();
         }
       } finally {
-        holder.kill();
+        if (holder.exitCode === null && holder.signalCode === null) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          holder.once('close', resolve);
+          holder.once('error', resolve);
+          holder.kill();
+          await promise;
+        }
       }
     });
   });

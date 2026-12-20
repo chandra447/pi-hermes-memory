@@ -20,6 +20,7 @@ describe("session project memory rebinding", () => {
     const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-project-rebind-target-"));
     const previousAgentRoot = process.env.PI_CODING_AGENT_DIR;
     const previousCwd = process.cwd();
+    let shutdown: (() => Promise<void>) | undefined;
     try {
       await fs.writeFile(
         path.join(agentRoot, "hermes-memory-config.json"),
@@ -73,8 +74,14 @@ describe("session project memory rebinding", () => {
 
       const sessionCtx = {
         cwd: targetDir,
-        sessionManager: { getBranch: () => [] },
+        sessionManager: { getBranch: () => [], getSessionFile: () => undefined },
         ui: { notify() {} },
+      };
+
+      shutdown = async () => {
+        for (const handler of mockPi.handlers.session_shutdown ?? []) {
+          await handler({ reason: "quit" }, sessionCtx);
+        }
       };
 
       // Pi lifecycle: session_start, then resources_discover, then tool execute.
@@ -99,12 +106,16 @@ describe("session project memory rebinding", () => {
       assert.match(sessionMemory, /session-cwd write/);
       assert.doesNotMatch(launchMemory, /session-cwd write/);
     } finally {
-      process.chdir(previousCwd);
-      if (previousAgentRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentRoot;
-      await rmTestDir(agentRoot);
-      await rmTestDir(launchDir);
-      await rmTestDir(targetDir);
+      try {
+        await shutdown?.();
+      } finally {
+        process.chdir(previousCwd);
+        if (previousAgentRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = previousAgentRoot;
+        await rmTestDir(agentRoot);
+        await rmTestDir(launchDir);
+        await rmTestDir(targetDir);
+      }
     }
   });
 });

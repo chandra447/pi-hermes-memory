@@ -8,6 +8,7 @@ import { openSqliteDatabase } from '#sqlite';
 import type { SqliteDatabase } from '#sqlite';
 import { DatabaseManager, DATABASE_CLOSED_MESSAGE, isDatabaseClosedError, SQLITE_BUSY_TIMEOUT_MS, SQLITE_WAL_AUTOCHECKPOINT_PAGES } from '../../src/store/db.js';
 import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.js';
+import { canonicalStoragePathSync } from '../../src/store/canonical-storage-path.js';
 import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe('DatabaseManager', () => {
@@ -527,7 +528,7 @@ describe('DatabaseManager', () => {
     it('waits for a recovery owner and reuses the healthy database it leaves behind', () => {
       dbManager.getDb();
       dbManager.close();
-      const canonicalDbPath = fs.realpathSync(path.join(tmpDir, 'sessions.db'));
+      const canonicalDbPath = canonicalStoragePathSync(path.join(tmpDir, 'sessions.db'));
       const lockDbPath = path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite');
       const lockKey = `recovery:${canonicalDbPath}`;
       const coordinator = new AtomicLockCoordinator(lockDbPath);
@@ -558,7 +559,7 @@ describe('DatabaseManager', () => {
     it('takes over a stale recovery lock', () => {
       dbManager.close();
       fs.writeFileSync(path.join(tmpDir, 'sessions.db'), 'not a sqlite database');
-      const canonicalDbPath = fs.realpathSync(path.join(tmpDir, 'sessions.db'));
+      const canonicalDbPath = canonicalStoragePathSync(path.join(tmpDir, 'sessions.db'));
       const lockDbPath = path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite');
       const coordinator = new AtomicLockCoordinator(lockDbPath);
       coordinator.tryAcquire('schema-init', { staleMs: 50 })!.release();
@@ -589,7 +590,7 @@ describe('DatabaseManager', () => {
       prototype.moveDatabaseFilesToBackup = function (this: DatabaseManager, backupBase: string) {
         moveCalls++;
         if (moveCalls === 1) {
-          const canonicalDbPath = fs.realpathSync(path.join(tmpDir, 'sessions.db'));
+          const canonicalDbPath = canonicalStoragePathSync(path.join(tmpDir, 'sessions.db'));
           const lockDbPath = path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite');
           const lockKey = `recovery:${canonicalDbPath}`;
           const lockDb = openSqliteDatabase(lockDbPath);
@@ -625,7 +626,7 @@ describe('DatabaseManager', () => {
       fs.symlinkSync(realDir, aliasDir, 'dir');
       fs.writeFileSync(path.join(realDir, 'sessions.db'), 'not a sqlite database');
 
-      const canonicalDbPath = fs.realpathSync(path.join(realDir, 'sessions.db'));
+      const canonicalDbPath = canonicalStoragePathSync(path.join(realDir, 'sessions.db'));
       const coordinator = new AtomicLockCoordinator(path.join(path.dirname(canonicalDbPath), '.pi-hermes-locks.sqlite'));
       const lease = coordinator.tryAcquire(`recovery:${canonicalDbPath}`, { staleMs: 60_000 });
       assert.ok(lease);
