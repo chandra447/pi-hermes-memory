@@ -15,6 +15,8 @@ function fixture() {
   const store = {
     getMemoryEntries() { assert.ok(ready); return ["existing fact"]; },
     getUserEntries() { assert.ok(ready); return []; },
+    getFailureEntriesForProject() { assert.ok(ready); return []; },
+    async readFailureEntriesForProject() { assert.ok(ready); return []; },
     async addFailure() { assert.ok(ready); return { success: true }; },
   } as any;
   const ctx = {
