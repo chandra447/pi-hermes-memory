@@ -85,6 +85,26 @@ describe("verified memory publication", { concurrency: 1 }, () => {
     assert.deepEqual(store.getMemoryEntries(), ["new note", "external note"]);
   });
 
+  it("retries a removal restored by an editor without losing the editor's unrelated entry", async () => {
+    const store = new MemoryStore(makeConfig());
+    await store.loadFromDisk();
+    await store.add("memory", "keep this");
+    await store.add("memory", "remove this");
+    const before = await fs.readFile(memoryPath, "utf8");
+    const publish = store["saveToDisk"].bind(store);
+    let attempts = 0;
+    store["saveToDisk"] = async target => {
+      await publish(target);
+      if (++attempts === 1) await fs.writeFile(memoryPath, `${before}${ENTRY_DELIMITER}editor note`);
+    };
+
+    const result = await store.remove("memory", "remove this");
+    assert.equal(result.success, true, result.error);
+    assert.equal(attempts, 2);
+    await store.loadFromDisk();
+    assert.deepEqual(store.getMemoryEntries(), ["keep this", "editor note"]);
+  });
+
   it("never acknowledges an add overwritten before the final read and bounds attempts", async () => {
     const store = new MemoryStore(makeConfig());
     await store.loadFromDisk();
