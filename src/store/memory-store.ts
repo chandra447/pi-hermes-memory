@@ -1448,18 +1448,10 @@ export class MemoryStore {
       const key = await ensureMemoryLedgerKey(this.memoryDir);
       const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw, entry.at));
       await appendMemoryLedger(this.memoryDir, records);
-      // The stamp belongs to this read: re-statting here would cover a concurrent
-      // append the reload never saw and leave the cache stale until the next change.
-      const state = await this.loadLedgerState();
-      for (const record of records) {
-        if (record.op === "remove") {
-          state.acknowledged.delete(record.id);
-          state.removed.add(record.id);
-        } else {
-          state.removed.delete(record.id);
-          state.acknowledged.add(record.id);
-        }
-      }
+      // The reload already includes these lines and resolves them against every
+      // other writer by time, so replaying our own ops here would overwrite a
+      // newer ack with an older remove.
+      await this.loadLedgerState();
     } catch {
       this.ledgerState = null;
       this.ledgerStampValue = undefined;
