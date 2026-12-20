@@ -3,9 +3,9 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: ["website/**", ".github/workflows/docs.yml"]
+    paths: ["website/**", ".github/workflows/docs.yml", "mise.toml"]
   pull_request:
-    paths: ["website/**", ".github/workflows/docs.yml"]
+    paths: ["website/**", ".github/workflows/docs.yml", "mise.toml"]
   workflow_dispatch:
 
 permissions:
@@ -19,19 +19,23 @@ jobs:
   build:
     name: Build docs
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: website
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: actions/cache@v6
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: website/package-lock.json
-      - run: npm ci
-      - run: npm run build
-      - uses: actions/upload-pages-artifact@v3
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-website-${{ hashFiles('website/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-website-
+
+      - run: mise run docs-install
+
+      - run: mise run docs-build
+
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: website/dist
 
@@ -48,4 +52,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

@@ -23,14 +23,20 @@ To test the extension manually from source, pass the entry point to Pi:
 pi -e ./src/index.ts
 ```
 
-### Optional mise tasks
+### mise tasks
 
-If you use mise and the repository tasks are configured, these shortcuts cover the same common loops:
+CI uses the same `mise.toml` for the Node version and the commands below, so local and CI runs match. Plain npm commands still work:
 
 | Task | Purpose |
 |---|---|
+| `mise run install` | Install extension dependencies |
 | `mise run check` | Type check and Effect convention checks |
+| `mise run min-sdk` | Type check against the oldest supported Pi SDK |
 | `mise run test -- tests/store/memory-store.test.ts` | Run one focused test file |
+| `mise run spec` | Validate OpenSpec specs and changes |
+| `mise run production` | Pack and smoke-test a production install |
+| `mise run upgrade` | Rehearse an installed upgrade from npm |
+| `mise run docs-install` | Install documentation site dependencies |
 | `mise run docs` | Run the documentation site in development |
 | `mise run docs-build` | Build the documentation site |
 

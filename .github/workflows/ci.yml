@@ -24,21 +24,19 @@ jobs:
     name: Type Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - uses: jdx/mise-action@v5
 
-      - run: npm ci
+      - run: mise run install
 
-      - run: npm run check
+      - run: mise run check
 
       - name: Measure storage performance and check data integrity
-        run: node --import tsx scripts/benchmark-storage.mjs | tee storage-performance.json
+        run: mise run bench | tee storage-performance.json
         shell: bash
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: storage-performance
           path: storage-performance.json
@@ -48,37 +46,39 @@ jobs:
     name: Min Supported SDK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - uses: jdx/mise-action@v5
 
-      - run: npm ci
+      - run: mise run install
 
       # The `check` job installs whatever the devDependency range resolves to,
       # which is always new enough to hide a broken peerDependencies floor.
       # This one type-checks against the oldest Pi we advertise support for.
-      - run: npm run check:min-sdk
+      - run: mise run min-sdk
 
   test:
-    name: ${{ matrix.os == 'windows-latest' && 'Windows tests' || 'Tests' }}
+    name: ${{ matrix.os == 'windows-latest' && 'Windows tests' || 'Tests' }} (Node ${{ matrix.node }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        node: ["24", "22"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Node 24 comes from mise.toml; the Node 22 leg keeps the engine floor covered.
+      MISE_NODE_VERSION: ${{ matrix.node }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: jdx/mise-action@v5
         with:
-          node-version: 22
+          cache_key_prefix: mise-v1-node${{ matrix.node }}
 
-      - run: npm ci
+      - run: mise run install
 
-      - run: npm test
+      - run: mise run test
 
   production:
     name: ${{ matrix.os == 'windows-latest' && 'Windows upgrade' || 'Production Install' }}
@@ -89,30 +89,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - uses: jdx/mise-action@v5
 
-      - run: npm ci
+      - run: mise run install
 
       # Packs the extension, installs it without dev or peer dependencies, and
       # loads it through Pi's real jiti loader. Catches runtime dependencies
       # (like effect subpaths) that resolve in the repo but not in a user install.
-      - run: npm run check:production -- --upgrade
+      - run: mise run upgrade
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - uses: jdx/mise-action@v5
 
-      - run: npm ci
+      - run: mise run install
 
       - name: Check for uncommitted changes
         run: git diff --exit-code
@@ -121,20 +117,18 @@ jobs:
     name: Specs
     runs-on: ubuntu-latest
     env:
-      # The OpenSpec CLI needs Node >=22.20, so this job runs on Node 24.
+      # The OpenSpec CLI needs Node >=22.20; mise.toml pins Node 24.
       OPENSPEC_VERSION: "2.4.1"
       OPENSPEC_TELEMETRY: "0"
       OPENSPEC_NO_UPDATE_CHECK: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
+      - uses: jdx/mise-action@v5
 
-      - run: npm run check:spec
+      - run: mise run spec
 
       - name: Report capabilities touched
         if: github.event_name == 'pull_request'
