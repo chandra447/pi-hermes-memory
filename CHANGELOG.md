@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-20
+
 ### Added
+- Contributors can run `npm test` on Windows, macOS and Linux. Each test file gets an isolated home directory. CI now tests upgrades on Windows and Linux (#345, based on #302 by @joshua-zyy).
+- [OpenSpec contribution guide](https://github.com/chandra447/pi-hermes-memory/blob/v0.14.0/CONTRIBUTING.md) and a [design rationale for Effect](https://github.com/chandra447/pi-hermes-memory/blob/v0.14.0/docs/rfcs/0001-effect.md).
 - `PI_TIMING=1` reports elapsed time and success or failure for memory writes, memory search and SQLite session search. Timing lines omit tool arguments and results.
+
+### Changed
+- Background reviews, consolidation and indexing use Effect for deadlines, cancellation and cleanup. No configuration changes are required.
 
 ### Fixed
 - Memory writes check the published Markdown before reporting success. Concurrent edits trigger bounded retries (#294, based on #330 by @joshua-zyy).
