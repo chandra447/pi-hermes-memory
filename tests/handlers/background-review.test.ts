@@ -823,6 +823,49 @@ describe("setupBackgroundReview", () => {
     });
   });
 
+  it("uses the 120000ms default review completion timeout on the direct transport", async () => {
+    const pi = createMockPi();
+    setupWithDirectDeps(pi, { ok: true, appliedCount: 0 }, {
+      ...defaultConfig,
+      reviewTransport: "direct",
+    } as MemoryConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(makeBranch(10));
+    }
+    await reviewSettledSignal.promise;
+
+    assert.strictEqual(directCalls.length, 1);
+    const directOptions = directCalls[0][3] as { timeoutMs: number };
+    assert.strictEqual(directOptions.timeoutMs, 120000);
+    assert.strictEqual(execCalls.length, 0, "a successful direct review should not start the subprocess");
+  });
+
+  it("honors a configured reviewCompletionTimeoutMs on both transports", async () => {
+    const pi = createMockPi();
+    setupWithDirectDeps(pi, { ok: false, appliedCount: 0, fallbackReason: "no_auth" }, {
+      ...defaultConfig,
+      reviewTransport: "direct",
+      reviewCompletionTimeoutMs: 300000,
+    } as MemoryConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(makeBranch(10));
+    }
+    await reviewSettledSignal.promise;
+
+    assert.strictEqual(execCalls.length, 1);
+    const directOptions = directCalls[0][3] as { timeoutMs: number };
+    assert.strictEqual(directOptions.timeoutMs, 300000, "direct review should use the configured timeout");
+    assert.strictEqual(execCalls[0][2].timeout, 305000, "subprocess outer timeout should add the 5s watchdog grace");
+  });
+
   it("cleans model-scope startup warnings before reporting subprocess failures", async () => {
     const scopeWarnings = Array.from({ length: 8 }, (_, index) =>
       `\u001b[33mWarning: No models match pattern "test/model-${index}"\u001b[39m`,

@@ -15,6 +15,9 @@ import {
   DEFAULT_CONSOLIDATION_CHUNK_CHARS,
   DEFAULT_CONSOLIDATION_TIMEOUT_MS,
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
+  DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS,
+  REVIEW_COMPLETION_TIMEOUT_MIN_MS,
+  REVIEW_COMPLETION_TIMEOUT_MAX_MS,
   CONSOLIDATION_CHUNK_CHARS_MIN,
   DEFAULT_OVERFLOW_GRACE_MS,
   DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS,
@@ -102,6 +105,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   flushMinTurns: DEFAULT_FLUSH_MIN_TURNS,
   flushRecentMessages: DEFAULT_FLUSH_RECENT_MESSAGES,
   flushCompactTimeoutMs: DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
+  reviewCompletionTimeoutMs: DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS,
   memoryOverflowStrategy: "auto-consolidate",
   overflowGraceMs: DEFAULT_OVERFLOW_GRACE_MS,
   autoConsolidate: true,
@@ -174,6 +178,30 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
             `⚠️ flushCompactTimeoutMs is set to ${parsed.flushCompactTimeoutMs}ms, below the ${DEFAULT_FLUSH_COMPACT_TIMEOUT_MS}ms default.`
             + " Compact flush is one LLM turn over the conversation; local models are routinely cut off below this.",
           );
+        }
+      }
+      const rawReviewTimeout: unknown = parsed.reviewCompletionTimeoutMs;
+      if (rawReviewTimeout !== undefined) {
+        const shown = typeof rawReviewTimeout === "string" ? JSON.stringify(rawReviewTimeout) : String(rawReviewTimeout);
+        if (typeof rawReviewTimeout !== "number" || !Number.isFinite(rawReviewTimeout) || !Number.isInteger(rawReviewTimeout)) {
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs must be an integer between ${REVIEW_COMPLETION_TIMEOUT_MIN_MS} and ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms; got ${shown}.`
+            + ` Using the ${DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS}ms default.`,
+          );
+        } else if (rawReviewTimeout < REVIEW_COMPLETION_TIMEOUT_MIN_MS) {
+          config.reviewCompletionTimeoutMs = REVIEW_COMPLETION_TIMEOUT_MIN_MS;
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs is set to ${rawReviewTimeout}ms, below the ${REVIEW_COMPLETION_TIMEOUT_MIN_MS}ms minimum.`
+            + ` Clamped to ${REVIEW_COMPLETION_TIMEOUT_MIN_MS}ms.`,
+          );
+        } else if (rawReviewTimeout > REVIEW_COMPLETION_TIMEOUT_MAX_MS) {
+          config.reviewCompletionTimeoutMs = REVIEW_COMPLETION_TIMEOUT_MAX_MS;
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs is set to ${rawReviewTimeout}ms, above the ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms maximum.`
+            + ` Clamped to ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms.`,
+          );
+        } else {
+          config.reviewCompletionTimeoutMs = rawReviewTimeout;
         }
       }
       if (typeof parsed.autoConsolidate === "boolean") {

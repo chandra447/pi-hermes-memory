@@ -21,7 +21,7 @@ import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
 import { applyRecentMessageLimit, collectMessageParts } from "./message-parts.ts";
 import { cleanChildStderr, execChildPrompt, resolveChildPiModel } from "./pi-child-process.ts";
-import { REVIEW_COMPLETION_TIMEOUT_MS, runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.ts";
+import { resolveReviewCompletionTimeoutMs, runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.ts";
 
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 import { makeTaskOwner, runAbortable } from "../effect/boundary.ts";
@@ -123,8 +123,9 @@ function diagnosticDetail(value: unknown): string {
   return detail.replace(/\s+/g, " ").slice(0, 300);
 }
 
-/** Shutdown wait only. Review still uses its own 120s timeout; 1s covers abort
- * listener + cancel-file write without hanging Pi's awaited session_shutdown. */
+/** Shutdown wait only. Review still uses its own configured completion
+ * timeout; 1s covers abort listener + cancel-file write without hanging Pi's
+ * awaited session_shutdown. */
 const SESSION_REVIEW_SHUTDOWN_GRACE_MS = 1000;
 
 async function runSubprocessReview(
@@ -134,6 +135,7 @@ async function runSubprocessReview(
   execChild: typeof execChildPrompt,
   ctx: Pick<ExtensionContext, "cwd" | "model">,
   signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<{ code: number; stdout?: string; stderr?: string }> {
   return execChild(pi, prompt, config, {
     cwd: ctx.cwd,
@@ -141,7 +143,7 @@ async function runSubprocessReview(
     // Session-scoped signal only. The turn signal belongs to the interactive
     // agent run; forwarding it cancels unrelated review on a later user abort.
     signal,
-    timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,
+    timeoutMs,
   });
 }
 
@@ -172,6 +174,8 @@ export function setupBackgroundReview(
 
   const runReview = Effect.fn("backgroundReview.run")(function* (ctx: ExtensionContext) {
     if (sessionCancelled()) return;
+    // One budget per completion, shared by both transports.
+    const reviewTimeoutMs = resolveReviewCompletionTimeoutMs(config);
 
     const branch = yield* Effect.result(
       Effect.try({
@@ -242,7 +246,7 @@ export function setupBackgroundReview(
                 buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
               ].join("\n"),
               config,
-              timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,
+              timeoutMs: reviewTimeoutMs,
               signal: sessionAbort.signal,
             },
             dbManager,
@@ -283,6 +287,7 @@ export function setupBackgroundReview(
           execChild,
           ctx,
           sessionAbort.signal,
+          reviewTimeoutMs,
         ),
         catch: error => error,
       }),

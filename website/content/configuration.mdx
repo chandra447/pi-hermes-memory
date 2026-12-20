@@ -45,6 +45,7 @@ The example below lists the documented settings. Model names and child extension
   "reviewRecentMessages": 0,
   "reviewEnabled": true,
   "reviewTransport": "direct",
+  "reviewCompletionTimeoutMs": 120000,
   "memoryOverflowStrategy": "auto-consolidate",
   "autoConsolidate": true,
   "correctionDetection": true,
@@ -115,6 +116,7 @@ The example below lists the documented settings. Model names and child extension
 | `reviewRecentMessages` | `0` | Recent messages included in background review (`0` = all) |
 | `reviewEnabled` | `true` | Enable/disable background learning loop |
 | `reviewTransport` | `direct` | LLM transport for background review, session flush, correction save, and manual consolidation: `direct` uses in-process `completeSimple()` with subprocess fallback; `subprocess` forces legacy `pi -p` only |
+| `reviewCompletionTimeoutMs` | `120000` | Integer ceiling in milliseconds for one background-review completion, shared by the direct transport and the `pi -p` subprocess fallback (one completion per transport, not the whole review; the child's watchdog can add ~5s past it). Accepted range `1000`–`600000`; integers outside clamp to the nearest bound with one startup warning, while non-integer or non-numeric values fall back to `120000` with one startup warning |
 | `correctionDetection` | `true` | Detect user corrections and save immediately |
 | `correctionStrongPatterns` | unset | Optional case-insensitive regex sources replacing strong correction patterns; omitted preserves defaults, invalid entries are ignored. `[]` disables the category |
 | `correctionWeakPatterns` | unset | Optional case-insensitive regex sources replacing weak correction patterns; omitted preserves defaults, invalid entries are ignored. `[]` disables the category |
@@ -218,6 +220,7 @@ The loader keeps configured values but warns when:
 
 - `consolidationTimeoutMs` is below `180000`.
 - `flushCompactTimeoutMs` is positive and below `60000` (zero or negative silently disables compact flush).
+- `reviewCompletionTimeoutMs` is outside `1000`–`600000` (integer values clamp to the nearest bound) or is not an integer (values fall back to `120000`).
 - `sessionIndexExclude` contains entries that are not valid first-level directory names; those entries are dropped.
 
 Invalid JSON causes a silent fallback to defaults rather than a warning.
