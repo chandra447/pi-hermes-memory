@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { describe, it, beforeEach, afterEach } from "node:test";
 
 import { MemoryStore } from "../../src/store/memory-store.js";
-import { MEMORY_LEDGER_FILE } from "../../src/store/entry-ledger.js";
+import { MEMORY_LEDGER_FILE, MEMORY_LEDGER_KEY_FILE } from "../../src/store/entry-ledger.js";
 import { runRecoveryMaintenance } from "../../src/store/recovery-maintenance.js";
 import {
   ENTRY_DELIMITER,
@@ -84,7 +84,7 @@ describe("memory publication guardrails", { concurrency: 1 }, () => {
     await store.loadFromDisk();
     const first = await store.add("memory", `${TEST_MARKER} first entry`);
     assert.equal(first.success, true, first.error);
-    const expected = [MEMORY_LEDGER_FILE, MEMORY_FILE].sort();
+    const expected = [MEMORY_LEDGER_FILE, MEMORY_LEDGER_KEY_FILE, MEMORY_FILE].sort();
     assert.deepEqual((await fs.readdir(MEMORY_DIR)).sort(), expected);
 
     await store.maintainRecoveryFiles();
