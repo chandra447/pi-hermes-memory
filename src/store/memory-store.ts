@@ -200,6 +200,7 @@ export class MemoryStore {
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
   private ledgerState: MemoryLedgerState | null = null;
   private ledgerStampValue: string | undefined;
+  private pendingLedgerEntries: Array<{ target: "memory" | "user" | "failure"; op: "ack" | "remove"; raw: string }> = [];
 
   constructor(private config: MemoryConfig) {}
 
@@ -1410,24 +1411,36 @@ export class MemoryStore {
   }
 
   /**
-   * Record what this mutation deliberately added and removed. Best effort: a
-   * ledger failure leaves the write acknowledged and its entries unclassified.
+   * Queue what this mutation deliberately added and removed. The append runs
+   * after the mutation lock is released, so the ledger never lengthens the
+   * critical section other writers contend for.
    */
-  private async recordLedgerMutation(
+  private recordLedgerMutation(
     target: "memory" | "user" | "failure",
     check: PublicationCheck,
-  ): Promise<void> {
+  ): void {
     const beforeIdentities = new Set(check.before.map((entry) => this.entryIdentity(entry)));
     const afterIdentities = new Set(check.after.map((entry) => this.entryIdentity(entry)));
-    const added = check.after.filter((entry) => !beforeIdentities.has(this.entryIdentity(entry)));
-    const removed = check.before.filter((entry) => !afterIdentities.has(this.entryIdentity(entry)));
-    if (added.length === 0 && removed.length === 0) return;
+    for (const entry of check.after) {
+      if (!beforeIdentities.has(this.entryIdentity(entry))) {
+        this.pendingLedgerEntries.push({ target, op: "ack", raw: entry });
+      }
+    }
+    for (const entry of check.before) {
+      if (!afterIdentities.has(this.entryIdentity(entry))) {
+        this.pendingLedgerEntries.push({ target, op: "remove", raw: entry });
+      }
+    }
+  }
+
+  /** Best effort: a ledger failure leaves the write acknowledged and its entries unclassified. */
+  private async flushLedgerMutation(): Promise<void> {
+    if (this.pendingLedgerEntries.length === 0) return;
+    const pending = this.pendingLedgerEntries;
+    this.pendingLedgerEntries = [];
     try {
       const key = await ensureMemoryLedgerKey(this.memoryDir);
-      const records: MemoryLedgerRecord[] = [
-        ...added.map((entry) => memoryLedgerRecord(key, target, "ack", entry)),
-        ...removed.map((entry) => memoryLedgerRecord(key, target, "remove", entry)),
-      ];
+      const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw));
       await appendMemoryLedger(this.memoryDir, records);
       // The stamp belongs to this read: re-statting here would cover a concurrent
       // append the reload never saw and leave the cache stale until the next change.
@@ -1506,7 +1519,7 @@ export class MemoryStore {
       ? this.verifyPublication(target, result, state, verification)
       : result;
     if (verified.success && verification) {
-      await this.recordLedgerMutation(target, verification);
+      this.recordLedgerMutation(target, verification);
     }
     this.setEntries(target, [...new Set(state.entries)]);
     this.fileFingerprints[storagePath] = state.fingerprint;
@@ -1533,6 +1546,19 @@ export class MemoryStore {
     signal?: AbortSignal,
   ): Promise<MemoryResult> {
     const storagePath = await this.resolveStoragePath(target);
+    try {
+      return await this.mutateUnderLock(target, storagePath, plan, signal);
+    } finally {
+      await this.flushLedgerMutation();
+    }
+  }
+
+  private async mutateUnderLock(
+    target: "memory" | "user" | "failure",
+    storagePath: string,
+    plan: (entries: string[]) => PlannedMutation,
+    signal?: AbortSignal,
+  ): Promise<MemoryResult> {
     return withMarkdownMutationLock(storagePath, async () => {
       for (let attempt = 0; ; attempt++) {
         if (signal?.aborted) {
