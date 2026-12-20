@@ -1,7 +1,6 @@
 /**
  * Background review — learning loop that auto-saves memory every N turns.
  * Ported from hermes-agent/run_agent.py (_spawn_background_review, _memory_nudge_interval).
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
  *
  * Default transport: in-process complete() side-channel (preserves parent LLM cache).
  * Fallback when the direct transport is unavailable or fails: a `pi -p` child built by `execChildPrompt` in `pi-child-process.ts`, behind the process-tree watchdog.

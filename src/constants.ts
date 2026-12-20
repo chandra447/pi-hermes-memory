@@ -1,7 +1,6 @@
 /**
  * Constants — prompts, defaults, and delimiter.
  * Ported from hermes-agent/tools/memory_tool.py and hermes-agent/run_agent.py.
- * See PLAN.md → "Hermes Source File Reference Map" for exact source lines.
  */
 
 // ─── Entry delimiter (same as Hermes) ───

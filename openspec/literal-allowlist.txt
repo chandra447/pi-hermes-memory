@@ -1,0 +1,37 @@
+# Literals quoted in requirement text that are prose or composed strings, so they never appear verbatim in src/.
+# Format: "capability: literal" (surrounding whitespace is ignored). SPEC-006 skips these.
+# Do not add a literal here to hide a removed string. Update the spec through a change instead.
+background-review: -p --no-session
+background-review: [ASSISTANT]:
+background-review: [USER]:
+background-review: provider/id
+background-review: x-opencode-client: pi
+configuration: { "variant": "legacy" }
+consolidation: pi -p --no-session
+content-safety: U+XXXX
+content-safety: medium-severity
+extension-lifecycle: --thinking max
+memory-search: details.success
+memory-store: (project, target, category, content)
+memory-store: 0600
+memory-store: 2 × memoryCharLimit
+memory-store: busy_timeout=5000
+memory-store: fts5_tokenizer_version=trigram-v1
+memory-store: hit_count > 0
+memory-store: journal_size_limit=5242880
+memory-store: sessions.project
+memory-store: wal_autocheckpoint=1000
+memory-store: {hits, lastHit}
+memory-store: {storesMaintained, failedStores}
+memory-store: — Corrected to:
+memory-store: — Failed:
+memory-store: — Tool state:
+project-scoping: repo.git
+prompt-injection: event.systemPromptOptions.appendSystemPrompt
+prompt-injection: failureInjectionEnabled: false
+prompt-injection: { systemPrompt: event.systemPrompt + "\n\n" + context }
+session-flush: [ASSISTANT]:
+session-flush: [USER]:
+session-indexing: reachedLimit: true
+session-indexing: skipped: true
+session-search: outputTruncated: true
