@@ -185,9 +185,12 @@ export type MemoryCategory =
   | "convention"
   | "tool-quirk";
 
+export type MemoryMutationErrorCode = "write_conflict" | "cap_exceeded" | "cancelled";
+
 export interface MemoryResult {
   success: boolean;
   error?: string;
+  error_code?: MemoryMutationErrorCode;
   message?: string;
   warning?: string;
   warnings?: string[];

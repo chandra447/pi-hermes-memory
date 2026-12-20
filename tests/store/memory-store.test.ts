@@ -663,7 +663,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok(raw.includes(`${TEST_MARKER} uses node 22`));
     });
 
-    it("handles content with § delimiter in entry", async () => {
+    it("rejects content containing the § entry delimiter", async () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
 
@@ -671,14 +671,10 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const result = await store.add("memory", entry);
       await settle();
 
-      // Embedded delimiters are not escaped. After the write is published we
-      // re-read disk as source of truth, so the single logical add surfaces as
-      // two entries (and usage/entry_count match the split file).
-      assert.ok(result.success);
-      assert.equal(result.entry_count, 2);
-      const raw = await readRaw(memoryPath);
-      assert.match(raw, /section divider/);
-      assert.match(raw, /continued/);
+      assert.equal(result.success, false);
+      assert.match(result.error ?? "", /entry delimiter/);
+      assert.equal(await readRaw(memoryPath), "");
+      assert.deepEqual(store.getMemoryEntries(), []);
     });
 
     it("handles unicode content", async () => {

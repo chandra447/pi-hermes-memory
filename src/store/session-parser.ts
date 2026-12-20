@@ -1,4 +1,5 @@
 import { userMessageFromEntry } from "../user-message.ts";
+import { readSessionRecords, type SearchEntry } from './session-stream.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -108,21 +109,44 @@ export function parseMessageEntry(value: unknown, types?: readonly string[]): Pa
   };
 }
 
-/** Remove a leading UTF-8 byte-order mark (U+FEFF) from decoded text. */
-function stripLeadingBom(text: string): string {
-  return text.startsWith('\uFEFF') ? text.slice(1) : text;
-}
-
-/**
- * Read a file as UTF-8 with a leading byte-order mark removed.
- *
- * Decoding with `utf-8` keeps a BOM as a leading U+FEFF character, which makes
- * the raw first line fail `JSON.parse`. For a session JSONL that means the
- * session header is skipped, the file parses to `null`, and the indexer reports
- * it as "Failed to parse" even though its content is intact.
- */
-function readUtf8WithoutBom(filePath: string): string {
-  return stripLeadingBom(fs.readFileSync(filePath, 'utf-8'));
+/** Convert a streamed record with the same semantics as {@link parseMessageEntry}. */
+export function messageFromSearchEntry(entry: SearchEntry, types?: readonly string[]): ParsedMessage | null {
+  if (entry.type === 'message') {
+    if (!entry.id || !entry.timestamp) return null;
+    const role = entry.role;
+    if (role !== 'user' && role !== 'assistant' && role !== 'system') return null;
+    if (!entry.content) return null;
+    return {
+      id: entry.id,
+      role,
+      content: entry.content,
+      timestamp: entry.timestamp,
+      toolCalls: role === 'assistant' ? entry.toolCalls : undefined,
+    };
+  }
+  if (entry.type === 'custom_message') {
+    if (!entry.id || !entry.timestamp || !entry.customType) return null;
+    const projected = userMessageFromEntry({
+      type: 'custom_message',
+      id: entry.id,
+      timestamp: entry.timestamp,
+      customType: entry.customType,
+      content: entry.content,
+      display: false,
+    }, types);
+    if (!projected || projected.role !== 'user') return null;
+    const content = extractTextContent(projected.content);
+    if (!content) return null;
+    return {
+      id: entry.id,
+      role: 'user',
+      content,
+      timestamp: entry.timestamp,
+      toolCalls: undefined,
+      customType: entry.customType,
+    };
+  }
+  return null;
 }
 
 /**
@@ -132,46 +156,28 @@ function readUtf8WithoutBom(filePath: string): string {
  * @returns Parsed session data, or null if the file is invalid
  */
 export function parseSessionFile(filePath: string, types?: readonly string[]): ParsedSession | null {
-  const content = readUtf8WithoutBom(filePath);
-  const lines = content.split('\n').filter(line => line.trim());
-
-  if (lines.length === 0) return null;
-
   let sessionId: string | null = null;
   let sessionCwd: string | null = null;
   let sessionTimestamp: string | null = null;
   const messages: ParsedMessage[] = [];
 
-  for (const line of lines) {
-    let entry: JsonlEntry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue; // Skip malformed lines
+  for (const record of readSessionRecords(filePath, 0, undefined, undefined, types)) {
+    const entry = record?.entry;
+    if (!entry) continue;
+    if (entry.type === 'session') {
+      sessionId = entry.id || null;
+      sessionCwd = entry.cwd || null;
+      sessionTimestamp = entry.timestamp || null;
+      continue;
     }
-
-    switch (entry.type) {
-      case 'session':
-        sessionId = entry.id ?? null;
-        sessionCwd = entry.cwd ?? null;
-        sessionTimestamp = entry.timestamp ?? null;
-        break;
-
-      case 'message':
-      case 'custom_message': {
-        const message = parseMessageEntry(entry, types);
-        if (message) messages.push(message);
-        break;
-      }
-      // Skip other entry types (model_change, thinking_level_change, custom, etc.)
-    }
+    const message = messageFromSearchEntry(entry, types);
+    if (message) messages.push(message);
   }
 
   if (!sessionId || !sessionCwd || !sessionTimestamp) return null;
 
-  // Decode project name from cwd-encoded directory name
-  // The directory is named like "--Users-chandrateja-Documents-pi-hermes-memory--"
-  // We extract the last segment as the project name
+  // The directory is named like "--Users-name-Documents-project--"; the last
+  // segment is the human project name.
   const project = sessionCwd.split('/').pop() ?? sessionCwd;
 
   return {
@@ -191,20 +197,6 @@ export function parseSessionFile(filePath: string, types?: readonly string[]): P
  * @param projectDir — Optional: specific project directory name (e.g., "--Users-...--")
  * @returns Array of file paths
  */
-/**
- * Cheap content sniff: does this file look like a Pi session JSONL?
- *
- * The format contract (see Pi docs/session-format.md) requires the first line
- * to be a `{"type":"session",...}` header entry. The sessions directory is a
- * shared namespace — extensions (e.g. pi-subagents' `subagent-artifacts/`)
- * drop non-session JSONL artifacts there, and indexing them used to surface a
- * "Failed to parse" error per file on every startup backfill. Sniffing the
- * first line (bounded 4 KB read, never the whole file) lets callers skip such
- * artifacts silently.
- *
- * Unreadable files return true so the existing parse path reports them as
- * real errors instead of hiding genuinely broken session files.
- */
 export function isSessionFile(filePath: string): boolean {
   const SNIFF_BYTES = 4096;
   let fd: number | undefined;
@@ -213,13 +205,14 @@ export function isSessionFile(filePath: string): boolean {
     const buf = Buffer.alloc(SNIFF_BYTES);
     const bytesRead = fs.readSync(fd, buf, 0, SNIFF_BYTES, 0);
     if (bytesRead === 0) return false;
-    const text = stripLeadingBom(buf.subarray(0, bytesRead).toString('utf-8'));
+    const text = buf.subarray(0, bytesRead).toString('utf-8').replace(/^\uFEFF/, '');
     const newline = text.indexOf('\n');
     const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
     if (!firstLine) return false;
     try {
-      const entry = JSON.parse(firstLine);
-      return entry !== null && typeof entry === 'object' && (entry as { type?: unknown }).type === 'session';
+      const entry: unknown = JSON.parse(firstLine);
+      if (entry === null || typeof entry !== 'object') return false;
+      return 'type' in entry && entry.type === 'session';
     } catch {
       // Unparseable first line. If no newline was observed the line may simply
       // run past the sniff window (a truncated fragment) — fail open and let
@@ -229,6 +222,49 @@ export function isSessionFile(filePath: string): boolean {
     }
   } catch {
     return true;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export type SessionFileClassification = 'session' | 'non-session' | 'damaged';
+
+/**
+ * Three-way file classification for indexing.
+ *
+ * `isSessionFile` remains the strict recognition predicate for compatibility.
+ * Indexing uses this classifier so a damaged first line can still reach the
+ * parser, while blank and non-session-first-line files stay artifacts.
+ */
+export function classifySessionFile(filePath: string): SessionFileClassification {
+  const SNIFF_BYTES = 4096;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(SNIFF_BYTES);
+    const bytesRead = fs.readSync(fd, buf, 0, SNIFF_BYTES, 0);
+    if (bytesRead === 0) return 'non-session';
+    const text = buf.subarray(0, bytesRead).toString('utf-8').replace(/^\uFEFF/, '');
+    const newline = text.indexOf('\n');
+    const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
+    if (!firstLine) return 'non-session';
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(firstLine);
+    } catch {
+      // Damaged complete line or a header longer than the sniff window: let
+      // the parser decide and recover a session header later in the file.
+      return 'damaged';
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return 'non-session';
+    const entry = parsed as { type?: unknown; id?: unknown; cwd?: unknown; timestamp?: unknown };
+    if (entry.type !== 'session') return 'non-session';
+    return entry.id && entry.cwd && entry.timestamp ? 'session' : 'damaged';
+  } catch {
+    // Unreadable files reach the parser's error path; they are not artifacts.
+    return 'damaged';
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }

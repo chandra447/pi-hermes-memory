@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { resolveProjectSkillDiscovery, registerProjectSkillDiscoveryHandler } from "../../src/index.js";
 import { AGENT_ROOT } from "../../src/paths.js";
 import { SkillStore } from "../../src/store/skill-store.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe("resources_discover skill path resolution", () => {
   it("registers resources_discover and returns skillPaths from handler", async () => {
@@ -113,7 +114,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.strictEqual(store.getProjectSkillsDir(), repoDir);
       assert.strictEqual(fs.existsSync(repoDir), false, "the repo root is created on first create, not now");
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -135,7 +136,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.strictEqual(trustedStore.getProjectSkillsDir(), repoDir);
       assert.strictEqual(untrustedStore.getProjectSkillsDir(), repoDir);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -165,7 +166,7 @@ describe("projectSkillsLocation repo mode", () => {
       const trustedIndex = await trustedStore.loadIndex();
       assert.ok(trustedIndex.some((skill) => skill.skillId === skillId), "trusted repo skill must be listed");
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -188,7 +189,7 @@ describe("projectSkillsLocation repo mode", () => {
       });
       assert.strictEqual(store.getProjectSkillsDir(), repoDir);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -207,7 +208,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.strictEqual(created.path, created1);
       assert.ok(fs.readFileSync(created1, "utf-8").includes("1. New"));
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -228,7 +229,7 @@ describe("projectSkillsLocation repo mode", () => {
         "no silent home-store fallback",
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -244,7 +245,7 @@ describe("projectSkillsLocation repo mode", () => {
       });
       assert.strictEqual(store.getProjectSkillsDir(), expectedPath);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -258,7 +259,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.strictEqual(store.getProjectName(), null);
       assert.strictEqual(store.getProjectSkillsDir(), null);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -272,7 +273,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.deepStrictEqual(resource, { skillPaths: [path.join(root, "global-skills"), homeDir] });
       assert.strictEqual(store.getProjectSkillsDir(), homeDir);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 
@@ -309,7 +310,7 @@ describe("projectSkillsLocation repo mode", () => {
       assert.strictEqual(blocked.success, false);
       assert.match(blocked.error, /has not trusted this project/);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTestDirSync(root);
     }
   });
 });

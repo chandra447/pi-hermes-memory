@@ -18,8 +18,24 @@ if [[ ! "$TEST_TIMEOUT" =~ ^0+([.]0+)?$ ]]; then
   fi
 fi
 
+# Use a fresh home for every file, including child processes and legacy ~/.pi paths.
+# Resolve version-manager shims before changing HOME. Preserve explicit PATH overrides.
+if [[ $(command -v npx) == */shims/npx ]]; then
+  node_bin=$(node -p 'process.execPath')
+  export PATH="${node_bin%/*}:$PATH"
+fi
+sandbox=$(mktemp -d "${TMPDIR:-/tmp}/pi-hermes-tests.XXXXXXXX")
+trap 'rm -rf -- "$sandbox"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 run_test_file() {
   local file="$1"
+  export HOME="$sandbox/$PASS"
+  export USERPROFILE="$HOME"
+  export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
+  export PI_CODING_AGENT_SESSION_DIR="$PI_CODING_AGENT_DIR/sessions"
+  mkdir -p "$HOME" || return 1
   if ((${#TIMEOUT_BIN[@]} > 0)); then
     "${TIMEOUT_BIN[@]}" --kill-after=5s "$TEST_TIMEOUT" npx tsx --test "$file"
   else
@@ -27,7 +43,13 @@ run_test_file() {
   fi
 }
 
-for f in $(find tests -name '*.test.ts' | sort); do
+if (( $# == 0 )); then
+  while IFS= read -r file; do
+    set -- "$@" "$file"
+  done < <(find tests -name '*.test.ts' | sort)
+fi
+
+for f in "$@"; do
   echo "--- $f ---"
   if run_test_file "$f"; then
     PASS=$((PASS + 1))

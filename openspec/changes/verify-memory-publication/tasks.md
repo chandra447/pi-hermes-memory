@@ -1,0 +1,27 @@
+Do not implement until the full-tier proposal is approved. Every task is verified by `npm run check`, the listed test files, and existing tests unchanged except the delimiter known-limitation assertion updated to the new rejected contract; new test files allowed.
+
+## 1. Failing tests first
+
+- [x] 1.1 Create `tests/store/memory-publication.test.ts` with failing cases for: unrelated metadata-only edit kept with same-read receipt/observer; overwritten add/replacement never acknowledged with bounded three attempts and `write_conflict`; in-flight plan isolated from a store reload; conflict re-plan preserves external edits; retry plan invalidation; cancellation after conflict (`cancelled`); verified over-limit state rejected (`cap_exceeded`) without another publish; plan cap failure code. Verify: `npx tsx --test tests/store/memory-publication.test.ts` fails before code changes.
+- [x] 1.2 Create `tests/store/recovery-orphans.test.ts` with failing cases for: absent-entry retired artifact preferred over a newer present-only artifact at count cap; byte-cap preference stays <= 64 MiB; hard age limit still unlinks absent-entry artifact and reports dropped count; live file unchanged/no resurrection/no new sidecar; deliberate removal indistinguishable known limitation; no-live-file legacy pruning unchanged; maintenance typed failure isolation and content-free counts. Verify: `npx tsx --test tests/store/recovery-orphans.test.ts` fails before code changes.
+- [x] 1.3 Create `tests/store/memory-publication-guards.test.ts` with cases for: lazy startup and mutation create no journal/sidecar I/O; artifact contents not read when within limits (only for unlink/swap candidates, skip > 64 MiB); `PI_TIMING=1` output matches existing format and contains no marker content. Verify: `npx tsx --test tests/store/memory-publication-guards.test.ts` runs (new behavior assertions fail where applicable).
+
+## 2. Verified receipt, identity, attempt isolation, typed codes
+
+- [x] 2.1 Add additive `error_code` to `MemoryResult` in `src/types.ts` and `MemoryStoreResult` failure codes (`write_conflict`, `cap_exceeded`, `cancelled`) in `src/store/memory-store.ts`; add pure entry identity helper and `publishedChangesSurvive` using decoded text + `project64` scope only. Verify: `npx tsx --test tests/store/memory-publication.test.ts`.
+- [x] 2.2 Refactor `runTargetMutation`/`finalizeTargetMutation` and mutation planners in `src/store/memory-store.ts` to per-attempt snapshot/pinned `saveToDisk(target)` publish/verified-read receipt+observer, bounded re-plan retries, cancellation check, verified over-limit rejection, and existing error/message compatibility while preserving private seams used by existing tests. Verify: `npx tsx --test tests/store/memory-publication.test.ts && npx tsx --test tests/store/memory-store.test.ts`.
+
+## 3. Conservative absent-entry retention and maintenance reporting
+
+- [x] 3.1 Extend `pruneRecoveryFiles`/`maintainRecoveryFiles` in `src/store/memory-store.ts` to compare artifact entries to live entries lazily only for retained/conflict delete/swap candidates, prefer absent-entry artifacts inside existing count/byte/age caps (active newest/grace unchanged), never restore or write extra files, skip > 64 MiB reads, and return retained/dropped counts. Verify: `npx tsx --test tests/store/recovery-orphans.test.ts && npx tsx --test tests/store/memory-store.test.ts`.
+- [x] 3.2 Extend `src/store/recovery-maintenance.ts` result additively (`absentEntryArtifactsRetained`, `absentEntryArtifactsDropped`, typed `failures`) while preserving `storesMaintained`/`failedStores`, per-store isolation, and no-content reporting; add stage-coded maintenance errors. Verify: `npx tsx --test tests/store/recovery-orphans.test.ts && npx tsx --test tests/store/recovery-maintenance.test.ts`.
+
+## 4. Guards, timing, and final verification
+
+- [x] 4.1 Verify/implement lazy/no-sidecar/no-extra-write guards and safe timing behavior (existing `PI_TIMING` only if needed); confirm no new runtime dependency or module-import I/O. Verify: `npx tsx --test tests/store/memory-publication-guards.test.ts && npx tsx --test tests/lazy-startup.test.ts`.
+- [x] 4.2 Run final focused checks and update this checklist; leave changes uncommitted for Main ownership of code-map/CI/CHANGELOG/README. Verify: `npx tsx --test tests/store/memory-publication.test.ts && npx tsx --test tests/store/recovery-orphans.test.ts && npx tsx --test tests/store/memory-publication-guards.test.ts && npx tsx --test tests/store/memory-store.test.ts && npx tsx --test tests/store/recovery-maintenance.test.ts && npm run check`.
+
+## 5. Reviewer blocker fixes
+
+- [x] 5.1 Add failing tests for duplicate no-op acknowledgement retry on changed fingerprint, post-conflict cancellation reconcile/observer, delimiter rejection across add/replace/plan/failure, and maintenance prune failure propagation; add temp `projectsMemoryDir` to every new test before running any test. Verify: targeted new tests fail before code and pass after.
+- [x] 5.2 Implement duplicate exact-fingerprint verification, reconciled cancelled results, delimiter validation, strict maintenance pruning propagation, and update the existing delimiter assertion/spec delta. Verify: `npx tsx --test tests/store/memory-publication.test.ts && npx tsx --test tests/store/recovery-orphans.test.ts && npx tsx --test tests/store/memory-publication-guards.test.ts && npx tsx --test tests/store/recovery-maintenance.test.ts && npx tsx --test tests/store/memory-store.test.ts && npm run check`.

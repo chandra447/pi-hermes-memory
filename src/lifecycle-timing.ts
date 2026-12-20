@@ -1,3 +1,5 @@
+import { MEMORY_WRITE_TOOL_NAMES } from "./constants.ts";
+
 export interface LifecycleTimingOptions {
   enabled?: boolean;
   now?: () => number;
@@ -20,6 +22,29 @@ function recordDuration(
     log(`[pi-hermes-memory timing] ${label}: ${durationMs}ms`);
   } catch {
     // Profiling must not alter lifecycle behavior.
+  }
+}
+
+const storageTools = new Set<string>([...MEMORY_WRITE_TOOL_NAMES, "memory_search", "session_search"]);
+const storageClock = { now: () => performance.now() };
+
+export async function measureStorageTool<T extends { details?: unknown }>(
+  name: string,
+  operation: () => Promise<T>,
+  options: LifecycleTimingOptions = storageClock,
+): Promise<T> {
+  if (!isEnabled(options) || !storageTools.has(name)) return operation();
+  const start = (options.now ?? Date.now)();
+  let outcome = "failure";
+  try {
+    const result = await operation();
+    const details = result.details;
+    if (!(details && typeof details === "object" && "success" in details && details.success === false)) {
+      outcome = "success";
+    }
+    return result;
+  } finally {
+    recordDuration(`storage.${name}.${outcome}`, start, options);
   }
 }
 

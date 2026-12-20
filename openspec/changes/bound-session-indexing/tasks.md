@@ -1,0 +1,38 @@
+# Tasks
+
+Each task is verified by `npm run check` plus listed focused commands. Existing assertions must not be edited or deleted. Use temp directories, no network at test time. Main owns `openspec/code-map.yaml`, CI, changelog and README.
+
+## 1. Failing tests first
+
+- [x] 1.1 Add isolated classification/damaged-file tests in new files (existing tests unchanged): damaged first line recovers later header, oversized header fragment, session-typed header missing fields, blank and non-session-first-line files stay artifacts and record no failure/backfill, unchanged damaged file does not demand backfill/consume cap, changed damaged file retries/clears, clean manual parse errors, operational I/O/abort/busy/closed errors neither record failure nor discard existing rows. Verify: `npx tsx --test tests/store/session-stream.test.ts tests/store/session-indexer.test.ts`.
+- [x] 1.2 Add isolated streaming/checkpoint/guardrail tests in `tests/store/session-stream.test.ts` and `tests/store/session-checkpoint.test.ts`: giant record bounded memory and timer ticks, split multibyte decode, partial trailing record, malformed line skip, ignored blocks, custom projection parity, small append read-byte budget, concurrent append fencing, config projection change invalidates checkpoint/reprojects, same-size in-place edit restoring mtime caught by ctime/samples, truncation/replacement, interrupted batch replay removes only attempt rows/no partial searchable rows, full-import recovery. Verify: `npx tsx --test tests/store/session-stream.test.ts tests/store/session-checkpoint.test.ts tests/store/session-indexer.test.ts`.
+- [x] 1.3 Add isolated busy/async tests in `tests/store/session-busy.test.ts` plus existing handler/lazy suites unmodified: held-lock timer responsiveness and <=25 ms wait, deferred retry success, exhausted retries one warning without row discard, close abort, sync fail-fast, lazy unused session no I/O incl lazy `stream-json` load. Verify: `npx tsx --test tests/store/session-busy.test.ts tests/handlers/session-live-index.test.ts tests/handlers/session-backfill.test.ts tests/lazy-startup.test.ts`.
+
+## 2. Database helper consumption (coordinate with Main)
+
+- [x] 2.1 After Main/Integrity supplies `isDatabaseBusyError` and `DatabaseManager.withBusyTimeout` in `src/store/db.ts` (25 ms cap, sync-only, restores prior PRAGMA in `finally`), add or confirm tests for busy classification vs corruption/closed and PRAGMA restoration. Do not edit db.ts outside the agreed API. Verify: `npx tsx --test tests/store/db.test.ts tests/integration/corruption-recovery-integration.test.ts`.
+
+## 3. Dependency and streaming parser
+
+- [x] 3.1 Add pinned `stream-json@1.9.1` to `package.json`/lock only (allowed for this change) and lazy-load it on first parse (never at module import). Verify: `npx tsx --test tests/lazy-startup.test.ts` and `npm run check`.
+- [x] 3.2 Add `src/store/session-stream.ts` (64 KiB chunk reader + `stream-json` tokenizer with bounded text/tool projection, BOM/UTF-8/partial-tail handling; attribution comment naming `contrib228` origin, JY Zhao). Main maps new files in `openspec/code-map.yaml`. Verify: `npx tsx --test tests/store/session-stream.test.ts`.
+- [x] 3.3 Refactor `src/store/session-parser.ts` to stream records while preserving `parseSessionFile`, `parseMessageEntry`, `parseSessionManagerSnapshot`, BOM, custom projection, truncation and legacy `isSessionFile`; add `classifySessionFile` and clean-EOF no-session distinction. Verify: `npx tsx --test tests/store/session-parser.test.ts tests/store/session-indexer.test.ts`.
+- [x] 3.4 Add `src/store/session-checkpoint.ts` (checkpoint/failure record read/write/validation, bounded fingerprint samples, ctime/projection key, orphan/failure cleanup helpers; attribution comment), and wire serializer-backed checkpoint logic into `src/store/session-indexer.ts` including batch writes, mutation fencing, prune cleanup and full-import force. Verify: `npx tsx --test tests/store/session-checkpoint.test.ts tests/store/session-indexer.test.ts`.
+- [x] 3.5 Preserve native string whitespace, exact configured custom-type matching including >4096 chars, bounded identity fields without aliasing, and bounded pre-header pending with restart; close parser construction inside fd cleanup and both generator drivers via `steps.return` in `finally`. Verify: `npx tsx --test tests/store/session-stream.test.ts`.
+
+## 4. Indexer async paths
+
+- [x] 4.1 Update `src/store/session-indexer.ts` scan generator to yield every ~8 ms and between chunks/batches; add async variants including `indexSessionFromFileAsync(dbManager, filePath, { signal? })`, per-database serialization, fresh-handle per batch, busy retry via Effect schedule (<=5 attempts, <=2 s cumulative, cancellation-aware), corruption single retry via public recovery, classification/failure handling, and no failure/discard on operational errors. Preserve all sync exports and messages. Verify: `npx tsx --test tests/store/session-indexer.test.ts tests/store/session-busy.test.ts tests/integration/corruption-recovery-integration.test.ts`.
+- [x] 4.1a Use per-attempt TEMP staging with atomic publication: scope updates by session, revalidate prefix inside publication retry, set committed/status only after transaction success, drop stage table in generator finally, and deliver `closeSessionBackfill(state)` abort/reschedule stop. Verify: `npx tsx --test tests/store/session-checkpoint.test.ts tests/store/session-busy.test.ts`.
+- [x] 4.2 Add bounded-memory and responsiveness guardrail tests (giant-record content/timer-tick, read-byte, partial-row, same-size-edit assertions) and confirm they pass. Verify: `npx tsx --test tests/store/session-stream.test.ts tests/store/session-busy.test.ts tests/store/session-checkpoint.test.ts tests/lifecycle-timing.test.ts`.
+
+## 5. Handlers and command wiring
+
+- [x] 5.1 Update `src/handlers/session-live-index.ts` to default to async indexing while keeping sync test fakes injectable, preserve delay/coalescing timers, add one catch-up pass for events during active scans, abort retry/timers on close, skip unstarted pending pass after close, keep existing warning suppression/text and 5000 ms wait. Verify: `npx tsx --test tests/handlers/session-live-index.test.ts tests/lazy-startup.test.ts`.
+- [x] 5.2 Update `src/handlers/session-backfill.ts` to await the async indexer (`measureLifecycle`, sync fake compatibility), keep cap/cutoff/exclusion/timestamp/notification/error text and bounded shutdown waits. Verify: `npx tsx --test tests/handlers/session-backfill.test.ts`.
+- [x] 5.3 Update `src/handlers/index-sessions.ts` to count with `classifySessionFile` and await `indexAllSessionsAsync` while preserving progress/summary/error text and closing the DB in `finally`. Verify: `npm run check` and `npx tsx --test tests/lazy-startup.test.ts`.
+- [x] 5.4 (Main-owned wiring) Wire `src/index.ts` shutdown active-index to `indexSessionFromFileAsync(dbManager, sessionFile, { signal })` within existing open guard/5000 ms budget; verify shutdown waits, live/backfill state cleanup and no post-close writes. Verify: `npx tsx --test tests/index.test.ts tests/lazy-startup.test.ts tests/handlers/session-live-index.test.ts tests/handlers/session-backfill.test.ts`.
+
+## 6. Packaging and startup gates
+
+- [x] 6.1 (Main-owned packaging/CI gates) Confirm only the pinned `stream-json` runtime dependency was added, no worker/child processes for indexing, minimum SDK/production install, and startup loader budget. Verify: `git diff -- package.json package-lock.json` shows only stream-json, `npm run check:min-sdk`, `npm run check:production`, and `node scripts/benchmark-pi-loader.mjs . 5`.

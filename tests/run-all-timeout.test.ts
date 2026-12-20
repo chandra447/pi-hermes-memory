@@ -49,6 +49,38 @@ function runRunner(root: string, env: Record<string, string>): Promise<RunnerRes
 }
 
 describe("tests/run-all.sh timeout guard", () => {
+  for (const status of [0, 1]) {
+    it(`isolates inherited storage and cleans up after exit ${status}`, async () => {
+      const root = await createRunnerFixture();
+      try {
+        const bin = path.join(root, "bin");
+        await fs.mkdir(bin);
+        await fs.writeFile(path.join(root, "tests/other.test.ts"), "");
+        await writeExecutable(path.join(bin, "npx"), `#!/bin/sh
+set -eu
+printf '%s\\n' "$HOME" >> homes
+[ "$HOME" != "$PWD" ]
+[ "$PI_CODING_AGENT_DIR" = "$HOME/.pi/agent" ]
+[ "$PI_CODING_AGENT_SESSION_DIR" = "$PI_CODING_AGENT_DIR/sessions" ]
+mkdir -p "$PI_CODING_AGENT_SESSION_DIR"
+touch "$PI_CODING_AGENT_DIR/MEMORY.md"
+exit ${status}
+`);
+        const result = await runRunner(root, {
+          PATH: `${bin}:${process.env.PATH}`, TEST_TIMEOUT: "0", HOME: root,
+          PI_CODING_AGENT_DIR: root, PI_CODING_AGENT_SESSION_DIR: root,
+        });
+        assert.equal(result.code, status, result.stderr);
+        const homes = (await fs.readFile(path.join(root, "homes"), "utf8")).trim().split("\n");
+        assert.equal(new Set(homes).size, status === 0 ? 2 : 1);
+        for (const home of homes) await assert.rejects(fs.stat(home), { code: "ENOENT" });
+        await assert.rejects(fs.stat(path.join(root, "MEMORY.md")), { code: "ENOENT" });
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   it("accepts TEST_TIMEOUT=0 and preserves the no-timeout fallback", async () => {
     const root = await createRunnerFixture();
     const bin = path.join(root, "bin");

@@ -10,6 +10,7 @@ memory-store:
   - src/store/overflow-episodes.ts
   - src/store/sqlite-memory-store.ts
   - src/store/db.ts
+  - src/store/db-integrity-worker.mjs
   - src/store/schema.ts
   - src/store/sqlite/**
   - src/tools/memory-tool.ts
@@ -21,6 +22,9 @@ memory-search:
 session-indexing:
   - src/store/session-indexer.ts
   - src/store/session-parser.ts
+  - src/store/session-stream.ts
+  - src/store/session-checkpoint.ts
+  - src/store/session-index-retry.ts
   - src/handlers/index-sessions.ts
   - src/handlers/session-backfill.ts
   - src/handlers/session-live-index.ts

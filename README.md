@@ -21,7 +21,7 @@ Your Pi agent normally forgets everything when you close a session. **This exten
 - 🛡️ **Secret scanning** — API keys and tokens are blocked from being saved
 - 📚 **Procedural skills** — the agent saves *how* it solved problems, not just what
 - ⚡ **Background learning** — reviews every 10 turns, saves what matters
-- 🔄 **Auto-consolidation** — merges entries when full, never loses data
+- 🔄 **Auto-consolidation** — reviews oversized stores and combines related entries
 
 ## Quick Start
 
@@ -58,6 +58,21 @@ pi install npm:pi-hermes-memory
 | 🎓 **Onboarding** | `/memory-interview` pre-fills your profile on first session |
 
 ## How It Works
+
+### How background work stays reliable
+
+<a href="https://effect.website/"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/effect-white.svg">
+  <img src="docs/images/effect-black.svg" alt="Effect" width="110">
+</picture></a>
+
+Pi Hermes Memory uses [Effect for TypeScript](https://effect.website/) to coordinate work that can overlap or outlive a turn. It ships with the extension. You don’t need to install or configure it separately.
+
+- **First use.** When two tools request memory at once, they share one initialization attempt. If it fails, the next call can retry.
+- **Writes.** A scoped lock serializes cooperating writers. The store reads the published Markdown back before reporting success, so an external edit can trigger a retry.
+- **Shutdown.** Each session owns its background consolidation work. Closing a session interrupts its tasks and leaves unfinished work eligible for a later session. Other sessions can keep using the same database.
+
+[OpenSpec](https://openspec.dev/) records the behavior we expect, including failure cases. For an example, see the [extension lifecycle scenarios](openspec/specs/extension-lifecycle/spec.md). The [Effect RFC](docs/rfcs/0001-effect.md) explains the design and its limits.
 
 ### Session Lifecycle
 
@@ -661,8 +676,11 @@ PI_TIMING=1 pi
 - `live-index.callback`
 - `shutdown.flush`, `shutdown.active-index`, `shutdown.index-waits`, and `shutdown.database-close`
 - `database.open`, `database.quick-check`, and `database.checkpoint`
+- `storage.<tool>.success` or `storage.<tool>.failure` for memory writes, memory search and SQLite session search. This includes any wait for initialization. The timing line omits arguments, results and error messages.
 
 The deferred backfill, live-index, and integrity-check spans may appear after startup spans because they run on later timer turns. `/reload` does not run `shutdown.flush`; other shutdown reasons keep the configured direct completion and subprocess fallback. Use the measured spans before changing indexing, checkpoint, or synchronization policy.
+
+For storage performance, run `node --import tsx scripts/benchmark-storage.mjs` in a development checkout. It uses synthetic data in temporary directories. Add `--profile full` for a larger local run. Compare results on the same machine. CI checks data integrity and saves the quick run as the `storage-performance` artifact for 14 days.
 
 From a development checkout, compare eager and lazy extension initialization
 without model calls or access to your real memory:
@@ -719,7 +737,7 @@ The `sessions.db` SQLite database stores session history and extended memory ent
 ## Known Limitations
 - **CJK search length**: The trigram tokenizer supports CJK substring search for terms of three or more characters. One- and two-character `memory_search` terms may need a longer phrase or an English/ASCII token.
 
-- **`§` delimiter**: Memory entries are separated by `§` (section sign). If an entry naturally contains `§`, it will be split incorrectly on reload. This is rare in English text but possible. [Hermes uses the same delimiter.]
+- Memory tools reject a line containing only `§` between two lines of an entry because it would split the entry on reload. Inline section signs such as `§ 12` are safe.
 - **Background review cost**: Each review cycle costs one full LLM API call via a child `pi -p` process. Correction detection and explicit skill saves can add additional calls when the agent decides they are worth it.
 - **Session search requires indexing**: Past sessions must be indexed before they're searchable. Run `/memory-index-sessions` to bulk-import, or let the extension auto-index on session shutdown.
 - **Older Markdown memories may need backfill**: If you saved memories before the SQLite mirror existed or search looks stale, run `/memory-sync-markdown`.

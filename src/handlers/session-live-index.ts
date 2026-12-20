@@ -1,8 +1,8 @@
 import { runAbortable } from '../effect/boundary.ts';
-import { delayAndRun, waitForIndex } from '../effect/clock.ts';
-import { measureLifecycleSync } from '../lifecycle-timing.ts';
-import { isDatabaseClosedError, type DatabaseManager } from '../store/db.ts';
-import { indexLiveSession } from '../store/session-indexer.ts';
+import { indexDelay, waitForIndex } from '../effect/clock.ts';
+import { measureLifecycle } from '../lifecycle-timing.ts';
+import { DatabaseManager, isDatabaseClosedError } from '../store/db.ts';
+import { indexLiveSession, indexLiveSessionAsync } from '../store/session-indexer.ts';
 
 export const SESSION_LIVE_INDEX_DELAY_MS = 50;
 export const SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -14,12 +14,10 @@ type SessionManagerSnapshot = Parameters<typeof indexLiveSession>[1];
 export interface SessionLiveIndexState {
   inProgress: boolean;
   promise: Promise<void> | null;
-  /**
-   * Set once the session has closed the database. Scheduling is a no-op from
-   * then on: a `message_end` that lands during or after teardown must not queue
-   * a timer that can only run into the closed-DB guard (#313).
-   */
   closed?: boolean;
+  started?: boolean;
+  rerun?: boolean;
+  abort?: AbortController;
 }
 
 export const sessionLiveIndexState: SessionLiveIndexState = {
@@ -27,11 +25,11 @@ export const sessionLiveIndexState: SessionLiveIndexState = {
   promise: null,
 };
 
-/**
- * Stop live indexing for this session. Call before the database is closed.
- */
+/** Stop live indexing for this session. Call before the database is closed. */
 export function closeLiveSessionIndex(state: SessionLiveIndexState = sessionLiveIndexState): void {
   state.closed = true;
+  state.rerun = false;
+  state.abort?.abort();
 }
 
 /**
@@ -50,9 +48,48 @@ export function reportLiveSessionIndexError(
 export interface ScheduleLiveSessionIndexOptions {
   state?: SessionLiveIndexState;
   setTimeoutFn?: SetTimeoutFn;
-  indexLiveSessionFn?: typeof indexLiveSession;
+  indexLiveSessionFn?: typeof indexLiveSession | typeof indexLiveSessionAsync;
   delayMs?: number;
   onError?: (error: unknown) => void;
+}
+
+type LiveIndexFn = (dbManager: DatabaseManager, manager: SessionManagerSnapshot, options?: { signal?: AbortSignal }) => unknown;
+
+async function runCorruptionRecovered(
+  dbManager: DatabaseManager,
+  indexFn: LiveIndexFn,
+  sessionManager: SessionManagerSnapshot,
+  signal: AbortSignal,
+): Promise<void> {
+  const run = async () => {
+    await indexFn(dbManager, sessionManager, { signal });
+  };
+  try {
+    await run();
+  } catch (error) {
+    if (!DatabaseManager.isCorruptionError(error)) throw error;
+    dbManager.recoverFromCorruption(error);
+    await run();
+  }
+}
+
+type LiveIndexPassOptions = {
+  dbManager: DatabaseManager;
+  indexFn: LiveIndexFn;
+  sessionManager: SessionManagerSnapshot;
+  signal: AbortSignal;
+  state: SessionLiveIndexState;
+};
+
+async function runLiveIndexPass(options: LiveIndexPassOptions): Promise<void> {
+  const { dbManager, indexFn, sessionManager, signal, state } = options;
+  while (!state.closed && !signal.aborted) {
+    state.rerun = false;
+    state.started = true;
+    await measureLifecycle('live-index.callback', () =>
+      runCorruptionRecovered(dbManager, indexFn, sessionManager, signal));
+    if (!state.rerun) break;
+  }
 }
 
 /**
@@ -69,30 +106,34 @@ export function scheduleLiveSessionIndex(
   options: ScheduleLiveSessionIndexOptions = {},
 ): boolean {
   const state = options.state ?? sessionLiveIndexState;
-  if (state.closed || state.inProgress) {
+  if (state.closed) return false;
+  if (state.inProgress) {
+    if (state.started) state.rerun = true;
     return false;
   }
 
-  const indexLiveSessionFn = options.indexLiveSessionFn ?? indexLiveSession;
+  const indexFn = (options.indexLiveSessionFn ?? indexLiveSessionAsync) as LiveIndexFn;
   const delayMs = options.delayMs ?? SESSION_LIVE_INDEX_DELAY_MS;
-
-  const run = () => {
-    measureLifecycleSync('live-index.callback', () => {
-      try {
-        dbManager.withCorruptionRecovery(() => {
-          indexLiveSessionFn(dbManager, sessionManager);
-        });
-      } catch (err) {
-        try { options.onError?.(err); } catch { /* best effort */ }
-      } finally {
-        state.inProgress = false;
-        state.promise = null;
-      }
-    });
-  };
-
+  const controller = new AbortController();
+  const { signal } = controller;
   state.inProgress = true;
-  state.promise = runAbortable(delayAndRun(delayMs, options.setTimeoutFn, run));
+  state.started = false;
+  state.rerun = false;
+  state.abort = controller;
+  // Only interrupt the delay. Once a pass starts, join its cooperative cleanup.
+  state.promise = runAbortable(indexDelay(delayMs, options.setTimeoutFn), signal)
+    .then(() => runLiveIndexPass({ dbManager, indexFn, sessionManager, signal, state }))
+    .catch(error => {
+      if (!state.closed) options.onError?.(error);
+    })
+    .catch(() => undefined) // A failing notification must not reject the shutdown wait.
+    .finally(() => {
+      state.started = false;
+      state.inProgress = false;
+      state.rerun = false;
+      state.abort = undefined;
+      state.promise = null;
+    });
 
   return true;
 }

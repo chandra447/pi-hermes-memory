@@ -20,6 +20,16 @@ jobs:
 
       - run: npm run check
 
+      - name: Measure storage performance and check data integrity
+        run: node --import tsx scripts/benchmark-storage.mjs | tee storage-performance.json
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-performance
+          path: storage-performance.json
+          retention-days: 14
+
   min-sdk:
     name: Min Supported SDK
     runs-on: ubuntu-latest

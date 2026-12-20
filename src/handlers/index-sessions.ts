@@ -6,8 +6,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DatabaseManager } from '../store/db.ts';
-import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.ts';
-import { getSessionFiles, isSessionFile } from '../store/session-parser.ts';
+import { indexAllSessionsAsync, getSessionStats, retentionCutoffMs } from '../store/session-indexer.ts';
+import { classifySessionFile, getSessionFiles } from '../store/session-parser.ts';
 import type { MemoryConfig } from '../types.ts';
 import { AGENT_ROOT } from '../paths.ts';
 
@@ -21,7 +21,7 @@ function countSessionFilesWithSkips(sessionsDir: string, excludeDirs: string[] =
   let sessions = 0;
   const projects = new Set<string>();
   for (const file of all) {
-    if (!isSessionFile(file)) continue;
+    if (classifySessionFile(file) === 'non-session') continue;
     sessions++;
     const parent = path.basename(path.dirname(file));
     if (parent !== path.basename(sessionsDir)) projects.add(parent);
@@ -53,7 +53,7 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
         try {
           // Retention is honored here too: a manual reindex must not re-add the
           // expired sessions the auto pruning just deleted.
-          const result = indexAllSessions(dbManager, SESSIONS_DIR, undefined, retentionCutoffMs(config.sessionRetentionDays), config.sessionIndexExclude);
+          const result = await indexAllSessionsAsync(dbManager, SESSIONS_DIR, undefined, retentionCutoffMs(config.sessionRetentionDays), config.sessionIndexExclude);
           const stats = getSessionStats(dbManager);
 
           let output = `\n✅ Session indexing complete!\n\n`;
