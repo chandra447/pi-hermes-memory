@@ -5,10 +5,12 @@
  */
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const zeroWidthCluster = /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/u;
-const combiningMark = /\p{Mark}/u;
-const cjkBreak = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
-const regionalIndicator = /^[\u{1F1E6}-\u{1F1FF}]/u;
+const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
+const zeroWidthRegex = new RegExp("^(?:\\p{Default_Ignorable_Code_Point}|\\p{Control}|\\p{Mark}|\\p{Surrogate})+$", "v");
+const leadingNonPrintingRegex = new RegExp("^[\\p{Default_Ignorable_Code_Point}\\p{Control}\\p{Format}\\p{Mark}\\p{Surrogate}]+", "v");
+const rgiEmojiRegex = new RegExp("^\\p{RGI_Emoji}$", "v");
+const cjkBreakRegex = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
+const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;
 
 export interface RowsView {
   render(width: number): string[];
@@ -57,34 +59,63 @@ function isPrintableAscii(text: string): boolean {
   return true;
 }
 
-function isWideCodePoint(code: number): boolean {
+// East Asian Width fullwidth/wide ranges from get-east-asian-width (MIT).
+const FULLWIDTH_MIN = 12288;
+const FULLWIDTH_MAX = 65510;
+const FULLWIDTH_RANGES = [12288, 12288, 65281, 65376, 65504, 65510];
+const WIDE_MIN = 4352;
+const WIDE_MAX = 262141;
+const WIDE_RANGES = [4352, 4447, 8986, 8987, 9001, 9002, 9193, 9196, 9200, 9200, 9203, 9203, 9725, 9726, 9748, 9749, 9776, 9783, 9800, 9811, 9855, 9855, 9866, 9871, 9875, 9875, 9889, 9889, 9898, 9899, 9917, 9918, 9924, 9925, 9934, 9934, 9940, 9940, 9962, 9962, 9970, 9971, 9973, 9973, 9978, 9978, 9981, 9981, 9989, 9989, 9994, 9995, 10024, 10024, 10060, 10060, 10062, 10062, 10067, 10069, 10071, 10071, 10133, 10135, 10160, 10160, 10175, 10175, 11035, 11036, 11088, 11088, 11093, 11093, 11904, 11929, 11931, 12019, 12032, 12245, 12272, 12287, 12289, 12350, 12353, 12438, 12441, 12543, 12549, 12591, 12593, 12686, 12688, 12773, 12783, 12830, 12832, 12871, 12880, 42124, 42128, 42182, 43360, 43388, 44032, 55203, 63744, 64255, 65040, 65049, 65072, 65106, 65108, 65126, 65128, 65131, 94176, 94180, 94192, 94198, 94208, 101589, 101631, 101662, 101760, 101874, 110576, 110579, 110581, 110587, 110589, 110590, 110592, 110882, 110898, 110898, 110928, 110930, 110933, 110933, 110948, 110951, 110960, 111355, 119552, 119638, 119648, 119670, 126980, 126980, 127183, 127183, 127374, 127374, 127377, 127386, 127488, 127490, 127504, 127547, 127552, 127560, 127568, 127569, 127584, 127589, 127744, 127776, 127789, 127797, 127799, 127868, 127870, 127891, 127904, 127946, 127951, 127955, 127968, 127984, 127988, 127988, 127992, 128062, 128064, 128064, 128066, 128252, 128255, 128317, 128331, 128334, 128336, 128359, 128378, 128378, 128405, 128406, 128420, 128420, 128507, 128591, 128640, 128709, 128716, 128716, 128720, 128722, 128725, 128728, 128732, 128735, 128747, 128748, 128756, 128764, 128992, 129003, 129008, 129008, 129292, 129338, 129340, 129349, 129351, 129535, 129648, 129660, 129664, 129674, 129678, 129734, 129736, 129736, 129741, 129756, 129759, 129770, 129775, 129784, 131072, 196605, 196608, 262141];
+
+function isInRange(ranges: readonly number[], codePoint: number): boolean {
+  let low = 0;
+  let high = Math.floor(ranges.length / 2) - 1;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const index = middle * 2;
+    if (codePoint < ranges[index]) high = middle - 1;
+    else if (codePoint > ranges[index + 1]) low = middle + 1;
+    else return true;
+  }
+  return false;
+}
+
+function eastAsianWidth(codePoint: number): number {
+  const fullwidth = codePoint >= FULLWIDTH_MIN && codePoint <= FULLWIDTH_MAX && isInRange(FULLWIDTH_RANGES, codePoint);
+  const wide = codePoint >= WIDE_MIN && codePoint <= WIDE_MAX && isInRange(WIDE_RANGES, codePoint);
+  return fullwidth || wide ? 2 : 1;
+}
+
+function couldBeEmoji(segment: string): boolean {
+  const codePoint = segment.codePointAt(0);
   return (
-    (code >= 0x1100 && code <= 0x115f) ||
-    code === 0x2329 ||
-    code === 0x232a ||
-    (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
-    (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe10 && code <= 0xfe19) ||
-    (code >= 0xfe30 && code <= 0xfe6f) ||
-    (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f000 && code <= 0x1faff) ||
-    (code >= 0x20000 && code <= 0x3fffd)
+    (codePoint !== undefined && (
+      (codePoint >= 0x1f000 && codePoint <= 0x1fbff) ||
+      (codePoint >= 0x2300 && codePoint <= 0x23ff) ||
+      (codePoint >= 0x2600 && codePoint <= 0x27bf) ||
+      (codePoint >= 0x2b50 && codePoint <= 0x2b55)
+    )) ||
+    segment.includes("\uFE0F") ||
+    segment.length > 2
   );
 }
 
 function graphemeWidth(segment: string): number {
   if (segment === "\t") return 3;
-  if (zeroWidthCluster.test(segment)) return 0;
-  if (segment.includes("\uFE0F") || segment.includes("\u200D") || regionalIndicator.test(segment)) {
-    return 2;
-  }
-  let width = 0;
-  for (const character of segment) {
-    const code = character.codePointAt(0);
-    if (code === undefined || code === 0xFE0E || combiningMark.test(character)) continue;
-    width = Math.max(width, isWideCodePoint(code) ? 2 : 1);
+  if (zeroWidthRegex.test(segment)) return 0;
+  if (couldBeEmoji(segment) && rgiEmojiRegex.test(segment)) return 2;
+  const base = segment.replace(leadingNonPrintingRegex, "");
+  const codePoint = base.codePointAt(0);
+  if (codePoint === undefined) return 0;
+  if (codePoint >= 0x1f1e6 && codePoint <= 0x1f1ff) return 2;
+  let width = eastAsianWidth(codePoint);
+  if (segment.length > 1) {
+    for (const character of segment.slice(1)) {
+      const nested = character.codePointAt(0);
+      if (nested === undefined) continue;
+      if (nested >= 0xff00 && nested <= 0xffef) width += eastAsianWidth(nested);
+      else if (nested === 0x0e33 || nested === 0x0eb3) width += 1;
+    }
   }
   return width;
 }
@@ -307,6 +338,31 @@ export function sliceByColumn(line: string, startColumn: number, length: number,
   return result;
 }
 
+interface Osc8Hyperlink {
+  params: string;
+  url: string;
+  terminator: string;
+}
+
+function parseOsc8Hyperlink(code: string): Osc8Hyperlink | null | undefined {
+  if (!code.startsWith("\x1b]8;")) return undefined;
+  const terminator = code.endsWith("\x07") ? "\x07" : "\x1b\\";
+  const body = code.slice(4, terminator === "\x07" ? -1 : -2);
+  const separator = body.indexOf(";");
+  if (separator === -1) return undefined;
+  const url = body.slice(separator + 1);
+  if (!url) return null;
+  return { params: body.slice(0, separator), url, terminator };
+}
+
+function formatOsc8Hyperlink(hyperlink: Osc8Hyperlink): string {
+  return `\x1b]8;${hyperlink.params};${hyperlink.url}${hyperlink.terminator}`;
+}
+
+function formatOsc8Close(terminator: string): string {
+  return `\x1b]8;;${terminator}`;
+}
+
 class AnsiState {
   private bold = false;
   private dim = false;
@@ -318,8 +374,14 @@ class AnsiState {
   private strikethrough = false;
   private fgColor: string | null = null;
   private bgColor: string | null = null;
+  private activeHyperlink: Osc8Hyperlink | null = null;
 
   process(code: string): void {
+    const hyperlink = parseOsc8Hyperlink(code);
+    if (hyperlink !== undefined) {
+      this.activeHyperlink = hyperlink;
+      return;
+    }
     if (!code.endsWith("m")) return;
     const match = /\x1b\[([\d;]*)m/.exec(code);
     if (!match) return;
@@ -400,11 +462,14 @@ class AnsiState {
     if (this.strikethrough) codes.push("9");
     if (this.fgColor) codes.push(this.fgColor);
     if (this.bgColor) codes.push(this.bgColor);
-    return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
+    const active = codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
+    return active + (this.activeHyperlink ? formatOsc8Hyperlink(this.activeHyperlink) : "");
   }
 
   lineEndReset(): string {
-    return this.underline ? "\x1b[24m" : "";
+    let reset = this.underline ? "\x1b[24m" : "";
+    if (this.activeHyperlink) reset += formatOsc8Close(this.activeHyperlink.terminator);
+    return reset;
   }
 }
 
@@ -443,7 +508,7 @@ function splitIntoTokensWithAnsi(text: string): string[] {
     while (end < text.length && !extractAnsiCode(text, end)) end++;
     for (const { segment } of graphemeSegmenter.segment(text.slice(index, end))) {
       const segmentIsSpace = segment === " ";
-      if (!segmentIsSpace && cjkBreak.test(segment)) {
+      if (!segmentIsSpace && cjkBreakRegex.test(segment)) {
         flushCurrent();
         tokens.push(pendingAnsi + segment);
         pendingAnsi = "";
@@ -738,6 +803,30 @@ const LEGACY_KEY_SEQUENCES: Record<string, readonly string[]> = {
   pageUp: ["\x1b[5~", "\x1b[[5~"],
   pageDown: ["\x1b[6~", "\x1b[[6~"],
 };
+const LEGACY_SHIFT_SEQUENCES: Record<string, readonly string[]> = {
+  up: ["\x1b[a"],
+  down: ["\x1b[b"],
+  right: ["\x1b[c"],
+  left: ["\x1b[d"],
+  insert: ["\x1b[2$"],
+  delete: ["\x1b[3$"],
+  pageUp: ["\x1b[5$"],
+  pageDown: ["\x1b[6$"],
+  home: ["\x1b[7$"],
+  end: ["\x1b[8$"],
+};
+const LEGACY_CTRL_SEQUENCES: Record<string, readonly string[]> = {
+  up: ["\x1bOa"],
+  down: ["\x1bOb"],
+  right: ["\x1bOc"],
+  left: ["\x1bOd"],
+  insert: ["\x1b[2^"],
+  delete: ["\x1b[3^"],
+  pageUp: ["\x1b[5^"],
+  pageDown: ["\x1b[6^"],
+  home: ["\x1b[7^"],
+  end: ["\x1b[8^"],
+};
 const FUNCTIONAL_KEYS: Record<string, { legacy: string; codepoint: number }> = {
   insert: { legacy: "insert", codepoint: FUNCTIONAL_CODEPOINTS.insert },
   delete: { legacy: "delete", codepoint: FUNCTIONAL_CODEPOINTS.delete },
@@ -746,6 +835,12 @@ const FUNCTIONAL_KEYS: Record<string, { legacy: string; codepoint: number }> = {
   pageup: { legacy: "pageUp", codepoint: FUNCTIONAL_CODEPOINTS.pageUp },
   pagedown: { legacy: "pageDown", codepoint: FUNCTIONAL_CODEPOINTS.pageDown },
 };
+
+let kittyProtocolActive = false;
+
+export function setKittyProtocolActive(active: boolean): void {
+  kittyProtocolActive = active;
+}
 
 export const Key = {
   escape: "escape",
@@ -872,6 +967,15 @@ function matchesModifyOtherKeys(data: string, expectedKeycode: number, expectedM
   return parsed !== null && parsed.codepoint === expectedKeycode && parsed.modifier === expectedModifier;
 }
 
+function matchesLegacyModifierSequence(data: string, key: string, modifier: number): boolean {
+  const sequences = modifier === MODIFIERS.shift
+    ? LEGACY_SHIFT_SEQUENCES[key]
+    : modifier === MODIFIERS.ctrl
+      ? LEGACY_CTRL_SEQUENCES[key]
+      : undefined;
+  return sequences?.includes(data) ?? false;
+}
+
 function isWindowsTerminalSession(): boolean {
   return Boolean(process.env.WT_SESSION) && !process.env.SSH_CONNECTION && !process.env.SSH_CLIENT && !process.env.SSH_TTY;
 }
@@ -939,13 +1043,15 @@ export function matchesKey(data: string, keyId: string): boolean {
         || matchesKittySequence(data, CODEPOINTS.escape, 0)
         || matchesModifyOtherKeys(data, CODEPOINTS.escape, 0);
     case "space":
+      if (!kittyProtocolActive) {
+        if (modifier === MODIFIERS.ctrl && data === "\x00") return true;
+        if (modifier === MODIFIERS.alt && data === "\x1b ") return true;
+      }
       if (modifier === 0) {
         return data === " "
           || matchesKittySequence(data, CODEPOINTS.space, 0)
           || matchesModifyOtherKeys(data, CODEPOINTS.space, 0);
       }
-      if (modifier === MODIFIERS.ctrl && data === "\x00") return true;
-      if (modifier === MODIFIERS.alt && data === "\x1b ") return true;
       return matchesKittySequence(data, CODEPOINTS.space, modifier)
         || matchesModifyOtherKeys(data, CODEPOINTS.space, modifier);
     case "tab":
@@ -959,9 +1065,23 @@ export function matchesKey(data: string, keyId: string): boolean {
         || matchesModifyOtherKeys(data, CODEPOINTS.tab, modifier);
     case "enter":
     case "return":
+      if (modifier === MODIFIERS.shift) {
+        if (matchesKittySequence(data, CODEPOINTS.enter, MODIFIERS.shift)
+          || matchesKittySequence(data, CODEPOINTS.kpEnter, MODIFIERS.shift)) return true;
+        if (matchesModifyOtherKeys(data, CODEPOINTS.enter, MODIFIERS.shift)) return true;
+        if (kittyProtocolActive) return data === "\x1b\r" || data === "\n";
+        return false;
+      }
+      if (modifier === MODIFIERS.alt) {
+        if (matchesKittySequence(data, CODEPOINTS.enter, MODIFIERS.alt)
+          || matchesKittySequence(data, CODEPOINTS.kpEnter, MODIFIERS.alt)) return true;
+        if (matchesModifyOtherKeys(data, CODEPOINTS.enter, MODIFIERS.alt)) return true;
+        if (!kittyProtocolActive) return data === "\x1b\r";
+        return false;
+      }
       if (modifier === 0) {
         return data === "\r"
-          || data === "\n"
+          || (!kittyProtocolActive && data === "\n")
           || data === "\x1bOM"
           || matchesKittySequence(data, CODEPOINTS.enter, 0)
           || matchesKittySequence(data, CODEPOINTS.kpEnter, 0);
@@ -999,27 +1119,48 @@ export function matchesKey(data: string, keyId: string): boolean {
         return (LEGACY_KEY_SEQUENCES[functional.legacy]?.includes(data) ?? false)
           || matchesKittySequence(data, functional.codepoint, 0);
       }
+      if (matchesLegacyModifierSequence(data, functional.legacy, modifier)) return true;
       return matchesKittySequence(data, functional.codepoint, modifier);
     }
     case "up":
       if (modifier === MODIFIERS.alt) return data === "\x1bp" || matchesKittySequence(data, ARROW_CODEPOINTS.up, MODIFIERS.alt);
       if (modifier === 0) return (LEGACY_KEY_SEQUENCES.up?.includes(data) ?? false) || matchesKittySequence(data, ARROW_CODEPOINTS.up, 0);
+      if (matchesLegacyModifierSequence(data, "up", modifier)) return true;
       return matchesKittySequence(data, ARROW_CODEPOINTS.up, modifier);
     case "down":
       if (modifier === MODIFIERS.alt) return data === "\x1bn" || matchesKittySequence(data, ARROW_CODEPOINTS.down, MODIFIERS.alt);
       if (modifier === 0) return (LEGACY_KEY_SEQUENCES.down?.includes(data) ?? false) || matchesKittySequence(data, ARROW_CODEPOINTS.down, 0);
+      if (matchesLegacyModifierSequence(data, "down", modifier)) return true;
       return matchesKittySequence(data, ARROW_CODEPOINTS.down, modifier);
     case "left":
       if (modifier === MODIFIERS.alt) {
-        return data === "\x1b[1;3D" || data === "\x1bb" || matchesKittySequence(data, ARROW_CODEPOINTS.left, MODIFIERS.alt);
+        return data === "\x1b[1;3D"
+          || (!kittyProtocolActive && data === "\x1bB")
+          || data === "\x1bb"
+          || matchesKittySequence(data, ARROW_CODEPOINTS.left, MODIFIERS.alt);
+      }
+      if (modifier === MODIFIERS.ctrl) {
+        return data === "\x1b[1;5D"
+          || matchesLegacyModifierSequence(data, "left", MODIFIERS.ctrl)
+          || matchesKittySequence(data, ARROW_CODEPOINTS.left, MODIFIERS.ctrl);
       }
       if (modifier === 0) return (LEGACY_KEY_SEQUENCES.left?.includes(data) ?? false) || matchesKittySequence(data, ARROW_CODEPOINTS.left, 0);
+      if (matchesLegacyModifierSequence(data, "left", modifier)) return true;
       return matchesKittySequence(data, ARROW_CODEPOINTS.left, modifier);
     case "right":
       if (modifier === MODIFIERS.alt) {
-        return data === "\x1b[1;3C" || data === "\x1bf" || matchesKittySequence(data, ARROW_CODEPOINTS.right, MODIFIERS.alt);
+        return data === "\x1b[1;3C"
+          || (!kittyProtocolActive && data === "\x1bF")
+          || data === "\x1bf"
+          || matchesKittySequence(data, ARROW_CODEPOINTS.right, MODIFIERS.alt);
+      }
+      if (modifier === MODIFIERS.ctrl) {
+        return data === "\x1b[1;5C"
+          || matchesLegacyModifierSequence(data, "right", MODIFIERS.ctrl)
+          || matchesKittySequence(data, ARROW_CODEPOINTS.right, MODIFIERS.ctrl);
       }
       if (modifier === 0) return (LEGACY_KEY_SEQUENCES.right?.includes(data) ?? false) || matchesKittySequence(data, ARROW_CODEPOINTS.right, 0);
+      if (matchesLegacyModifierSequence(data, "right", modifier)) return true;
       return matchesKittySequence(data, ARROW_CODEPOINTS.right, modifier);
   }
 
@@ -1028,8 +1169,8 @@ export function matchesKey(data: string, keyId: string): boolean {
     const rawCtrl = rawCtrlChar(key);
     const isLetter = key >= "a" && key <= "z";
     const isDigit = key >= "0" && key <= "9";
-    if (modifier === MODIFIERS.ctrl + MODIFIERS.alt && rawCtrl && data === `\x1b${rawCtrl}`) return true;
-    if (modifier === MODIFIERS.alt && (isLetter || isDigit) && data === `\x1b${key}`) return true;
+    if (modifier === MODIFIERS.ctrl + MODIFIERS.alt && !kittyProtocolActive && rawCtrl && data === `\x1b${rawCtrl}`) return true;
+    if (modifier === MODIFIERS.alt && !kittyProtocolActive && (isLetter || isDigit) && data === `\x1b${key}`) return true;
     if (modifier === MODIFIERS.ctrl) {
       if (rawCtrl && data === rawCtrl) return true;
       return matchesKittySequence(data, codepoint, MODIFIERS.ctrl)
@@ -1076,19 +1217,63 @@ export function decodeKittyPrintable(data: string): string | undefined {
   }
 }
 
-export function keyHint(_action: string, description: string): string {
-  return `ctrl+o ${description}`;
+const CURSOR_MARKER = "\x1b_pi:c\x07";
+
+function matchesKeyList(data: string, keyIds: readonly string[]): boolean {
+  return keyIds.some((keyId) => matchesKey(data, keyId));
 }
 
-function previousGraphemeLength(beforeCursor: string): number {
-  let length = 0;
-  for (const { segment } of graphemeSegmenter.segment(beforeCursor)) length = segment.length;
-  return length || 1;
+function findWordBackward(text: string, cursor: number): number {
+  if (cursor <= 0) return 0;
+  const segments = [...wordSegmenter.segment(text.slice(0, cursor))];
+  let nextCursor = cursor;
+  while (segments.length > 0 && /\s/.test(segments[segments.length - 1]?.segment ?? "")) {
+    nextCursor -= segments.pop()?.segment.length ?? 0;
+  }
+  if (segments.length === 0) return nextCursor;
+  const last = segments[segments.length - 1];
+  if (!last) return nextCursor;
+  if (last.isWordLike) {
+    const matches = [...last.segment.matchAll(new RegExp(PUNCTUATION_REGEX, "g"))];
+    if (matches.length <= 0) {
+      nextCursor -= last.segment.length;
+    } else {
+      const lastMatch = matches[matches.length - 1];
+      if (lastMatch) {
+        nextCursor -= last.segment.length - ((lastMatch.index ?? 0) + lastMatch[0].length);
+      }
+    }
+  } else {
+    while (segments.length > 0) {
+      const tail = segments[segments.length - 1];
+      if (!tail || tail.isWordLike || /\s/.test(tail.segment)) break;
+      nextCursor -= tail.segment.length;
+      segments.pop();
+    }
+  }
+  return nextCursor;
 }
 
-function nextGraphemeLength(afterCursor: string): number {
-  const first = graphemeSegmenter.segment(afterCursor)[Symbol.iterator]().next();
-  return first.done ? 1 : first.value.segment.length;
+function findWordForward(text: string, cursor: number): number {
+  if (cursor >= text.length) return text.length;
+  const segments = wordSegmenter.segment(text.slice(cursor));
+  const iterator = segments[Symbol.iterator]();
+  let next = iterator.next();
+  let nextCursor = cursor;
+  while (!next.done && /\s/.test(next.value.segment)) {
+    nextCursor += next.value.segment.length;
+    next = iterator.next();
+  }
+  if (next.done) return nextCursor;
+  if (next.value.isWordLike) {
+    nextCursor += PUNCTUATION_REGEX.exec(next.value.segment)?.index ?? next.value.segment.length;
+  } else {
+    while (!next.done && !next.value.isWordLike && !/\s/.test(next.value.segment)) {
+      nextCursor += next.value.segment.length;
+      next = iterator.next();
+    }
+  }
+  return nextCursor;
 }
 
 /** Single-line search input with the subset of the old Input API this extension uses. */
@@ -1098,6 +1283,9 @@ export class Input {
   focused = false;
   private pasteBuffer = "";
   private isInPaste = false;
+  private lastAction: "type-word" | "kill" | "yank" | null = null;
+  private readonly killRing: string[] = [];
+  private readonly undoStack: Array<{ value: string; cursor: number }> = [];
 
   getValue(): string {
     return this.value;
@@ -1124,61 +1312,236 @@ export class Input {
         this.isInPaste = false;
         const remaining = this.pasteBuffer.slice(endIndex + 6);
         this.pasteBuffer = "";
-        this.insertText(pastedText.replace(/\r\n/g, "").replace(/[\r\n]/g, "").replace(/\t/g, "    "));
+        this.handlePaste(pastedText);
         if (remaining) this.handleInput(remaining);
       }
       return;
     }
-
-    if (matchesKey(data, Key.escape) || matchesKey(data, Key.enter)) return;
-    if (matchesKey(data, Key.backspace)) {
+    if (matchesKeyList(data, ["escape", "ctrl+c"])) return;
+    if (matchesKeyList(data, ["ctrl+-"])) {
+      this.undo();
+      return;
+    }
+    if (matchesKeyList(data, ["enter"]) || data === "\n") return;
+    if (matchesKeyList(data, ["backspace"])) {
+      this.handleBackspace();
+      return;
+    }
+    if (matchesKeyList(data, ["delete", "ctrl+d"])) {
+      this.handleForwardDelete();
+      return;
+    }
+    if (matchesKeyList(data, ["ctrl+w", "alt+backspace"])) {
+      this.deleteWordBackwards();
+      return;
+    }
+    if (matchesKeyList(data, ["alt+d", "alt+delete"])) {
+      this.deleteWordForward();
+      return;
+    }
+    if (matchesKeyList(data, ["ctrl+u"])) {
+      this.deleteToLineStart();
+      return;
+    }
+    if (matchesKeyList(data, ["ctrl+k"])) {
+      this.deleteToLineEnd();
+      return;
+    }
+    if (matchesKeyList(data, ["ctrl+y"])) {
+      this.yank();
+      return;
+    }
+    if (matchesKeyList(data, ["alt+y"])) {
+      this.yankPop();
+      return;
+    }
+    if (matchesKeyList(data, ["left", "ctrl+b"])) {
+      this.lastAction = null;
       if (this.cursor > 0) {
-        const length = previousGraphemeLength(this.value.slice(0, this.cursor));
-        this.value = this.value.slice(0, this.cursor - length) + this.value.slice(this.cursor);
-        this.cursor -= length;
+        const graphemes = [...graphemeSegmenter.segment(this.value.slice(0, this.cursor))];
+        const last = graphemes[graphemes.length - 1];
+        this.cursor -= last ? last.segment.length : 1;
       }
       return;
     }
-    if (matchesKey(data, Key.delete)) {
+    if (matchesKeyList(data, ["right", "ctrl+f"])) {
+      this.lastAction = null;
       if (this.cursor < this.value.length) {
-        const length = nextGraphemeLength(this.value.slice(this.cursor));
-        this.value = this.value.slice(0, this.cursor) + this.value.slice(this.cursor + length);
+        const graphemes = [...graphemeSegmenter.segment(this.value.slice(this.cursor))];
+        const first = graphemes[0];
+        this.cursor += first ? first.segment.length : 1;
       }
       return;
     }
-    if (matchesKey(data, Key.left)) {
-      if (this.cursor > 0) this.cursor -= previousGraphemeLength(this.value.slice(0, this.cursor));
-      return;
-    }
-    if (matchesKey(data, Key.right)) {
-      if (this.cursor < this.value.length) this.cursor += nextGraphemeLength(this.value.slice(this.cursor));
-      return;
-    }
-    if (matchesKey(data, Key.home) || data === "\x01") {
+    if (matchesKeyList(data, ["home", "ctrl+a"])) {
+      this.lastAction = null;
       this.cursor = 0;
       return;
     }
-    if (matchesKey(data, Key.end) || data === "\x05") {
+    if (matchesKeyList(data, ["end", "ctrl+e"])) {
+      this.lastAction = null;
       this.cursor = this.value.length;
       return;
     }
-
-    const kittyPrintable = decodeKittyPrintable(data);
-    if (kittyPrintable !== undefined) {
-      this.insertText(kittyPrintable);
+    if (matchesKeyList(data, ["alt+left", "ctrl+left", "alt+b"])) {
+      this.moveWordBackwards();
       return;
     }
-
+    if (matchesKeyList(data, ["alt+right", "ctrl+right", "alt+f"])) {
+      this.moveWordForwards();
+      return;
+    }
+    const kittyPrintable = decodeKittyPrintable(data);
+    if (kittyPrintable !== undefined) {
+      this.insertCharacter(kittyPrintable);
+      return;
+    }
     const hasControlChars = [...data].some((character) => {
       const code = character.codePointAt(0) ?? 0;
       return code < 32 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
     });
-    if (!hasControlChars) this.insertText(data);
+    if (!hasControlChars) this.insertCharacter(data);
   }
 
-  private insertText(text: string): void {
+  private insertCharacter(character: string): void {
+    if (/\s/.test(character) || this.lastAction !== "type-word") this.pushUndo();
+    this.lastAction = "type-word";
+    this.value = this.value.slice(0, this.cursor) + character + this.value.slice(this.cursor);
+    this.cursor += character.length;
+  }
+
+  private handleBackspace(): void {
+    this.lastAction = null;
+    if (this.cursor === 0) return;
+    this.pushUndo();
+    const graphemes = [...graphemeSegmenter.segment(this.value.slice(0, this.cursor))];
+    const last = graphemes[graphemes.length - 1];
+    const length = last ? last.segment.length : 1;
+    this.value = this.value.slice(0, this.cursor - length) + this.value.slice(this.cursor);
+    this.cursor -= length;
+  }
+
+  private handleForwardDelete(): void {
+    this.lastAction = null;
+    if (this.cursor >= this.value.length) return;
+    this.pushUndo();
+    const graphemes = [...graphemeSegmenter.segment(this.value.slice(this.cursor))];
+    const first = graphemes[0];
+    const length = first ? first.segment.length : 1;
+    this.value = this.value.slice(0, this.cursor) + this.value.slice(this.cursor + length);
+  }
+
+  private deleteToLineStart(): void {
+    if (this.cursor === 0) return;
+    this.pushUndo();
+    const deletedText = this.value.slice(0, this.cursor);
+    this.pushKill(deletedText, true, this.lastAction === "kill");
+    this.lastAction = "kill";
+    this.value = this.value.slice(this.cursor);
+    this.cursor = 0;
+  }
+
+  private deleteToLineEnd(): void {
+    if (this.cursor >= this.value.length) return;
+    this.pushUndo();
+    const deletedText = this.value.slice(this.cursor);
+    this.pushKill(deletedText, false, this.lastAction === "kill");
+    this.lastAction = "kill";
+    this.value = this.value.slice(0, this.cursor);
+  }
+
+  private deleteWordBackwards(): void {
+    if (this.cursor === 0) return;
+    const wasKill = this.lastAction === "kill";
+    this.pushUndo();
+    const originalCursor = this.cursor;
+    this.moveWordBackwards();
+    const deleteFrom = this.cursor;
+    this.cursor = originalCursor;
+    const deletedText = this.value.slice(deleteFrom, this.cursor);
+    this.pushKill(deletedText, true, wasKill);
+    this.lastAction = "kill";
+    this.value = this.value.slice(0, deleteFrom) + this.value.slice(this.cursor);
+    this.cursor = deleteFrom;
+  }
+
+  private deleteWordForward(): void {
+    if (this.cursor >= this.value.length) return;
+    const wasKill = this.lastAction === "kill";
+    this.pushUndo();
+    const originalCursor = this.cursor;
+    this.moveWordForwards();
+    const deleteTo = this.cursor;
+    this.cursor = originalCursor;
+    const deletedText = this.value.slice(this.cursor, deleteTo);
+    this.pushKill(deletedText, false, wasKill);
+    this.lastAction = "kill";
+    this.value = this.value.slice(0, this.cursor) + this.value.slice(deleteTo);
+  }
+
+  private pushKill(text: string, prepend: boolean, accumulate: boolean): void {
+    if (!text) return;
+    if (accumulate && this.killRing.length > 0) {
+      const last = this.killRing.pop() ?? "";
+      this.killRing.push(prepend ? text + last : last + text);
+    } else {
+      this.killRing.push(text);
+    }
+  }
+
+  private yank(): void {
+    const text = this.killRing[this.killRing.length - 1];
+    if (!text) return;
+    this.pushUndo();
     this.value = this.value.slice(0, this.cursor) + text + this.value.slice(this.cursor);
     this.cursor += text.length;
+    this.lastAction = "yank";
+  }
+
+  private yankPop(): void {
+    if (this.lastAction !== "yank" || this.killRing.length <= 1) return;
+    this.pushUndo();
+    const previous = this.killRing[this.killRing.length - 1] ?? "";
+    this.value = this.value.slice(0, this.cursor - previous.length) + this.value.slice(this.cursor);
+    this.cursor -= previous.length;
+    const last = this.killRing.pop();
+    if (last !== undefined) this.killRing.unshift(last);
+    const next = this.killRing[this.killRing.length - 1] ?? "";
+    this.value = this.value.slice(0, this.cursor) + next + this.value.slice(this.cursor);
+    this.cursor += next.length;
+    this.lastAction = "yank";
+  }
+
+  private pushUndo(): void {
+    this.undoStack.push({ value: this.value, cursor: this.cursor });
+  }
+
+  private undo(): void {
+    const snapshot = this.undoStack.pop();
+    if (!snapshot) return;
+    this.value = snapshot.value;
+    this.cursor = snapshot.cursor;
+    this.lastAction = null;
+  }
+
+  private moveWordBackwards(): void {
+    if (this.cursor === 0) return;
+    this.lastAction = null;
+    this.cursor = findWordBackward(this.value, this.cursor);
+  }
+
+  private moveWordForwards(): void {
+    if (this.cursor >= this.value.length) return;
+    this.lastAction = null;
+    this.cursor = findWordForward(this.value, this.cursor);
+  }
+
+  private handlePaste(pastedText: string): void {
+    this.lastAction = null;
+    this.pushUndo();
+    const cleanText = pastedText.replace(/\r\n/g, "").replace(/\r/g, "").replace(/\n/g, "").replace(/\t/g, "    ");
+    this.value = this.value.slice(0, this.cursor) + cleanText + this.value.slice(this.cursor);
+    this.cursor += cleanText.length;
   }
 
   render(width: number): string[] {

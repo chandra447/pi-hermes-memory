@@ -14,6 +14,7 @@ import {
   type SkillBatchActionResult,
 } from "../../src/handlers/skills-command.js";
 import type { SkillIndex, SkillResult } from "../../src/types.js";
+import { assertPiTuiAccepts } from "../helpers/pi-tui-render.js";
 
 const SAMPLE_SKILLS: SkillIndex[] = [
   {
@@ -918,6 +919,33 @@ describe("SkillsManagerModal host compatibility", () => {
     output = modal.render(100).join("\n");
     assert.ok(output.isWellFormed());
     assert.ok(!output.includes("No skills match the current filters/search."));
+  });
+
+  it("renders emoji skill descriptions without exceeding the real Pi TUI viewport", () => {
+    const harness = createModalHarness();
+    const skills: SkillIndex[] = [{
+      skillId: "global:ship-it",
+      scope: "global",
+      fileName: "SKILL.md",
+      path: "/tmp/global/ship-it/SKILL.md",
+      name: "ship-it",
+      displayName: "Ship It",
+      description: "Ship It ✅ ⚡ ✨ ❌ ⭐ and verify the release checklist",
+      created: "2026-05-19",
+      updated: "2026-05-20",
+    }];
+    const modal = new SkillsManagerModal(
+      harness.tui as any,
+      harness.theme as any,
+      buildSkillRows(skills),
+      {
+        moveSelected: async () => ({ skills, summaryLines: ["done"] }),
+        deleteSelected: async () => ({ skills, summaryLines: ["done"] }),
+        close: () => undefined,
+        projectName: "demo-project",
+      },
+    );
+    assertPiTuiAccepts(modal, 100, 60);
   });
 
   it("uses host size when present and tolerates a missing requestRender", () => {

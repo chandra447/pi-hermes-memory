@@ -1,7 +1,7 @@
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import type { ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import stripAnsi from "strip-ansi";
 import {
-  keyHint,
   sliceByColumn,
   truncateToWidth,
   visibleWidth,
@@ -70,6 +70,21 @@ export function normalizeSharedOutputView(input: unknown): SharedOutputView {
   return { summary, expandedText, status };
 }
 
+function expandHint(theme: SharedOutputTheme | undefined, description: string): string {
+  if (typeof piCodingAgent.keyHint === "function") {
+    try {
+      return piCodingAgent.keyHint("app.tools.expand", description);
+    } catch {
+      // Fall through when the host theme or keybindings are unavailable.
+    }
+  }
+  const key = "ctrl+o";
+  if (typeof theme?.fg === "function") {
+    return `${theme.fg("dim", key)}${theme.fg("muted", ` ${description}`)}`;
+  }
+  return `${key} ${description}`;
+}
+
 function themed(
   theme: SharedOutputTheme | undefined,
   status: SharedStatus,
@@ -136,7 +151,7 @@ function renderView(
         : "";
       const fullSummary = `${partialPrefix}${view.summary}`;
       const hasHiddenText = view.expandedText.trim() !== view.summary.trim();
-      const hint = hasHiddenText ? ` (${keyHint("app.tools.expand", "to expand")})` : "";
+      const hint = hasHiddenText ? ` (${expandHint(theme, "to expand")})` : "";
       const hintWidth = visibleWidth(hint);
       const visibleHint = hintWidth < availableWidth ? hint : "";
       const summaryWidth = Math.max(1, availableWidth - visibleWidth(visibleHint));

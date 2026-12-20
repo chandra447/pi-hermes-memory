@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: Hosts without a separate terminal UI package
-The extension SHALL load and register its tools, commands, and events on hosts that provide only the extension API and no separate terminal UI package, and its package metadata SHALL declare no dependency on one. Tool result views SHALL render as plain text rows for any viewport width.
+The extension SHALL load and register its tools, commands, and events on hosts that provide only the extension API and no separate terminal UI package, and its package metadata SHALL declare no runtime or peer dependency on one. Tool result views SHALL render as plain text rows for any viewport width.
 
-#### Scenario: Extension package has no terminal UI dependency
+#### Scenario: Extension package has no runtime terminal UI dependency
 - **WHEN** the package manifest is inspected
-- **THEN** it declares no runtime, development, or peer dependency on a separate terminal UI package
+- **THEN** it declares no runtime or peer dependency on a separate terminal UI package
 
 #### Scenario: Expanded results render as padded rows
 - **WHEN** an expanded tool result contains wide characters and ANSI styling at a narrow width

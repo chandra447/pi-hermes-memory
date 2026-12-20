@@ -10,7 +10,7 @@ The extension fails to load on oh-my-pi 19 because the host no longer provides `
 
 ## What Changes
 
-Remove every import of `@earendil-works/pi-tui` from `src/` and remove the peer and development dependencies on it. Replace the used text width, truncation, wrapping, fuzzy matching, key matching, and single-line input helpers with local code that keeps the old behavior, including Kitty CSI-u key encodings and grapheme-safe editing. Render tool results and the `/memory-skills` manager as plain row objects, use host `requestRender` and `size` capabilities only when present, and remove overlay positioning options the new host does not accept. Derive the expand hint locally instead of importing the host's key-hint helper.
+Remove every import of `@earendil-works/pi-tui` from `src/` and remove the peer dependency on it. Keep it only as a development test oracle, never imported by runtime code. Replace the used text width, truncation, wrapping, fuzzy matching, key matching, and single-line input helpers with local code that keeps the old behavior, including exact terminal width tables, Kitty CSI-u key encodings, grapheme-safe editing, word editing, undo and yank, and OSC 8 continuity across wraps. Render tool results and the `/memory-skills` manager as plain row objects, use host `requestRender` and `size` capabilities only when present, reuse the host key hint when available with a local styled fallback, and remove overlay positioning options the new host does not accept.
 
 ## Capabilities
 

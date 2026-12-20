@@ -11,11 +11,12 @@ oh-my-pi 19 replays the host module allowlist and refuses any extension that imp
 ## Decisions
 
 - One local module `src/tui-compat.ts` owns the helpers and the minimal `RowsView` contract. It is mapped to `extension-lifecycle` because it is shared by the skills manager and shared tool result views.
-- Text helpers follow the previous library's behavior: grapheme clusters, wide characters, combining marks, ANSI sequences (CSI, OSC, APC), three-column tabs, ellipsis resets, word wrapping, and active SGR state carried across wrapped lines.
-- Key matching handles legacy sequences, xterm modifyOtherKeys, and Kitty CSI-u sequences, including shifted letters, lock bits, and functional keys. The skills modal decodes Kitty printable characters before direct key comparisons.
-- Cursor movement, forward/backspace deletion, and search input insertion operate on grapheme clusters so split surrogate pairs cannot occur.
+- Text helpers follow the previous library's behavior: grapheme clusters, the same East Asian Width and RGI emoji tables, combining marks, ANSI sequences (CSI, OSC, APC), three-column tabs, ellipsis resets, word wrapping, OSC 8 hyperlink continuity, and active SGR state carried across wrapped lines.
+- Key matching handles legacy sequences, xterm modifyOtherKeys, and Kitty CSI-u sequences, including shifted letters, lock bits, functional keys, and the Kitty active newline mapping. The skills modal decodes Kitty printable characters before direct key comparisons.
+- Search input supports the previous selection, word navigation, deletion, kill/yank, undo, and paste controls, and cursor movement, deletion, and insertion operate on grapheme clusters so split surrogate pairs cannot occur.
+- The upstream terminal UI package stays a development dependency used only as an independent test oracle. Runtime source never imports it, and the package declares no runtime or peer dependency on it.
 - Tool result rows and the skills modal are plain `{ render(width), invalidate() }` objects, which both hosts accept. The skills modal calls `requestRender` and `size` optionally and falls back to the terminal row count or a default height.
-- The hidden-expanded hint is derived locally (`ctrl+o` + description) because the new host no longer exports the old key-hint helper. Overlay positioning options are removed because the new host only accepts the overlay flag.
+- The hidden-expanded hint reuses the host key-hint helper when it exists and falls back to a themed local `ctrl+o` hint when it does not. Overlay positioning options are removed because the new host only accepts the overlay flag.
 - No resources are acquired beyond ordinary in-memory objects; nothing needs release on error, interruption, or shutdown.
 
 ## Risks / Trade-offs

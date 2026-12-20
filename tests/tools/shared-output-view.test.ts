@@ -1,11 +1,12 @@
 import { describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type RowsView } from "../../src/tui-compat.js";
+import { Box, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import {
   createSharedToolResultRenderer,
   type SharedOutputView,
 } from "../../src/tools/shared-output-view.js";
+import { assertPiTuiAccepts } from "../helpers/pi-tui-render.js";
 import {
   memoryResultView,
   searchResultView,
@@ -25,43 +26,8 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-?]*[ -/]*m/g, "");
 }
 
-function renderPlain(component: RowsView, width = 120): string {
+function renderPlain(component: Component, width = 120): string {
   return component.render(width).map((row) => stripAnsi(row).trimEnd()).join("\n");
-}
-
-class TestBox {
-  private readonly children: RowsView[] = [];
-
-  constructor(
-    private readonly paddingX: number,
-    private readonly paddingY: number,
-    private readonly bgFn?: (text: string) => string,
-  ) {}
-
-  addChild(child: RowsView): void {
-    this.children.push(child);
-  }
-
-  render(width: number): string[] {
-    if (this.children.length === 0) return [];
-    const contentWidth = Math.max(1, width - this.paddingX * 2);
-    const leftPad = " ".repeat(this.paddingX);
-    const childLines: string[] = [];
-    for (const child of this.children) {
-      for (const line of child.render(contentWidth)) childLines.push(leftPad + line);
-    }
-    if (childLines.length === 0) return [];
-    const result: string[] = [];
-    for (let index = 0; index < this.paddingY; index++) result.push(this.applyBg("", width));
-    for (const line of childLines) result.push(this.applyBg(line, width));
-    for (let index = 0; index < this.paddingY; index++) result.push(this.applyBg("", width));
-    return result;
-  }
-
-  private applyBg(line: string, width: number): string {
-    const padded = line + " ".repeat(Math.max(0, width - visibleWidth(line)));
-    return this.bgFn ? this.bgFn(padded) : padded;
-  }
 }
 
 function result(text: string, details: Record<string, unknown> = { success: true }) {
@@ -224,7 +190,7 @@ describe("shared tool-result view", () => {
       fg: (_color: string, text: string): string => `\x1b[38;2;145;148;145m${text}\x1b[39m`,
       getBgAnsi: (_color: string): string => backgroundOpen,
     } as any;
-    const box = new TestBox(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
+    const box = new Box(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
     box.addChild(createSharedToolResultRenderer()(
       result("处理中 世界世界世界世界 \x1b[1mvery long partial output\x1b[0m"),
       { expanded: false, isPartial: true },
@@ -248,7 +214,7 @@ describe("shared tool-result view", () => {
       getBgAnsi: (_color: string): string => backgroundOpen,
     } as any;
     const expandedText = "第一行 世界世界世界\x1b[0m继续\n第二行 \x1b[49m背景保留";
-    const box = new TestBox(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
+    const box = new Box(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
     box.addChild(createSharedToolResultRenderer()(
       result(expandedText),
       { expanded: true, isPartial: false },
@@ -393,6 +359,24 @@ describe("tool-specific summaries", () => {
       /Saved · target: failure · category: tool-quirk · 16 entries · 92% — 9271\/10000 chars/,
     );
     assert.doesNotMatch(collapsed, /^failure:/);
+  });
+
+  it("renders emoji results without exceeding the real Pi TUI viewport", () => {
+    const backgroundOpen = "\x1b[48;2;40;50;40m";
+    const theme = {
+      fg: (_color: string, text: string): string => text,
+      getBgAnsi: (_color: string): string => backgroundOpen,
+    } as any;
+    for (const expanded of [false, true]) {
+      const box = new Box(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
+      box.addChild(createSharedToolResultRenderer()(
+        result("✅✅✅✅✅✅✅✅✅✅ 世界 checkbox"),
+        { expanded, isPartial: false },
+        theme,
+        { isError: false },
+      ));
+      assertPiTuiAccepts(box, 40);
+    }
   });
 
   it("renders expanded wide ANSI text as padded rows within the viewport", () => {
