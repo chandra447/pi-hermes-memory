@@ -35,6 +35,9 @@ export interface BackgroundReviewOptions {
 export interface BackgroundReviewDeps {
   runDirectReview?: typeof runDirectMemoryCompletion;
   execChildPrompt?: typeof execChildPrompt;
+  /** Test-only hook: called synchronously when a review is triggered, before
+   * its background fiber starts. */
+  onReviewStarted?: () => void;
   /** Test-only hook: called once runReview() has fully settled (after the
    * fire-and-forget review work completes and activeReview clears),
    * since production callers never await runReview() directly. */
@@ -153,6 +156,7 @@ export function setupBackgroundReview(
   const projectName = options.projectName ?? null;
   const runDirectReview = options.deps?.runDirectReview ?? runDirectMemoryCompletion;
   const execChild = options.deps?.execChildPrompt ?? execChildPrompt;
+  const onReviewStarted = options.deps?.onReviewStarted;
   const onReviewSettled = options.deps?.onReviewSettled;
   const shutdownGraceMs = options.deps?.shutdownGraceMs ?? SESSION_REVIEW_SHUTDOWN_GRACE_MS;
 
@@ -358,6 +362,7 @@ export function setupBackgroundReview(
     // Occupy the in-flight slot before runReview's synchronous preamble so a
     // nested turn_end cannot start a second review.
     reviewActive = true;
+    onReviewStarted?.();
     owner.fork(
       runReview(ctx).pipe(
         Effect.ensuring(
