@@ -34,12 +34,15 @@ file, which is exactly the case being diagnosed.
 
 ## Risks / Trade-offs
 
-- A stale in-memory ledger view (another session appended) reads as unaccounted, which is the
-  conservative direction: it keeps the artifact and reports it.
+- The ledger view is re-read when the file's size or mtime changed, so a removal recorded here cannot
+  outlive a re-add recorded by another session.
 - Two writers appending to the same ledger at once can interleave on rotation. Losing a generation
-  only weakens classification, and every append is a single small write.
+  only weakens classification to unknown, and every append is a single small write.
+- Write-time pruning runs before the current mutation's append, and a crash between publish and
+  append leaves the removal unrecorded. Both read as unaccounted, which keeps the artifact and
+  reports it rather than dropping it.
 - The ledger is a new file on the write path. It is written only when an entry is added or removed,
-  never for a no-op, and it is never read at startup, construction, or prompt rendering.
+  never for a no-op, and it is read only when a retention decision or the report needs it.
 
 ## Migration Plan
 

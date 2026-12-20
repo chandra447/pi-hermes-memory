@@ -16,7 +16,7 @@ export function formatReconcileReport(report: ReconcileReport): string {
   output += `├─ Stores scanned: ${totals.stores}\n`;
   output += `├─ Snapshot-only entries: ${totals.snapshotOnly}\n`;
   output += `├─ Removed deliberately (recorded): ${totals.removed}\n`;
-  output += `├─ Unaccounted (acknowledged, never removed): ${totals.unaccounted}\n`;
+  output += `├─ Unaccounted (acknowledged, no recorded removal): ${totals.unaccounted}\n`;
   output += `├─ Unknown provenance: ${totals.unknown}\n`;
   output += `└─ Recoverable from an archive: ${totals.archived}\n`;
 
@@ -27,7 +27,7 @@ export function formatReconcileReport(report: ReconcileReport): string {
   if (unaccounted.length === 0) {
     output += "\n✅ No unaccounted entries: every snapshot-only entry was either removed deliberately or has no ledger record.\n";
   } else {
-    output += `\n⚠️ Unaccounted entries (${unaccounted.length}):\n`;
+    output += `\n⚠️ Unaccounted entries (${unaccounted.length}) — a manual edit looks the same as a loss:\n`;
     for (const [index, item] of unaccounted.slice(0, MAX_LISTED_ENTRIES).entries()) {
       const archiveNote = item.finding.archives.length > 0 ? " (also in an archive)" : "";
       const connector = index === Math.min(unaccounted.length, MAX_LISTED_ENTRIES) - 1 ? "└─" : "├─";
@@ -63,8 +63,11 @@ export function registerReconcileMemoryCommand(
   pi.registerCommand("memory-reconcile", {
     description: "Report entries that exist only in memory snapshots (read-only)",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      // Trailing arguments are archive files or directories to search for a copy.
-      const archivePaths = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+      // Trailing arguments are archive files or directories to search for a copy;
+      // quotes keep a path with spaces together.
+      const archivePaths = [...String(args ?? "").matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)]
+        .map((match) => match[1] ?? match[2] ?? match[3])
+        .filter(Boolean);
       try {
         const report = await reconcileMemoryArtifacts({ config, globalDir, archivePaths });
         const severity = report.totals.unaccounted > 0 ? "warning" : "info";

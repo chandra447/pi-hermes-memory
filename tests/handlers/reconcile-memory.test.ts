@@ -72,7 +72,7 @@ describe("/memory-reconcile command", { concurrency: 1 }, () => {
       const message = notifications[0].message;
       assert.match(message, /Memory Reconcile/);
       assert.match(message, /Snapshot-only entries: 1/);
-      assert.match(message, /Unaccounted \(acknowledged, never removed\): 1/);
+      assert.match(message, /Unaccounted \(acknowledged, no recorded removal\): 1/);
       assert.match(message, /snapshot only entry/);
       assert.match(message, /Nothing was re-imported/);
     } finally {

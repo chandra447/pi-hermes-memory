@@ -5,12 +5,14 @@ import * as assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { describe, it, beforeEach, afterEach } from "node:test";
 
+import { MemoryStore } from "../../src/store/memory-store.js";
 import { runRecoveryMaintenance } from "../../src/store/recovery-maintenance.js";
 import { appendMemoryLedger, memoryLedgerRecord } from "../../src/store/entry-ledger.js";
 import {
   DEFAULT_MEMORY_CHAR_LIMIT,
   DEFAULT_USER_CHAR_LIMIT,
   MEMORY_FILE,
+  USER_FILE,
 } from "../../src/constants.js";
 import type { MemoryConfig } from "../../src/types.js";
 import { rmTestDir } from "../helpers/cleanup.js";
@@ -41,8 +43,8 @@ function makeConfig(): MemoryConfig {
   };
 }
 
-function retiredPath(index = 0): string {
-  return path.join(globalDir, `.${MEMORY_FILE}.retired-${Date.now() + index}-${randomUUID()}`);
+function retiredPath(index = 0, fileName = MEMORY_FILE): string {
+  return path.join(globalDir, `.${fileName}.retired-${Date.now() + index}-${randomUUID()}`);
 }
 
 async function writeArtifact(filePath: string, content: string, ageMs = 0): Promise<void> {
@@ -95,6 +97,57 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
     assert.deepEqual(result.failedStores, []);
     assert.equal(result.absentEntryArtifactsRetained, 1);
     assert.equal(await fs.readFile(artifact, "utf-8"), lost);
+  });
+
+  it("classifies USER snapshots under the user target, not memory", async () => {
+    await fs.writeFile(path.join(globalDir, USER_FILE), "present user entry", "utf-8");
+    for (let index = 0; index < 32; index++) {
+      await writeArtifact(retiredPath(index, USER_FILE), "present user entry", (index + 2) * 1000);
+    }
+    const lost = retiredPath(1000, USER_FILE);
+    await writeArtifact(lost, "user entry absent from live and ledger", 60_000);
+
+    const result = await runRecoveryMaintenance({ config: makeConfig(), globalDir });
+
+    assert.deepEqual(result.failedStores, []);
+    assert.equal(result.absentEntryArtifactsRetained, 1);
+    assert.equal(await fs.readFile(lost, "utf-8"), "user entry absent from live and ledger");
+  });
+
+  it("applies a recorded USER removal instead of treating it as absent", async () => {
+    await fs.writeFile(path.join(globalDir, USER_FILE), "present user entry", "utf-8");
+    for (let index = 0; index < 32; index++) {
+      await writeArtifact(retiredPath(index, USER_FILE), "present user entry", (index + 2) * 1000);
+    }
+    const removed = "user entry deleted on purpose";
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord("user", "remove", removed)]);
+    const artifact = retiredPath(1000, USER_FILE);
+    await writeArtifact(artifact, removed, 60_000);
+
+    const result = await runRecoveryMaintenance({ config: makeConfig(), globalDir });
+
+    assert.deepEqual(result.failedStores, []);
+    assert.equal(result.absentEntryArtifactsRetained, 0);
+    assert.equal(result.absentEntryArtifactsDropped, 0);
+    await assert.rejects(fs.access(artifact));
+  });
+
+  it("re-reads the ledger when another session re-added an entry", async () => {
+    const raw = "removed here, re-added elsewhere";
+    const store = new MemoryStore(makeConfig());
+    await store.loadFromDisk();
+    await store.add("memory", raw);
+    await store.remove("memory", raw);
+    const artifact = retiredPath(1000);
+    await writeArtifact(artifact, raw, 60_000);
+
+    // A second session re-adds the entry. This store's cached ledger still says
+    // "removed", so the sweep has to notice the file changed.
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord("memory", "ack", raw, Date.now() + 1000)]);
+    const result = await store.maintainRecoveryFiles();
+
+    assert.equal(result.absentEntryArtifactsRetained, 1);
+    assert.equal(await fs.readFile(artifact, "utf-8"), raw);
   });
 
   it("keeps an entry that was re-added after its removal", async () => {

@@ -5,7 +5,7 @@ The extension SHALL register `/memory-reconcile` to scan the global and project 
 
 #### Scenario: Classification and totals
 - **WHEN** a store has a snapshot entry that is live, one the ledger recorded as removed, one it acknowledged without removing, and one with no record
-- **THEN** the report shows `Snapshot-only entries: 3`, `Removed deliberately (recorded): 1`, `Unaccounted (acknowledged, never removed): 1`, and `Unknown provenance: 1`
+- **THEN** the report shows `Snapshot-only entries: 3`, `Removed deliberately (recorded): 1`, `Unaccounted (acknowledged, no recorded removal): 1`, and `Unknown provenance: 1`
 - **AND** it lists the unaccounted entry with its store label, target, and the snapshot file name
 
 #### Scenario: Nothing unaccounted

@@ -50,6 +50,7 @@ import {
   conflictArtifactPattern,
 } from "./memory-artifacts.ts";
 import {
+  MEMORY_LEDGER_FILE,
   appendMemoryLedger,
   memoryLedgerRecord,
   readMemoryLedger,
@@ -197,6 +198,7 @@ export class MemoryStore {
   private overflowSince: Partial<Record<"memory" | "user" | "failure", number>> = {};
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
   private ledgerState: MemoryLedgerState | null = null;
+  private ledgerStampValue: string | undefined;
 
   constructor(private config: MemoryConfig) {}
 
@@ -1380,15 +1382,30 @@ export class MemoryStore {
     return memoryEntryIdentity(raw);
   }
 
+  /**
+   * Ledger view for this store, re-read when the file changed under us so a
+   * removal recorded by one session cannot outlive a re-add from another.
+   */
   private async loadLedgerState(): Promise<MemoryLedgerState> {
-    if (!this.ledgerState) {
+    const stamp = await this.ledgerStamp();
+    if (!this.ledgerState || this.ledgerStampValue !== stamp) {
       try {
         this.ledgerState = await readMemoryLedger(this.memoryDir);
       } catch {
         this.ledgerState = { acknowledged: new Set(), removed: new Set() };
       }
+      this.ledgerStampValue = stamp;
     }
     return this.ledgerState;
+  }
+
+  private async ledgerStamp(): Promise<string> {
+    try {
+      const state = await fs.stat(path.join(this.memoryDir, MEMORY_LEDGER_FILE));
+      return `${state.size}:${state.mtimeMs}`;
+    } catch {
+      return "missing";
+    }
   }
 
   /**
@@ -1425,8 +1442,10 @@ export class MemoryStore {
           state.acknowledged.add(record.id);
         }
       }
+      this.ledgerStampValue = await this.ledgerStamp();
     } catch {
       this.ledgerState = null;
+      this.ledgerStampValue = undefined;
     }
   }
 
@@ -1818,17 +1837,21 @@ export class MemoryStore {
   /** An absent entry only counts as unexplained when the ledger has no removal for it. */
   private async artifactHasAbsentEntry(
     artifactPath: string,
+    target: "memory" | "user" | "failure",
     liveIds: Set<string>,
-    removedIds: Set<string>,
+    removedIds: () => Promise<Set<string>>,
     strict = false,
   ): Promise<boolean> {
     try {
       const state = await fs.lstat(artifactPath);
       if (!state.isFile() || state.size > RECOVERY_MAX_BYTES) return false;
       const raw = await fs.readFile(artifactPath, "utf-8");
-      return this.decodeArtifactEntries(raw).some((entry) => {
-        const id = memoryEntryId(this.ledgerTargetFor(artifactPath), entry);
-        return !liveIds.has(id) && !removedIds.has(id);
+      const entries = this.decodeArtifactEntries(raw);
+      if (entries.every((entry) => liveIds.has(memoryEntryId(target, entry)))) return false;
+      const removals = await removedIds();
+      return entries.some((entry) => {
+        const id = memoryEntryId(target, entry);
+        return !liveIds.has(id) && !removals.has(id);
       });
     } catch (error) {
       if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -1846,17 +1869,19 @@ export class MemoryStore {
 
   private async pruneArtifactCandidates(
     candidates: Array<{ path: string; state: { mtimeMs: number; size: number } }>,
+    target: "memory" | "user" | "failure",
     liveIds: Set<string>,
     limits: { maxCount: number; maxBytes: number; ageCutoffMs: number },
     strict = false,
   ): Promise<RecoveryPruneCounts> {
     const counts: RecoveryPruneCounts = { absentEntryArtifactsRetained: 0, absentEntryArtifactsDropped: 0 };
-    const removalIds = await this.removedEntryIds();
+    // The ledger is read only when a candidate reaches a keep-or-unlink decision.
+    const removedIds = () => this.removedEntryIds();
     const absenceCache = new Map<string, Promise<boolean>>();
     const isAbsent = (item: { path: string }): Promise<boolean> => {
       let pending = absenceCache.get(item.path);
       if (!pending) {
-        pending = this.artifactHasAbsentEntry(item.path, liveIds, removalIds, strict);
+        pending = this.artifactHasAbsentEntry(item.path, target, liveIds, removedIds, strict);
         absenceCache.set(item.path, pending);
       }
       return pending;
@@ -1974,7 +1999,7 @@ export class MemoryStore {
       const candidates = retired
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort((left, right) => right.state.mtimeMs - left.state.mtimeMs);
-      const retiredCounts = await this.pruneArtifactCandidates(candidates, liveKeys, {
+      const retiredCounts = await this.pruneArtifactCandidates(candidates, ledgerTarget, liveKeys, {
         maxCount: RETIRED_RECOVERY_MAX_COUNT,
         maxBytes: RETIRED_RECOVERY_MAX_BYTES,
         ageCutoffMs: maxAgeCutoff,
@@ -1997,7 +2022,7 @@ export class MemoryStore {
       const conflictCandidates = conflicts
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort((left, right) => right.state.mtimeMs - left.state.mtimeMs);
-      const conflictCounts = await this.pruneArtifactCandidates(conflictCandidates, liveKeys, {
+      const conflictCounts = await this.pruneArtifactCandidates(conflictCandidates, ledgerTarget, liveKeys, {
         maxCount: CONFLICT_MAX_COUNT,
         maxBytes: CONFLICT_MAX_BYTES,
         ageCutoffMs: conflictMaxAgeCutoff,

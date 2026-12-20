@@ -129,8 +129,8 @@ async function collectArchiveIds(
         await addFile(archivePath);
         continue;
       }
+      // Include dotfiles: a copied memory directory keeps its snapshots as hidden siblings.
       for (const name of await fs.readdir(archivePath)) {
-        if (name.startsWith(".")) continue;
         await addFile(path.join(archivePath, name));
       }
     } catch (error) {

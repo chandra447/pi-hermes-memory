@@ -37,6 +37,10 @@ Before retention unlinks a retired or conflict artifact, the store SHALL compare
 - **WHEN** 32 present-only retired artifacts fill the count budget and an older artifact holds an entry the ledger acknowledged and never removed
 - **THEN** retention keeps that artifact in place of one present-only artifact and reports one retained absent-entry artifact
 
+#### Scenario: Classification follows the live file's target
+- **WHEN** a USER.md or failures.md snapshot holds an entry absent from that live file
+- **THEN** the entry is compared under `user` or `failure`, not `memory`, so an unrecorded removal stays absent and a recorded one is reconciled
+
 #### Scenario: Hard age limit still removes absent-entry artifact
 - **WHEN** a retired or conflict artifact older than 30 days contains an entry absent from the live file
 - **THEN** retention unlinks it, reports it as dropped, and keeps the existing age guarantee
