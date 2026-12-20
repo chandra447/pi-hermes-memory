@@ -9,8 +9,12 @@
 
 import * as fs from "node:fs/promises";
 import type { Stats } from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { measureLifecycle } from "../lifecycle-timing.ts";
 import { scanContent } from "./content-scanner.ts";
+import { canonicalStoragePath } from "./canonical-storage-path.ts";
+import { withMarkdownMutationLock } from "./markdown-mutation-lock.ts";
 import {
   buildSkillId,
   exists,
@@ -37,6 +41,19 @@ interface SkillStoreOptions {
   projectName?: string | null;
   legacySkillsDir?: string;
   migrationSentinelPath?: string;
+  /**
+   * Parent directory for the shared skill lock database. Production binds this
+   * to the agent root, never a configurable memory directory that may live in
+   * a repository. Defaults to the global skills directory's parent.
+   */
+  lockBaseDir?: string;
+}
+
+interface ProjectContextSnapshot {
+  projectName: string | null;
+  projectSkillsDir: string | null;
+  projectReadDirs: string[];
+  repoWriteBoundary: string | null;
 }
 
 /** Extra context for the project roots bound by `setProjectContext`. */
@@ -125,6 +142,32 @@ async function realpathNearestExisting(target: string): Promise<string> {
 
 function isPathInside(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent + path.sep);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Write a file through a temporary sibling and rename. The temporary file is
+ * removed whenever the write or rename fails so a partial write never leaves
+ * debris beside the destination.
+ */
+export async function writeFileAtomically(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tempFile = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  let committed = false;
+  try {
+    await fs.writeFile(tempFile, content, "utf-8");
+    await fs.rename(tempFile, filePath);
+    committed = true;
+  } finally {
+    if (!committed) await fs.unlink(tempFile).catch(() => {});
+  }
 }
 
 function looksLikeJsonArray(content: string): boolean {
@@ -232,10 +275,12 @@ export class SkillStore {
   private repoWriteTrusted: boolean;
   private legacySkillsDir: string;
   private migrationSentinelPath: string;
+  private lockBaseDir: string;
 
   constructor(options: SkillStoreOptions = {}) {
     const agentRoot = AGENT_ROOT;
     this.globalSkillsDir = options.globalSkillsDir ?? path.join(agentRoot, "pi-hermes-memory", "skills");
+    this.lockBaseDir = options.lockBaseDir ?? path.dirname(this.globalSkillsDir);
     this.piGlobalSkillsDir = options.piGlobalSkillsDir ?? path.join(agentRoot, "skills");
     this.projectSkillsDir = options.projectSkillsDir ?? null;
     this.projectReadDirs = options.projectReadDirs ?? [];
@@ -303,28 +348,52 @@ export class SkillStore {
   }
 
   async migrateLegacySkills(): Promise<LegacySkillMigrationResult> {
-    const result: LegacySkillMigrationResult = { migrated: 0, skipped: 0, warnings: [] };
+    return measureLifecycle("skills.migrate-legacy", async () => {
+      const result: LegacySkillMigrationResult = { migrated: 0, skipped: 0, warnings: [] };
 
-    // Always normalize flat markdown files under the global skills root,
-    // even when a previous migration sentinel already exists.
-    await this.migrateFlatMarkdownInGlobalSkillsDir(result);
+      try {
+        // Steady state and empty installs must not pay for a lock database:
+        // only enter the migration lock when there is real migration work.
+        const flatFiles = await this.listFlatMarkdownFiles();
+        const sentinelExists = await exists(this.migrationSentinelPath);
+        const legacyPending = !sentinelExists && await exists(this.legacySkillsDir);
+        if (flatFiles.length === 0 && !legacyPending) {
+          if (!sentinelExists) {
+            await writeFileAtomically(this.migrationSentinelPath, `${new Date().toISOString()}\n`);
+          }
+          return result;
+        }
 
-    if (await exists(this.migrationSentinelPath)) return result;
+        await this.withScopedSkillLock("migration", async () => {
+          // Re-check inside the lock: a concurrent session may have finished.
+          // Flat files are always normalized, even when the sentinel exists.
+          await this.migrateFlatMarkdownInGlobalSkillsDir(result);
+          if (await exists(this.migrationSentinelPath)) return;
 
-    await fs.mkdir(path.dirname(this.migrationSentinelPath), { recursive: true });
-
-    // Only this migration's own warnings may hold back its sentinel — a
-    // permanently shadowed skill reported above must not make it retry forever.
-    const warningsBefore = result.warnings.length;
-    try {
-      await this.migrateLegacyMarkdownSkills(result);
-    } finally {
-      if (result.warnings.length === warningsBefore) {
-        await fs.writeFile(this.migrationSentinelPath, `${new Date().toISOString()}\n`, "utf-8");
+          // Only this migration's own warnings may hold back its sentinel — a
+          // permanently shadowed skill reported above must not make it retry forever.
+          const warningsBefore = result.warnings.length;
+          await this.migrateLegacyMarkdownSkills(result);
+          if (result.warnings.length === warningsBefore) {
+            await writeFileAtomically(this.migrationSentinelPath, `${new Date().toISOString()}\n`);
+          }
+        });
+      } catch (error) {
+        // A thrown migration or lock failure must not write the sentinel, so a
+        // later run retries; session startup stays non-fatal.
+        result.warnings.push(`Skill migration did not complete: ${errorMessage(error)}`);
       }
-    }
 
-    return result;
+      return result;
+    });
+  }
+
+  private async listFlatMarkdownFiles(): Promise<string[]> {
+    if (!await exists(this.globalSkillsDir)) return [];
+    const files = await fs.readdir(this.globalSkillsDir);
+    return files
+      .filter((file) => file.endsWith(".md") && file !== "SKILL.md")
+      .sort();
   }
 
   private async migrateLegacyMarkdownSkills(result: LegacySkillMigrationResult): Promise<void> {
@@ -362,57 +431,82 @@ export class SkillStore {
           body: parsed.body || `# ${slug}\n`,
         };
 
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-        await this.atomicWrite(targetPath, formatFrontmatter(skillDoc));
-        result.migrated++;
+        await this.withSkillLock(targetPath, async () => {
+          if (await exists(targetPath)) {
+            result.skipped++;
+            return;
+          }
+          await fs.mkdir(path.dirname(targetPath), { recursive: true });
+          await writeFileAtomically(targetPath, formatFrontmatter(skillDoc));
+          result.migrated++;
+        });
       } catch (error) {
-        result.warnings.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+        result.warnings.push(`${file}: ${errorMessage(error)}`);
       }
     }
   }
 
   private async migrateFlatMarkdownInGlobalSkillsDir(result: LegacySkillMigrationResult): Promise<void> {
-    if (!await exists(this.globalSkillsDir)) return;
-
-    const files = (await fs.readdir(this.globalSkillsDir))
-      .filter((file) => file.endsWith(".md") && file !== "SKILL.md")
-      .sort();
+    const files = await this.listFlatMarkdownFiles();
 
     for (const file of files) {
       const legacyPath = path.join(this.globalSkillsDir, file);
       try {
-        const raw = await fs.readFile(legacyPath, "utf-8");
-        const parsed = parseFrontmatter(raw);
+        // Discover the destination lock target from a provisional read; the
+        // authoritative read happens again under both the source and the
+        // destination locks so a concurrent patch cannot be overwritten.
         const fallbackSlug = slugify(path.basename(file, ".md"));
-        const slug = slugify(parsed.meta.name || fallbackSlug);
-        if (!slug) {
-          result.skipped++;
-          continue;
+        let provisionalSlug = fallbackSlug;
+        try {
+          const probe = parseFrontmatter(await fs.readFile(legacyPath, "utf-8"));
+          provisionalSlug = slugify(probe.meta.name || fallbackSlug);
+        } catch {
+          // Unreadable source: lock the fallback destination and report the
+          // read failure inside the lock, preserving retry behavior.
         }
+        const provisionalTarget = provisionalSlug
+          ? path.join(this.globalSkillsDir, provisionalSlug, "SKILL.md")
+          : null;
+        const lockPaths = provisionalTarget ? [legacyPath, provisionalTarget] : [legacyPath];
 
-        const targetPath = path.join(this.globalSkillsDir, slug, "SKILL.md");
-        if (await exists(targetPath)) {
+        await this.withSkillLocks(lockPaths, async () => {
+          const raw = await fs.readFile(legacyPath, "utf-8");
+          const parsed = parseFrontmatter(raw);
+          const slug = slugify(parsed.meta.name || fallbackSlug);
+          if (!slug) {
+            result.skipped++;
+            return;
+          }
+
+          const targetPath = path.join(this.globalSkillsDir, slug, "SKILL.md");
+          if (targetPath !== provisionalTarget) {
+            result.warnings.push(`${file}: skill destination changed during migration; retrying later`);
+            return;
+          }
+
+          if (await exists(targetPath)) {
+            await fs.rm(legacyPath, { force: true });
+            result.skipped++;
+            return;
+          }
+
+          const skillDoc = {
+            name: slug,
+            displayName: parsed.meta.display_name?.trim() || parsed.meta.name?.trim() || undefined,
+            description: parsed.meta.description?.trim() || `Migrated legacy skill: ${slug}`,
+            version: Number.parseInt(parsed.meta.version || "1", 10) || 1,
+            created: parsed.meta.created || today(),
+            updated: parsed.meta.updated || today(),
+            body: parsed.body || `# ${slug}\n`,
+          };
+
+          await fs.mkdir(path.dirname(targetPath), { recursive: true });
+          await writeFileAtomically(targetPath, formatFrontmatter(skillDoc));
           await fs.rm(legacyPath, { force: true });
-          result.skipped++;
-          continue;
-        }
-
-        const skillDoc = {
-          name: slug,
-          displayName: parsed.meta.display_name?.trim() || parsed.meta.name?.trim() || undefined,
-          description: parsed.meta.description?.trim() || `Migrated legacy skill: ${slug}`,
-          version: Number.parseInt(parsed.meta.version || "1", 10) || 1,
-          created: parsed.meta.created || today(),
-          updated: parsed.meta.updated || today(),
-          body: parsed.body || `# ${slug}\n`,
-        };
-
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-        await this.atomicWrite(targetPath, formatFrontmatter(skillDoc));
-        await fs.rm(legacyPath, { force: true });
-        result.migrated++;
+          result.migrated++;
+        });
       } catch (error) {
-        result.warnings.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+        result.warnings.push(`${file}: ${errorMessage(error)}`);
       }
     }
   }
@@ -481,97 +575,103 @@ export class SkillStore {
     }
 
     const skillId = buildSkillId(resolvedScope, slug, this.projectName);
-    const existing = await this.findLocationById(skillId);
-    if (existing) {
-      return {
-        success: false,
-        error: `Skill '${slug}' already exists (${skillId}). Use 'patch' or 'update' to update it.`,
-        conflictType: "duplicate",
-        similarSkillIds: [skillId],
-        suggestedAction: "patch",
-      };
-    }
-
-    if (resolvedScope === "global") {
-      const similarSkillIds = await this.findSimilarGlobalSkillIds(slug, description);
-      if (similarSkillIds.length > 0) {
-        const targetId = similarSkillIds[0];
-        return {
-          success: false,
-          error: `A similar global skill already exists (${targetId}). Enhance the existing skill with new learnings/failures using 'patch' or 'update' instead of creating a duplicate.`,
-          conflictType: "similar",
-          similarSkillIds,
-          suggestedAction: "patch",
-        };
-      }
-
-      const collidingNameSkillIds = await this.findNameCollisionGlobalSkillIds(slug, description);
-      if (collidingNameSkillIds.length > 0) {
-        const targetId = collidingNameSkillIds[0];
-        return {
-          success: false,
-          error: `A near-name global skill already exists (${targetId}) but with different intent. Use a clearer differentiated name for the new skill, or patch/update the existing skill if the intent is actually the same.`,
-          conflictType: "name-collision",
-          similarSkillIds: collidingNameSkillIds,
-          suggestedAction: "rename",
-        };
-      }
-
-      const shadowedBy = await this.findShadowingPiGlobalSkill(slug);
-      if (shadowedBy) {
-        return {
-          success: false,
-          error: `Pi already loads a global skill named '${slug}' from ${shadowedBy}. `
-            + `Pi keys skills by name and loads its own root first, so a skill written to `
-            + `${path.join(this.globalSkillsDir, slug, "SKILL.md")} would never be the copy in effect. `
-            + `Choose a different name, or edit ${shadowedBy} directly.`,
-          conflictType: "name-collision",
-          suggestedAction: "rename",
-        };
-      }
-    }
 
     // In repo mode the write root is the repository's own `.agents/skills`, and
     // Pi loads it only after the project is trusted. Writing without trust
-    // would create a skill the agent never sees, so refuse instead of silently
-    // writing somewhere else.
+    // would create a skill the agent never sees, so refuse before acquiring a
+    // lock or touching the repository.
     const untrusted = resolvedScope === "project" ? this.untrustedRepoRefusal() : null;
     if (untrusted) return { success: false, error: untrusted };
 
-    // Anything already sitting at `<root>/<slug>` claims the destination. Only
-    // a discoverable SKILL.md used to block the write, so a symlink or a stale
-    // directory made `create` write through it (potentially outside the repo).
-    const prepared = await this.prepareWriteDirectory(root, slug);
-    if ("error" in prepared) {
-      return {
-        success: false,
-        error: `Cannot create '${slug}' as a ${resolvedScope} skill: ${prepared.error}. Remove or rename it before saving a skill there.`,
-        conflictType: "duplicate",
-      };
+    const filePath = path.join(root, slug, "SKILL.md");
+    const pinnedContext = this.captureProjectContext();
+    try {
+      return await this.withSkillLock(filePath, async () => {
+        if (this.projectContextChanged(pinnedContext)) return this.projectChangedResult("create", slug);
+        // Trust can be revoked while this create waits for its lock.
+        const untrustedNow = resolvedScope === "project" ? this.untrustedRepoRefusal() : null;
+        if (untrustedNow) return { success: false, error: untrustedNow };
+
+        const existing = await this.findLocationById(skillId);
+        if (existing) return this.duplicateSkillResult(slug, skillId);
+
+        if (resolvedScope === "global") {
+          const similarSkillIds = await this.findSimilarGlobalSkillIds(slug, description);
+          if (similarSkillIds.length > 0) {
+            const targetId = similarSkillIds[0];
+            return {
+              success: false,
+              error: `A similar global skill already exists (${targetId}). Enhance the existing skill with new learnings/failures using 'patch' or 'update' instead of creating a duplicate.`,
+              conflictType: "similar",
+              similarSkillIds,
+              suggestedAction: "patch",
+            };
+          }
+
+          const collidingNameSkillIds = await this.findNameCollisionGlobalSkillIds(slug, description);
+          if (collidingNameSkillIds.length > 0) {
+            const targetId = collidingNameSkillIds[0];
+            return {
+              success: false,
+              error: `A near-name global skill already exists (${targetId}) but with different intent. Use a clearer differentiated name for the new skill, or patch/update the existing skill if the intent is actually the same.`,
+              conflictType: "name-collision",
+              similarSkillIds: collidingNameSkillIds,
+              suggestedAction: "rename",
+            };
+          }
+
+          const shadowedBy = await this.findShadowingPiGlobalSkill(slug);
+          if (shadowedBy) {
+            return {
+              success: false,
+              error: `Pi already loads a global skill named '${slug}' from ${shadowedBy}. `
+                + `Pi keys skills by name and loads its own root first, so a skill written to `
+                + `${path.join(this.globalSkillsDir, slug, "SKILL.md")} would never be the copy in effect. `
+                + `Choose a different name, or edit ${shadowedBy} directly.`,
+              conflictType: "name-collision",
+              suggestedAction: "rename",
+            };
+          }
+        }
+
+        // Anything already sitting at `<root>/<slug>` claims the destination. Only
+        // a discoverable SKILL.md used to block the write, so a symlink or a stale
+        // directory made `create` write through it (potentially outside the repo).
+        const prepared = await this.prepareWriteDirectory(root, slug);
+        if ("error" in prepared) {
+          return {
+            success: false,
+            error: `Cannot create '${slug}' as a ${resolvedScope} skill: ${prepared.error}. Remove or rename it before saving a skill there.`,
+            conflictType: "duplicate",
+          };
+        }
+
+        const targetPath = path.join(prepared.dir, "SKILL.md");
+        const displayName = name;
+        const storedName = slug;
+        const stamp = today();
+        await writeFileAtomically(targetPath, formatFrontmatter({
+          name: storedName,
+          displayName,
+          description,
+          version: 1,
+          created: stamp,
+          updated: stamp,
+          body,
+        }));
+
+        return {
+          success: true,
+          message: `Skill '${displayName}' created as a ${resolvedScope} skill.`,
+          fileName: path.basename(targetPath),
+          skillId,
+          scope: resolvedScope,
+          path: targetPath,
+        };
+      });
+    } catch (error) {
+      return { success: false, error: this.mutationLockFailure("create", skillId, error) };
     }
-
-    const filePath = path.join(prepared.dir, "SKILL.md");
-    const displayName = name;
-    const storedName = slug;
-    const stamp = today();
-    await this.atomicWrite(filePath, formatFrontmatter({
-      name: storedName,
-      displayName,
-      description,
-      version: 1,
-      created: stamp,
-      updated: stamp,
-      body,
-    }));
-
-    return {
-      success: true,
-      message: `Skill '${displayName}' created as a ${resolvedScope} skill.`,
-      fileName: path.basename(filePath),
-      skillId,
-      scope: resolvedScope,
-      path: filePath,
-    };
   }
 
   /**
@@ -605,7 +705,7 @@ export class SkillStore {
       if (raw.replace(/^\uFEFF/, "").trimStart().startsWith("---")) {
         return { error: `${rewritten.error} Refusing to rewrite ${doc.path}.` };
       }
-      await this.atomicWrite(doc.path, formatFrontmatter({
+      await writeFileAtomically(doc.path, formatFrontmatter({
         name: doc.name,
         displayName: doc.displayName,
         description: typeof updates.description === "string" ? updates.description : doc.description,
@@ -617,7 +717,7 @@ export class SkillStore {
       return { path: doc.path };
     }
 
-    await this.atomicWrite(doc.path, rewritten.raw);
+    await writeFileAtomically(doc.path, rewritten.raw);
     return { path: doc.path };
   }
 
@@ -632,58 +732,69 @@ export class SkillStore {
     const scanError = scanContent(content);
     if (scanError) return { success: false, error: scanError };
 
-    const doc = await this.loadSkill(skillId);
-    if (!doc) {
-      const hidden = await this.hiddenRepoSkillRefusal(skillId);
-      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
-    }
+    const resolved = await this.resolveMutableLocation(skillId);
+    if ("error" in resolved) return { success: false, error: resolved.error };
+    const { location } = resolved;
+    const pinnedContext = this.captureProjectContext();
 
-    const untrusted = this.repoRootMutationRefusal(doc.path);
-    if (untrusted) return { success: false, error: untrusted };
+    try {
+      return await this.withSkillLock(location.path, async () => {
+        if (this.projectContextChanged(pinnedContext)) return this.projectChangedResult("update", skillId);
+        const untrustedNow = this.repoRootMutationRefusal(location.path);
+        if (untrustedNow) return { success: false, error: untrustedNow };
+        const doc = await this.readLocation(location);
+        if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
 
-    const sectionHeader = `## ${sectionName}`;
-    const lines = doc.body.split("\n");
-    let found = false;
-    const result: string[] = [];
+        const untrusted = this.repoRootMutationRefusal(doc.path);
+        if (untrusted) return { success: false, error: untrusted };
 
-    for (let i = 0; i < lines.length; i++) {
-      if (isExactSectionHeader(lines[i], sectionName)) {
-        result.push(sectionHeader);
-        // Preserve multi-line body as discrete lines so later headers stay exact.
-        for (const bodyLine of content.split("\n")) {
-          result.push(bodyLine);
+        const sectionHeader = `## ${sectionName}`;
+        const lines = doc.body.split("\n");
+        let found = false;
+        const result: string[] = [];
+
+        for (let i = 0; i < lines.length; i++) {
+          if (isExactSectionHeader(lines[i], sectionName)) {
+            result.push(sectionHeader);
+            // Preserve multi-line body as discrete lines so later headers stay exact.
+            for (const bodyLine of content.split("\n")) {
+              result.push(bodyLine);
+            }
+            found = true;
+            i++;
+            while (i < lines.length && !lines[i].trim().startsWith("## ")) i++;
+            if (i < lines.length) result.push(lines[i]);
+          } else {
+            result.push(lines[i]);
+          }
         }
-        found = true;
-        i++;
-        while (i < lines.length && !lines[i].trim().startsWith("## ")) i++;
-        if (i < lines.length) result.push(lines[i]);
-      } else {
-        result.push(lines[i]);
-      }
+
+        if (!found) {
+          if (result.length > 0 && result[result.length - 1] !== "") result.push("");
+          result.push(sectionHeader);
+          for (const bodyLine of content.split("\n")) {
+            result.push(bodyLine);
+          }
+        }
+
+        const written = await this.rewriteSkillFile(doc, {
+          version: doc.version + 1,
+          updated: today(),
+        }, result.join("\n").trim());
+        if ("error" in written) return { success: false, error: written.error };
+
+        return {
+          success: true,
+          message: `Skill '${doc.displayName || doc.name}' section '${sectionName}' updated.`,
+          fileName: doc.fileName,
+          skillId: doc.skillId,
+          scope: doc.scope,
+          path: doc.path,
+        };
+      });
+    } catch (error) {
+      return { success: false, error: this.mutationLockFailure("update", skillId, error) };
     }
-
-    if (!found) {
-      if (result.length > 0 && result[result.length - 1] !== "") result.push("");
-      result.push(sectionHeader);
-      for (const bodyLine of content.split("\n")) {
-        result.push(bodyLine);
-      }
-    }
-
-    const written = await this.rewriteSkillFile(doc, {
-      version: doc.version + 1,
-      updated: today(),
-    }, result.join("\n").trim());
-    if ("error" in written) return { success: false, error: written.error };
-
-    return {
-      success: true,
-      message: `Skill '${doc.displayName || doc.name}' section '${sectionName}' updated.`,
-      fileName: doc.fileName,
-      skillId: doc.skillId,
-      scope: doc.scope,
-      path: doc.path,
-    };
   }
 
   async edit(skillId: string, description: string, body: string): Promise<SkillResult> {
@@ -694,236 +805,293 @@ export class SkillStore {
       return { success: false, error: "At least one of description or body is required." };
     }
 
-    const doc = await this.loadSkill(skillId);
-    if (!doc) {
-      const hidden = await this.hiddenRepoSkillRefusal(skillId);
-      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    const resolved = await this.resolveMutableLocation(skillId);
+    if ("error" in resolved) return { success: false, error: resolved.error };
+    const { location } = resolved;
+    const pinnedContext = this.captureProjectContext();
+
+    try {
+      return await this.withSkillLock(location.path, async () => {
+        if (this.projectContextChanged(pinnedContext)) return this.projectChangedResult("update", skillId);
+        const untrustedNow = this.repoRootMutationRefusal(location.path);
+        if (untrustedNow) return { success: false, error: untrustedNow };
+        const doc = await this.readLocation(location);
+        if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+
+        const untrusted = this.repoRootMutationRefusal(doc.path);
+        if (untrusted) return { success: false, error: untrusted };
+
+        const newDescription = description || doc.description;
+        const newBody = body || doc.body;
+        const scanError = scanContent(`${newDescription} ${newBody}`);
+        if (scanError) return { success: false, error: scanError };
+
+        const written = await this.rewriteSkillFile(doc, {
+          description: newDescription,
+          version: doc.version + 1,
+          updated: today(),
+        }, newBody);
+        if ("error" in written) return { success: false, error: written.error };
+
+        return {
+          success: true,
+          message: `Skill '${doc.displayName || doc.name}' updated.`,
+          fileName: doc.fileName,
+          skillId: doc.skillId,
+          scope: doc.scope,
+          path: doc.path,
+        };
+      });
+    } catch (error) {
+      return { success: false, error: this.mutationLockFailure("update", skillId, error) };
     }
-
-    const untrusted = this.repoRootMutationRefusal(doc.path);
-    if (untrusted) return { success: false, error: untrusted };
-
-    const newDescription = description || doc.description;
-    const newBody = body || doc.body;
-    const scanError = scanContent(`${newDescription} ${newBody}`);
-    if (scanError) return { success: false, error: scanError };
-
-    const written = await this.rewriteSkillFile(doc, {
-      description: newDescription,
-      version: doc.version + 1,
-      updated: today(),
-    }, newBody);
-    if ("error" in written) return { success: false, error: written.error };
-
-    return {
-      success: true,
-      message: `Skill '${doc.displayName || doc.name}' updated.`,
-      fileName: doc.fileName,
-      skillId: doc.skillId,
-      scope: doc.scope,
-      path: doc.path,
-    };
   }
 
   async move(skillId: string, targetScope: SkillScope): Promise<SkillResult> {
-    const doc = await this.loadSkill(skillId);
-    if (!doc) {
-      const hidden = await this.hiddenRepoSkillRefusal(skillId);
-      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    const resolved = await this.resolveMutableLocation(skillId);
+    if ("error" in resolved) return { success: false, error: resolved.error };
+    const { location } = resolved;
+
+    // A target trust refusal must land before locking. A same-scope move is a
+    // no-op, so only gate when the scope would actually change.
+    if (targetScope !== location.scope) {
+      const targetUntrusted = targetScope === "project" ? this.untrustedRepoRefusal() : null;
+      if (targetUntrusted) return { success: false, error: targetUntrusted };
     }
 
-    const parsed = parseSkillId(skillId);
-    if (!parsed) return { success: false, error: `Skill '${skillId}' is invalid.` };
-
-    if (doc.scope === targetScope) {
-      return {
-        success: true,
-        message: `Skill '${doc.displayName || doc.name}' is already ${targetScope}.`,
-        fileName: doc.fileName,
-        skillId: doc.skillId,
-        scope: doc.scope,
-        path: doc.path,
-      };
-    }
-
-    // Either end of a move can touch the repo write root: the target in repo
-    // mode, the source when the skill already lives there. Both are gated.
-    const untrusted = this.isInRepoWriteRoot(doc.path) || targetScope === "project"
-      ? this.untrustedRepoRefusal()
+    // Lock both endpoints so a concurrent create/move/delete of the destination
+    // cannot race the recheck inside the lock. The helpers sort and dedupe the
+    // canonical identities, so opposite moves cannot deadlock.
+    const parsedForLock = parseSkillId(skillId);
+    const pinnedContext = this.captureProjectContext();
+    const targetRootForLock = this.getScopeRoot(targetScope);
+    const targetPathForLock = parsedForLock && targetRootForLock
+      ? path.join(targetRootForLock, parsedForLock.slug, "SKILL.md")
       : null;
-    if (untrusted) return { success: false, error: untrusted };
-
-    const targetRoot = this.getScopeRoot(targetScope);
-    if (!targetRoot) {
-      return { success: false, error: "Project skills require an active project." };
-    }
-
-    const targetSkillId = buildSkillId(targetScope, parsed.slug, this.projectName);
-    const targetPath = path.join(targetRoot, parsed.slug, "SKILL.md");
-
-    // A target scope can have several roots (repo write root + read-only home
-    // store in repo mode). Only checking the write root would let a move
-    // silently shadow a home-stored skill of the same slug, because the write
-    // root wins the de-duplication in collectLocations() (#329).
-    const existingTarget = await this.findLocationById(targetSkillId);
-    if (existingTarget && path.resolve(existingTarget.path) !== path.resolve(doc.path)) {
-      const writeRoot = path.resolve(targetRoot);
-      const existingRoot = path.resolve(this.rootContaining(existingTarget.path) ?? path.dirname(existingTarget.path));
-      const existingWhere = this.labelForRoot(existingRoot) ?? `the project skills root ${existingRoot}`;
-      const writeWhere = this.labelForRoot(writeRoot) ?? `the write root ${writeRoot}`;
-      const advice = existingRoot === writeRoot
-        ? (this.projectReadDirs.length > 0
-          ? `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over the other project roots for the same slug, so update or delete the existing skill instead of moving a second copy.`
-          : "New skills of that scope are written there, so update or delete the existing skill instead of moving a second copy.")
-        : `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over ${existingWhere} for the same slug, so a copy moved there would be invisible — update or delete the existing skill instead.`;
-      return {
-        success: false,
-        // Naming the root makes a repo copy distinguishable from a home-store
-        // copy; the advice names only actions this store actually offers.
-        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${existingWhere}. ${advice}`,
-        conflictType: "scope-conflict",
-        similarSkillIds: [targetSkillId],
-        suggestedAction: "update",
-      };
-    }
-
-    if (targetScope === "global") {
-      const similarSkillIds = await this.findSimilarGlobalSkillIds(parsed.slug, doc.description);
-      if (similarSkillIds.length > 0) {
-        const targetId = similarSkillIds[0];
-        return {
-          success: false,
-          error: `Cannot move '${doc.displayName || doc.name}' to global: a similar global skill already exists (${targetId}).`,
-          conflictType: "similar",
-          similarSkillIds,
-          suggestedAction: "patch",
-        };
-      }
-
-      const collidingNameSkillIds = await this.findNameCollisionGlobalSkillIds(parsed.slug, doc.description);
-      if (collidingNameSkillIds.length > 0) {
-        const targetId = collidingNameSkillIds[0];
-        return {
-          success: false,
-          error: `Cannot move '${doc.displayName || doc.name}' to global: a near-name global skill already exists (${targetId}) with different intent.`,
-          conflictType: "name-collision",
-          similarSkillIds: collidingNameSkillIds,
-          suggestedAction: "rename",
-        };
-      }
-    }
-
-    const prepared = await this.prepareWriteDirectory(targetRoot, parsed.slug);
-    if ("error" in prepared) {
-      return {
-        success: false,
-        error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${prepared.error}. Remove or rename it first.`,
-        conflictType: "scope-conflict",
-      };
-    }
-
-    // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
-    try {
-      await fs.rename(doc.path, targetPath);
-
-      if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
-      }
-
-      return {
-        success: true,
-        message: `Skill '${doc.displayName || doc.name}' moved to ${targetScope}.`,
-        fileName: path.basename(targetPath),
-        skillId: targetSkillId,
-        scope: targetScope,
-        path: targetPath,
-      };
-    } catch (renameError) {
-      const code = (renameError as NodeJS.ErrnoException)?.code;
-      if (code !== "EXDEV") {
-        // Remove the directory prepareWriteDirectory created; otherwise the
-        // retry hits "already exists" on a directory holding nothing.
-        await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
-        return {
-          success: false,
-          error: `Move to ${targetScope} failed before copy for skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
-        };
-      }
-      // Cross-device fallback below.
-    }
-
-    // Cross-device fallback: copy then remove source. Copy the bytes rather
-    // than re-formatting, so a hand-written skill keeps its frontmatter.
-    const sourceRaw = await fs.readFile(doc.path, "utf-8");
-    try {
-      await this.atomicWrite(targetPath, sourceRaw);
-    } catch (copyError) {
-      await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
-      return {
-        success: false,
-        error: `Move to ${targetScope} failed while copying skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${copyError instanceof Error ? copyError.message : String(copyError)}`,
-      };
-    }
+    const lockPaths = targetPathForLock ? [location.path, targetPathForLock] : [location.path];
 
     try {
-      await fs.unlink(doc.path);
-      if (path.basename(doc.path) === "SKILL.md") {
-        await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
-      }
-    } catch (error) {
-      // Best-effort rollback: remove the destination copy if source removal fails,
-      // so we do not silently leave duplicate skills across scopes.
-      let rollbackFailed = false;
-      try {
-        await fs.unlink(targetPath);
-        if (path.basename(targetPath) === "SKILL.md") {
-          await this.removeEmptyParents(path.dirname(targetPath), this.getScopeRoot(targetScope));
+      return await this.withSkillLocks(lockPaths, async () => {
+        if (this.projectContextChanged(pinnedContext)) return this.projectChangedResult("move", skillId);
+        if (location.scope !== targetScope) {
+          const untrustedNow = this.isInRepoWriteRoot(location.path) || targetScope === "project"
+            ? this.untrustedRepoRefusal()
+            : null;
+          if (untrustedNow) return { success: false, error: untrustedNow };
         }
-      } catch {
-        rollbackFailed = true;
-      }
+        const doc = await this.readLocation(location);
+        if (!doc) {
+          const hidden = await this.hiddenRepoSkillRefusal(skillId);
+          return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+        }
 
-      return {
-        success: false,
-        error: rollbackFailed
-          ? `Move to ${targetScope} failed while removing source skill '${skillId}', and rollback also failed. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${error instanceof Error ? error.message : String(error)}`
-          : `Move to ${targetScope} failed while removing source skill '${skillId}'. Rolled back destination copy. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+        const parsed = parseSkillId(skillId);
+        if (!parsed) return { success: false, error: `Skill '${skillId}' is invalid.` };
+
+        if (doc.scope === targetScope) {
+          return {
+            success: true,
+            message: `Skill '${doc.displayName || doc.name}' is already ${targetScope}.`,
+            fileName: doc.fileName,
+            skillId: doc.skillId,
+            scope: doc.scope,
+            path: doc.path,
+          };
+        }
+
+        // Either end of a move can touch the repo write root: the target in repo
+        // mode, the source when the skill already lives there. Both are gated.
+        const untrusted = this.isInRepoWriteRoot(doc.path) || targetScope === "project"
+          ? this.untrustedRepoRefusal()
+          : null;
+        if (untrusted) return { success: false, error: untrusted };
+
+        const targetRoot = targetRootForLock;
+        if (!targetRoot) {
+          return { success: false, error: "Project skills require an active project." };
+        }
+
+        const targetSkillId = buildSkillId(targetScope, parsed.slug, pinnedContext.projectName);
+        const targetPath = targetPathForLock ?? path.join(targetRoot, parsed.slug, "SKILL.md");
+
+        // A target scope can have several roots (repo write root + read-only home
+        // store in repo mode). Only checking the write root would let a move
+        // silently shadow a home-stored skill of the same slug, because the write
+        // root wins the de-duplication in collectLocations() (#329).
+        const existingTarget = await this.findLocationById(targetSkillId);
+        if (existingTarget && path.resolve(existingTarget.path) !== path.resolve(doc.path)) {
+          const writeRoot = path.resolve(targetRoot);
+          const existingRoot = path.resolve(this.rootContaining(existingTarget.path) ?? path.dirname(existingTarget.path));
+          const existingWhere = this.labelForRoot(existingRoot) ?? `the project skills root ${existingRoot}`;
+          const writeWhere = this.labelForRoot(writeRoot) ?? `the write root ${writeRoot}`;
+          const advice = existingRoot === writeRoot
+            ? (pinnedContext.projectReadDirs.length > 0
+              ? `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over the other project roots for the same slug, so update or delete the existing skill instead of moving a second copy.`
+              : "New skills of that scope are written there, so update or delete the existing skill instead of moving a second copy.")
+            : `New ${targetScope} skills are written to ${writeWhere} (${writeRoot}), which wins over ${existingWhere} for the same slug, so a copy moved there would be invisible — update or delete the existing skill instead.`;
+          return {
+            success: false,
+            // Naming the root makes a repo copy distinguishable from a home-store
+            // copy; the advice names only actions this store actually offers.
+            error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${targetSkillId} already exists at ${existingTarget.path} in ${existingWhere}. ${advice}`,
+            conflictType: "scope-conflict",
+            similarSkillIds: [targetSkillId],
+            suggestedAction: "update",
+          };
+        }
+
+        if (targetScope === "global") {
+          const similarSkillIds = await this.findSimilarGlobalSkillIds(parsed.slug, doc.description);
+          if (similarSkillIds.length > 0) {
+            const targetId = similarSkillIds[0];
+            return {
+              success: false,
+              error: `Cannot move '${doc.displayName || doc.name}' to global: a similar global skill already exists (${targetId}).`,
+              conflictType: "similar",
+              similarSkillIds,
+              suggestedAction: "patch",
+            };
+          }
+
+          const collidingNameSkillIds = await this.findNameCollisionGlobalSkillIds(parsed.slug, doc.description);
+          if (collidingNameSkillIds.length > 0) {
+            const targetId = collidingNameSkillIds[0];
+            return {
+              success: false,
+              error: `Cannot move '${doc.displayName || doc.name}' to global: a near-name global skill already exists (${targetId}) with different intent.`,
+              conflictType: "name-collision",
+              similarSkillIds: collidingNameSkillIds,
+              suggestedAction: "rename",
+            };
+          }
+        }
+
+        const prepared = await this.prepareWriteDirectory(targetRoot, parsed.slug);
+        if ("error" in prepared) {
+          return {
+            success: false,
+            error: `Cannot move '${doc.displayName || doc.name}' to ${targetScope}: ${prepared.error}. Remove or rename it first.`,
+            conflictType: "scope-conflict",
+          };
+        }
+
+        // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
+        try {
+          await fs.rename(doc.path, targetPath);
+
+          if (path.basename(doc.path) === "SKILL.md") {
+            await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
+          }
+
+          return {
+            success: true,
+            message: `Skill '${doc.displayName || doc.name}' moved to ${targetScope}.`,
+            fileName: path.basename(targetPath),
+            skillId: targetSkillId,
+            scope: targetScope,
+            path: targetPath,
+          };
+        } catch (renameError) {
+          const code = (renameError as NodeJS.ErrnoException)?.code;
+          if (code !== "EXDEV") {
+            // Remove the directory prepareWriteDirectory created; otherwise the
+            // retry hits "already exists" on a directory holding nothing.
+            await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
+            return {
+              success: false,
+              error: `Move to ${targetScope} failed before copy for skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
+            };
+          }
+          // Cross-device fallback below.
+        }
+
+        // Cross-device fallback: copy then remove source. Copy the bytes rather
+        // than re-formatting, so a hand-written skill keeps its frontmatter.
+        const sourceRaw = await fs.readFile(doc.path, "utf-8");
+        try {
+          await writeFileAtomically(targetPath, sourceRaw);
+        } catch (copyError) {
+          await this.removeEmptyParents(path.dirname(targetPath), this.writeBoundaryFor(targetRoot));
+          return {
+            success: false,
+            error: `Move to ${targetScope} failed while copying skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${copyError instanceof Error ? copyError.message : String(copyError)}`,
+          };
+        }
+
+        try {
+          await fs.unlink(doc.path);
+          if (path.basename(doc.path) === "SKILL.md") {
+            await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
+          }
+        } catch (error) {
+          // Best-effort rollback: remove the destination copy if source removal fails,
+          // so we do not silently leave duplicate skills across scopes.
+          let rollbackFailed = false;
+          try {
+            await fs.unlink(targetPath);
+            if (path.basename(targetPath) === "SKILL.md") {
+              await this.removeEmptyParents(path.dirname(targetPath), this.getScopeRoot(targetScope));
+            }
+          } catch {
+            rollbackFailed = true;
+          }
+
+          return {
+            success: false,
+            error: rollbackFailed
+              ? `Move to ${targetScope} failed while removing source skill '${skillId}', and rollback also failed. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${error instanceof Error ? error.message : String(error)}`
+              : `Move to ${targetScope} failed while removing source skill '${skillId}'. Rolled back destination copy. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+
+        return {
+          success: true,
+          message: `Skill '${doc.displayName || doc.name}' moved to ${targetScope}.`,
+          fileName: path.basename(targetPath),
+          skillId: targetSkillId,
+          scope: targetScope,
+          path: targetPath,
+        };
+      });
+    } catch (error) {
+      return { success: false, error: this.mutationLockFailure("move", skillId, error) };
     }
-
-    return {
-      success: true,
-      message: `Skill '${doc.displayName || doc.name}' moved to ${targetScope}.`,
-      fileName: path.basename(targetPath),
-      skillId: targetSkillId,
-      scope: targetScope,
-      path: targetPath,
-    };
   }
 
   async delete(skillId: string): Promise<SkillResult> {
-    const doc = await this.loadSkill(skillId);
-    if (!doc) {
-      const hidden = await this.hiddenRepoSkillRefusal(skillId);
-      return { success: false, error: hidden ?? `Skill '${skillId}' not found.` };
+    const resolved = await this.resolveMutableLocation(skillId);
+    if ("error" in resolved) return { success: false, error: resolved.error };
+    const { location } = resolved;
+    const pinnedContext = this.captureProjectContext();
+
+    try {
+      return await this.withSkillLock(location.path, async () => {
+        if (this.projectContextChanged(pinnedContext)) return this.projectChangedResult("delete", skillId);
+        const untrustedNow = this.repoRootMutationRefusal(location.path);
+        if (untrustedNow) return { success: false, error: untrustedNow };
+        const doc = await this.readLocation(location);
+        if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+
+        const untrusted = this.repoRootMutationRefusal(doc.path);
+        if (untrusted) return { success: false, error: untrusted };
+
+        await fs.unlink(doc.path);
+        if (path.basename(doc.path) === "SKILL.md") {
+          await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
+        }
+
+        return {
+          success: true,
+          message: `Skill '${doc.displayName || doc.name}' deleted.`,
+          fileName: doc.fileName,
+          skillId: doc.skillId,
+          scope: doc.scope,
+          path: doc.path,
+        };
+      });
+    } catch (error) {
+      return { success: false, error: this.mutationLockFailure("delete", skillId, error) };
     }
-
-    const untrusted = this.repoRootMutationRefusal(doc.path);
-    if (untrusted) return { success: false, error: untrusted };
-
-    await fs.unlink(doc.path);
-    if (path.basename(doc.path) === "SKILL.md") {
-      await this.removeEmptyParents(path.dirname(doc.path), this.rootContaining(doc.path) ?? this.getScopeRoot(doc.scope));
-    }
-
-    return {
-      success: true,
-      message: `Skill '${doc.displayName || doc.name}' deleted.`,
-      fileName: doc.fileName,
-      skillId: doc.skillId,
-      scope: doc.scope,
-      path: doc.path,
-    };
   }
 
   private resolveScope(scope: SkillScope | undefined, name: string, description: string, body: string): SkillScope {
@@ -1142,17 +1310,94 @@ export class SkillStore {
     };
   }
 
-  private async atomicWrite(filePath: string, content: string): Promise<void> {
-    const dir = path.dirname(filePath);
-    await fs.mkdir(dir, { recursive: true });
+  /**
+   * Run `operation` under a scoped lease in the extension storage lock database.
+   * Lock targets are synthetic paths beneath the extension's global parent, so
+   * lock database files never land in a managed skill root or repository.
+   */
+  private async withScopedSkillLock<T>(lockId: string, operation: () => Promise<T>): Promise<T> {
+    const lockBase = path.resolve(this.lockBaseDir);
+    await fs.mkdir(lockBase, { recursive: true });
+    const lockTarget = path.join(lockBase, "skill-locks", `${lockId}.lock`);
+    return withMarkdownMutationLock(lockTarget, operation);
+  }
 
-    const tempFile = path.join(
-      dir,
-      `.${path.basename(filePath)}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    );
+  private async withSkillLock<T>(skillPath: string, operation: () => Promise<T>): Promise<T> {
+    return this.withSkillLocks([skillPath], operation);
+  }
 
-    await fs.writeFile(tempFile, content, "utf-8");
-    await fs.rename(tempFile, filePath);
+  /**
+   * Acquire one scoped lease per unique canonical skill path in sorted lock-id
+   * order, then run `operation`. Sorting prevents opposite-endpoint moves from
+   * deadlocking; nested scopes release outer leases if a later acquire or the
+   * operation fails.
+   */
+  private async withSkillLocks<T>(skillPaths: string[], operation: () => Promise<T>): Promise<T> {
+    const ids = [...new Set(await Promise.all(skillPaths.map(async (skillPath) => {
+      const canonical = await canonicalStoragePath(path.resolve(skillPath));
+      return createHash("sha256").update(canonical).digest("hex");
+    })))].sort();
+
+    let run: () => Promise<T> = operation;
+    for (let index = ids.length - 1; index >= 0; index--) {
+      const lockId = ids[index];
+      const inner = run;
+      run = () => this.withScopedSkillLock(lockId, inner);
+    }
+    return run();
+  }
+
+  private mutationLockFailure(action: string, skillId: string, error: unknown): string {
+    const message = errorMessage(error);
+    if (/already in progress/i.test(message)) {
+      return `Another skill mutation is already in progress for '${skillId}'. Try again.`;
+    }
+    return `Could not ${action} skill '${skillId}': ${message}`;
+  }
+
+  private async resolveMutableLocation(skillId: string): Promise<{ location: SkillLocation } | { error: string }> {
+    const location = await this.findLocationById(skillId);
+    if (!location) {
+      const hidden = await this.hiddenRepoSkillRefusal(skillId);
+      return { error: hidden ?? `Skill '${skillId}' not found.` };
+    }
+    const untrusted = this.repoRootMutationRefusal(location.path);
+    if (untrusted) return { error: untrusted };
+    return { location };
+  }
+
+  private duplicateSkillResult(slug: string, skillId: string): SkillResult {
+    return {
+      success: false,
+      error: `Skill '${slug}' already exists (${skillId}). Use 'patch' or 'update' to update it.`,
+      conflictType: "duplicate",
+      similarSkillIds: [skillId],
+      suggestedAction: "patch",
+    };
+  }
+
+  private captureProjectContext(): ProjectContextSnapshot {
+    return {
+      projectName: this.projectName,
+      projectSkillsDir: this.projectSkillsDir,
+      projectReadDirs: this.projectReadDirs,
+      repoWriteBoundary: this.repoWriteBoundary,
+    };
+  }
+
+  private projectContextChanged(pinned: ProjectContextSnapshot): boolean {
+    return this.projectName !== pinned.projectName
+      || this.projectSkillsDir !== pinned.projectSkillsDir
+      || this.repoWriteBoundary !== pinned.repoWriteBoundary
+      || this.projectReadDirs.length !== pinned.projectReadDirs.length
+      || this.projectReadDirs.some((dir, index) => dir !== pinned.projectReadDirs[index]);
+  }
+
+  private projectChangedResult(action: string, skillId: string): SkillResult {
+    return {
+      success: false,
+      error: `Cannot ${action} '${skillId}': the active project changed while waiting for the skill lock. Retry in the active project.`,
+    };
   }
 
   /**

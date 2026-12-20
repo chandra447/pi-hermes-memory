@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as assert from "node:assert/strict";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import { SkillStore } from "../../src/store/skill-store.js";
+import { rmTestDir } from "../helpers/cleanup.js";
 
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
@@ -29,7 +30,7 @@ async function makeStore(withProject = true): Promise<SkillStore> {
 
 async function cleanSlate(): Promise<void> {
   try {
-    await fs.rm(ROOT_DIR, { recursive: true, force: true });
+    await rmTestDir(ROOT_DIR);
   } catch {
     // ignore
   }
@@ -55,7 +56,7 @@ describe("SkillStore", { concurrency: 1 }, () => {
 
   after(async () => {
     try {
-      await fs.rm(ROOT_DIR, { recursive: true, force: true });
+      await rmTestDir(ROOT_DIR);
     } catch {
       // ignore
     }

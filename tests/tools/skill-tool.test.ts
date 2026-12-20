@@ -9,6 +9,7 @@ import { SkillStore } from "../../src/store/skill-store.js";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
+import { rmTestDir } from "../helpers/cleanup.js";
 
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
@@ -32,7 +33,7 @@ async function makeStore(withProject = true): Promise<SkillStore> {
 
 async function cleanup(): Promise<void> {
   try {
-    await fs.rm(ROOT_DIR, { recursive: true, force: true });
+    await rmTestDir(ROOT_DIR);
   } catch {
     // ignore
   }
