@@ -708,7 +708,7 @@ export function replaceSyncedMemories(
   const normalizedOldText = normalizeMemoryLookupText(oldText);
   if (!normalizedOldText) return { matched: 0, updated: 0, entries: [] };
   const params: unknown[] = [];
-  const conditions = buildScopeConditions(params, updates.target, updates.project ?? undefined);
+  const conditions = buildScopeConditions(params, updates.target, updates.project);
   conditions.push(`content LIKE ? ESCAPE '\\'`);
   params.push(`%${escapeLikePattern(normalizedOldText)}%`);
 
@@ -779,7 +779,7 @@ export function removeSyncedMemories(
   const normalizedOldText = normalizeMemoryLookupText(oldText);
   if (!normalizedOldText) return { matched: 0, removed: 0 };
   const params: unknown[] = [];
-  const conditions = buildScopeConditions(params, options.target, options.project ?? undefined);
+  const conditions = buildScopeConditions(params, options.target, options.project);
   conditions.push(`content LIKE ? ESCAPE '\\'`);
   params.push(`%${escapeLikePattern(normalizedOldText)}%`);
 
@@ -815,7 +815,7 @@ export function removeExactSyncedMemories(
 ): SqliteMemoryRemoveResult {
   const db = dbManager.getDb();
   const params: unknown[] = [];
-  const conditions = buildScopeConditions(params, options.target, options.project ?? undefined);
+  const conditions = buildScopeConditions(params, options.target, options.project);
   conditions.push('content = ?');
   params.push(content.trim());
 

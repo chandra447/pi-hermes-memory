@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Shutdown cancels background overflow consolidation and leaves interrupted work eligible for the next session.
 - The last session releases idle lock database connections on shutdown or reload (#335).
+- **Global memory replace and remove no longer affect project-scoped SQLite mirror rows**: replacing, removing, or evicting a global Markdown entry matched project-scoped rows sharing the same text in SQLite, so project memories disappeared from search until the next reconciliation. Global mutations now match only global rows, and project-scoped mutations match only their own project.
 
 ## [0.13.1] - 2026-12-19
 
