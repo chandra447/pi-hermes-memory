@@ -21,18 +21,17 @@
  */
 
 import * as path from "node:path";
-import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ProjectSkillsLocation } from "./types.ts";
 import { MemoryStore } from "./store/memory-store.ts";
 import { AtomicLockCoordinator } from "./store/atomic-lock-coordinator.ts";
 import * as Effect from "effect/Effect";
-import { makeTaskOwner } from "./effect/boundary.ts";
+import { makeTaskOwner, runAbortable } from "./effect/boundary.ts";
 import { SkillStore } from "./store/skill-store.ts";
 import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.ts";
-import { indexSessionFromFile, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.ts";
+import { indexSessionFromFileAsync, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.ts";
 import { runRecoveryMaintenance } from "./store/recovery-maintenance.ts";
-import { scheduleSessionBackfill, joinSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, type SessionBackfillState } from "./handlers/session-backfill.ts";
+import { closeSessionBackfill, scheduleSessionBackfill, joinSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, type SessionBackfillState } from "./handlers/session-backfill.ts";
 import { scheduleLiveSessionIndex, waitForLiveSessionIndex, closeLiveSessionIndex, reportLiveSessionIndexError, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, type SessionLiveIndexState } from "./handlers/session-live-index.ts";
 import { registerMemoryTool } from "./tools/memory-tool.ts";
 import { registerSkillTool } from "./tools/skill-tool.ts";
@@ -191,6 +190,7 @@ export default function (pi: ExtensionAPI) {
   // and from tool execute ctx.cwd.
   let projectName = "";
   const skillStore = new SkillStore({
+    lockBaseDir: agentRoot,
     globalSkillsDir: path.join(globalDir, "skills"),
     piGlobalSkillsDir: path.join(agentRoot, "skills"),
     projectSkillsDir: null,
@@ -513,9 +513,8 @@ export default function (pi: ExtensionAPI) {
 
   // ── 12. Auto-index session on shutdown ──
   // Registered last, so this runs after the session-flush shutdown handler and
-  // is the final DB activity. Closing here truncates the WAL via
-  // PRAGMA wal_checkpoint(TRUNCATE); without it the WAL only grows to its
-  // high-water mark and is never reclaimed across sessions.
+  // is the final DB activity. Close checkpoints the WAL unless a terminating
+  // integrity worker could still hold a read lock.
   //
   // Ordering is safe: Pi's ExtensionRunner.emit() runs same-extension handlers
   // sequentially in registration order and awaits each one, so the flush above
@@ -528,6 +527,7 @@ export default function (pi: ExtensionAPI) {
     // First, before anything is closed: no further live-index timer may be
     // queued for this session (#313).
     closeLiveSessionIndex(liveIndexState);
+    closeSessionBackfill(backfillState);
     await initialization.close();
     await sweeps.close();
     if (lazy && !initialization.isReady()) {
@@ -536,23 +536,20 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     try {
-      measureLifecycleSync("shutdown.active-index", () => {
-        const sessionFile = ctx.sessionManager.getSessionFile();
-        if (sessionFile && fs.existsSync(sessionFile)) {
-          indexSessionFromFile(dbManager, sessionFile);
-        }
-      });
-    } catch {
-      // Silent fail — don't block shutdown
+      // Share the shutdown window. A blocked final read must not delay closing the database.
+      const activeIndex = Effect.tryPromise({
+        try: async (signal) => {
+          const file = ctx.sessionManager.getSessionFile();
+          if (file) await indexSessionFromFileAsync(dbManager, file, { signal });
+        },
+        catch: (error) => error,
+      }).pipe(Effect.timeout(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS));
+      await measureLifecycle("shutdown.index-waits", () => Promise.allSettled([
+        measureLifecycle("shutdown.active-index", () => runAbortable(activeIndex)),
+        waitForSessionBackfill(SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, backfillState),
+        waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, liveIndexState),
+      ]));
     } finally {
-      try {
-        await measureLifecycle("shutdown.index-waits", () => Promise.all([
-          waitForSessionBackfill(SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, backfillState),
-          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, liveIndexState),
-        ]));
-      } catch {
-        // Best effort only — shutdown should not be held up by indexing errors.
-      }
       try {
         databaseClosed = true;
         measureLifecycleSync("shutdown.database-close", () => dbManager.close());
