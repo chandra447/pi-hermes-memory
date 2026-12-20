@@ -1,6 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { ENTRY_DELIMITER, MEMORY_FILE } from "./constants.ts";
+import { measureLifecycleSync } from "./lifecycle-timing.ts";
+
+const MIGRATION_TEMP_PREFIX = ".pi-hermes-migration-";
+const MIGRATION_TEMP_PATTERN = /^\.pi-hermes-migration-(\d+)-[0-9a-fA-F-]{36}\.tmp$/;
+
+export type ProjectMemoryFailureCode = "read-failed" | "write-failed" | "rename-failed";
+
+export interface ProjectMemoryMigrationFailure {
+  project: string;
+  source: string;
+  target: string;
+  code: ProjectMemoryFailureCode;
+  retryable: boolean;
+  message: string;
+}
 
 export interface ProjectMemoryMigrationResult {
   scanned: number;
@@ -8,6 +24,17 @@ export interface ProjectMemoryMigrationResult {
   merged: number;
   skipped: number;
   warnings: string[];
+  failures: ProjectMemoryMigrationFailure[];
+}
+
+export interface ProjectMemoryMigrationOptions {
+  renameFile?: (temp: string, target: string) => void;
+}
+
+class ProjectWriteError extends Error {
+  constructor(readonly code: ProjectMemoryFailureCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+  }
 }
 
 function readEntries(filePath: string): string[] {
@@ -17,9 +44,75 @@ function readEntries(filePath: string): string[] {
   return raw.split(ENTRY_DELIMITER).map((entry) => entry.trim()).filter(Boolean);
 }
 
-function writeEntries(filePath: string, entries: string[]): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, entries.join(ENTRY_DELIMITER), "utf-8");
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function cleanAbandonedTemps(directory: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(directory);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const match = MIGRATION_TEMP_PATTERN.exec(name);
+    if (!match || processIsAlive(Number(match[1]))) continue;
+    try {
+      fs.unlinkSync(path.join(directory, name));
+    } catch {
+      // Best effort: live owners keep their temporary.
+    }
+  }
+}
+
+function writeEntries(
+  filePath: string,
+  entries: string[],
+  options: ProjectMemoryMigrationOptions,
+): void {
+  const directory = path.dirname(filePath);
+  try {
+    fs.mkdirSync(directory, { recursive: true });
+  } catch (error) {
+    throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
+  }
+
+  let mode: number | undefined;
+  try {
+    const existing = fs.statSync(filePath);
+    if (existing.isFile()) mode = existing.mode & 0o777;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
+    }
+  }
+  const temp = path.join(directory, `${MIGRATION_TEMP_PREFIX}${process.pid}-${randomUUID()}.tmp`);
+  try {
+    try {
+      fs.writeFileSync(temp, entries.join(ENTRY_DELIMITER), mode === undefined
+        ? { encoding: "utf-8" }
+        : { encoding: "utf-8", mode });
+    } catch (error) {
+      throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
+    }
+    try {
+      (options.renameFile ?? ((source: string, target: string) => fs.renameSync(source, target)))(temp, filePath);
+    } catch (error) {
+      throw new ProjectWriteError("rename-failed", error instanceof Error ? error.message : String(error), { cause: error });
+    }
+  } finally {
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // Rename removed it or cleanup is best effort.
+    }
+  }
 }
 
 function isLegacyProjectDir(agentRoot: string, projectsMemoryDir: string, name: string): boolean {
@@ -30,9 +123,10 @@ function isLegacyProjectDir(agentRoot: string, projectsMemoryDir: string, name: 
   return fs.existsSync(dir) && fs.statSync(dir).isDirectory() && fs.existsSync(path.join(dir, MEMORY_FILE));
 }
 
-export function migrateLegacyProjectMemoryDirs(
+function migrateLegacyProjectMemoryDirsInternal(
   agentRoot: string,
-  projectsMemoryDir = "projects-memory",
+  projectsMemoryDir: string,
+  options: ProjectMemoryMigrationOptions,
 ): ProjectMemoryMigrationResult {
   const result: ProjectMemoryMigrationResult = {
     scanned: 0,
@@ -40,6 +134,7 @@ export function migrateLegacyProjectMemoryDirs(
     merged: 0,
     skipped: 0,
     warnings: [],
+    failures: [],
   };
 
   if (!fs.existsSync(agentRoot)) return result;
@@ -54,6 +149,7 @@ export function migrateLegacyProjectMemoryDirs(
     const targetFile = path.join(projectsRoot, name, MEMORY_FILE);
 
     try {
+      cleanAbandonedTemps(path.dirname(targetFile));
       const legacyEntries = readEntries(legacyFile);
       if (legacyEntries.length === 0) {
         result.skipped++;
@@ -61,7 +157,7 @@ export function migrateLegacyProjectMemoryDirs(
       }
 
       if (!fs.existsSync(targetFile)) {
-        writeEntries(targetFile, legacyEntries);
+        writeEntries(targetFile, legacyEntries, options);
         result.copied++;
         continue;
       }
@@ -82,12 +178,33 @@ export function migrateLegacyProjectMemoryDirs(
         continue;
       }
 
-      writeEntries(targetFile, mergedEntries);
+      writeEntries(targetFile, mergedEntries, options);
       result.merged++;
     } catch (err) {
-      result.warnings.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      const code = err instanceof ProjectWriteError ? err.code : "read-failed";
+      result.warnings.push(`${name}: ${message}`);
+      result.failures.push({
+        project: name,
+        source: legacyFile,
+        target: targetFile,
+        code,
+        retryable: true,
+        message,
+      });
     }
   }
 
   return result;
+}
+
+export function migrateLegacyProjectMemoryDirs(
+  agentRoot: string,
+  projectsMemoryDir = "projects-memory",
+  options: ProjectMemoryMigrationOptions = {},
+): ProjectMemoryMigrationResult {
+  return measureLifecycleSync(
+    "project-migration.sweep",
+    () => migrateLegacyProjectMemoryDirsInternal(agentRoot, projectsMemoryDir, options),
+  );
 }

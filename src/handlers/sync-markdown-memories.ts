@@ -5,18 +5,22 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import * as Data from 'effect/Data';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DatabaseManager } from '../store/db.ts';
 import {
   reconcileMarkdownFailureScopes,
   reconcileMarkdownMemoryScope,
+  type MarkdownMemoryReconcileResult,
 } from '../store/sqlite-memory-store.ts';
 import { ENTRY_DELIMITER, MEMORY_FILE, USER_FILE } from '../constants.ts';
 import { AGENT_ROOT } from '../paths.ts';
 import {
   migrateExtensionRoot,
+  type DatabaseMigrationFailure,
   type ExtensionRootMigrationOptions,
 } from '../extension-root-migration.ts';
+import { measureLifecycle } from '../lifecycle-timing.ts';
 import { withMarkdownMutationLock } from '../store/markdown-mutation-lock.ts';
 
 export interface BackfillCounters {
@@ -26,6 +30,20 @@ export interface BackfillCounters {
   skipped: number;
   removed: number;
   warnings: string[];
+  failures: MarkdownSyncFailure[];
+}
+
+export type MarkdownSyncFailureCode = "read-error" | "lock-error" | "reconcile-error";
+
+export interface MarkdownSyncFailure {
+  scope: string;
+  target: 'memory' | 'user' | 'failure';
+  project: string | null;
+  file: string | null;
+  code: MarkdownSyncFailureCode;
+  retryable: boolean;
+  attempts: number;
+  message: string;
 }
 
 export interface MigrationSyncOptions extends ExtensionRootMigrationOptions, SyncMarkdownOptions {
@@ -40,6 +58,31 @@ export interface SyncMarkdownOptions {
    * `undefined`/`null` keeps the full sweep used by /memory-sync-markdown.
    */
   onlyProjects?: string[] | null;
+}
+
+export class DatabaseMigrationSyncError extends Data.TaggedError("DatabaseMigrationSyncError")<{
+  message: string;
+  failure: DatabaseMigrationFailure;
+  code: DatabaseMigrationFailure["code"];
+  retryable: boolean;
+}> {}
+
+export class MarkdownSyncFailedError extends Data.TaggedError("MarkdownSyncFailedError")<{
+  message: string;
+  failures: MarkdownSyncFailure[];
+  retryable: true;
+}> {}
+
+class SyncScopeError extends Error {
+  constructor(readonly code: "read-error" | "reconcile-error", message: string) {
+    super(message);
+  }
+}
+
+interface SyncAttemptOutcome {
+  filesScanned: number;
+  entriesScanned: number;
+  result: MarkdownMemoryReconcileResult;
 }
 
 function readEntries(filePath: string): string[] {
@@ -140,7 +183,11 @@ function isSafeProjectName(name: string, projectsRoot: string): boolean {
   return path.dirname(projectDir) === projectsRoot && path.basename(projectDir) === name;
 }
 
-export async function syncMarkdownMemoriesToSqlite(
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function syncMarkdownMemoriesInternal(
   dbManager: DatabaseManager,
   globalDir: string,
   projectsMemoryDir?: string,
@@ -154,6 +201,7 @@ export async function syncMarkdownMemoriesToSqlite(
     skipped: 0,
     removed: 0,
     warnings: [],
+    failures: [],
   };
 
   const globalMemoryFile = path.join(globalDir, MEMORY_FILE);
@@ -165,40 +213,96 @@ export async function syncMarkdownMemoriesToSqlite(
     target: 'memory' | 'user' | 'failure',
     project: string | null = null,
   ) => {
-    const reconcile = () => {
-      if (filePath && fs.existsSync(filePath)) counters.filesScanned++;
-      const entries = filePath ? readEntries(filePath) : [];
-      counters.entriesScanned += entries.length;
+    const scope = path.basename(project ?? 'global');
+    const recordFailure = (code: MarkdownSyncFailureCode, attempts: number, message: string) => {
+      counters.failures.push({
+        scope,
+        target,
+        project,
+        file: filePath,
+        code,
+        retryable: true,
+        attempts,
+        message,
+      });
+      counters.warnings.push(`${scope}/${target}: ${message}`);
+    };
+
+    const attemptOnce = async (): Promise<SyncAttemptOutcome> => {
+      const exists = filePath ? fs.existsSync(filePath) : false;
+      let entries: string[] = [];
+      if (filePath && exists) {
+        try {
+          entries = readEntries(filePath);
+        } catch (error) {
+          throw new SyncScopeError("read-error", errorMessage(error));
+        }
+      }
       try {
         const result = target === 'failure'
           ? reconcileMarkdownFailureScopes(dbManager, entries, options)
           : reconcileMarkdownMemoryScope(dbManager, entries, target, project, options);
-        counters.imported += result.inserted;
-        counters.skipped += result.existing;
-        counters.removed += result.removed;
-        if (result.degraded) {
-          counters.warnings.push(
-            `${path.basename(project ?? 'global')}/${target}: FTS5 search index error (${result.degradedReason}); run /memory-sync-markdown to rebuild`,
-          );
-        }
-      } catch (err) {
+        return { filesScanned: filePath && exists ? 1 : 0, entriesScanned: entries.length, result };
+      } catch (error) {
+        throw new SyncScopeError("reconcile-error", errorMessage(error));
+      }
+    };
+
+    const applySuccess = (outcome: SyncAttemptOutcome) => {
+      counters.filesScanned += outcome.filesScanned;
+      counters.entriesScanned += outcome.entriesScanned;
+      counters.imported += outcome.result.inserted;
+      counters.skipped += outcome.result.existing;
+      counters.removed += outcome.result.removed;
+      if (outcome.result.degraded) {
         counters.warnings.push(
-          `${path.basename(project ?? 'global')}/${target}: ${err instanceof Error ? err.message : String(err)}`,
+          `${scope}/${target}: FTS5 search index error (${outcome.result.degradedReason}); run /memory-sync-markdown to rebuild`,
         );
       }
     };
-    if (filePath) await withMarkdownMutationLock(filePath, reconcile);
-    else reconcile();
+
+    if (!filePath) {
+      try {
+        applySuccess(await attemptOnce());
+      } catch (error) {
+        const code = error instanceof SyncScopeError ? error.code : "reconcile-error";
+        recordFailure(code, 1, errorMessage(error));
+      }
+      return;
+    }
+
+    let attempts = 0;
+    let outcome: SyncAttemptOutcome;
+    try {
+      outcome = await withMarkdownMutationLock(filePath, async () => {
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          attempts = attempt;
+          try {
+            return await attemptOnce();
+          } catch (error) {
+            lastError = error;
+            if (error instanceof SyncScopeError && attempt < 2) continue;
+            throw error;
+          }
+        }
+        throw lastError;
+      });
+    } catch (error) {
+      if (error instanceof SyncScopeError) {
+        recordFailure(error.code, Math.max(attempts, 1), error.message);
+      } else {
+        recordFailure("lock-error", 1, errorMessage(error));
+      }
+      return;
+    }
+    applySuccess(outcome);
   };
 
   await reconcileFile(globalMemoryFile, 'memory');
   await reconcileFile(globalUserFile, 'user');
   await reconcileFile(globalFailureFile, 'failure');
 
-  // Startup passes onlyProjects (global files + current project) so boot cost
-  // never scales with the projects-memory folder count. The full sweep below
-  // stays for /memory-sync-markdown, which is the repair path for the scopes
-  // a scoped startup skips (including orphan pruning outside the scope).
   const scopedProjects = options?.onlyProjects ?? null;
   if (scopedProjects) {
     const projectsRoot = path.resolve(agentRoot, projectsMemoryDir ?? 'projects-memory');
@@ -230,6 +334,17 @@ export async function syncMarkdownMemoriesToSqlite(
   return { ...counters, projectCount: projectNames.size };
 }
 
+export async function syncMarkdownMemoriesToSqlite(
+  dbManager: DatabaseManager,
+  globalDir: string,
+  projectsMemoryDir?: string,
+  agentRoot = AGENT_ROOT,
+  options?: SyncMarkdownOptions,
+): Promise<BackfillCounters & { projectCount: number }> {
+  return measureLifecycle("sync.markdown", () =>
+    syncMarkdownMemoriesInternal(dbManager, globalDir, projectsMemoryDir, agentRoot, options));
+}
+
 export async function migrateThenSyncMarkdownMemories(
   dbManager: DatabaseManager,
   legacyGlobalDir: string | null,
@@ -242,14 +357,27 @@ export async function migrateThenSyncMarkdownMemories(
     const migration = await migrateExtensionRoot(legacyGlobalDir, globalDir, migrationOptions);
     const sessionsFailure = migration.criticalFailures.find((failure) => failure.name === 'sessions.db');
     if (sessionsFailure) {
-      throw new Error(`sessions.db migration failed: ${sessionsFailure.message}`);
+      throw new DatabaseMigrationSyncError({
+        message: `sessions.db migration failed: ${sessionsFailure.message}`,
+        failure: sessionsFailure,
+        code: sessionsFailure.code,
+        retryable: sessionsFailure.retryable,
+      });
     }
     migrationOptions.onMigrationSucceeded?.();
   }
-  return await syncMarkdownMemoriesToSqlite(dbManager, globalDir, projectsMemoryDir, agentRoot, {
+  const counters = await syncMarkdownMemoriesToSqlite(dbManager, globalDir, projectsMemoryDir, agentRoot, {
     force: migrationOptions.force,
     onlyProjects: migrationOptions.onlyProjects,
   });
+  if (counters.failures.length > 0) {
+    throw new MarkdownSyncFailedError({
+      message: `Markdown sync failed: ${counters.failures.length} scope(s) failed — ${counters.warnings[0] ?? counters.failures[0].message}`,
+      failures: counters.failures,
+      retryable: true,
+    });
+  }
+  return counters;
 }
 
 export function registerSyncMarkdownMemoriesCommand(
@@ -266,6 +394,15 @@ export function registerSyncMarkdownMemoriesCommand(
 
       try {
         const counters = await syncMarkdownMemoriesToSqlite(dbManager, globalDir, projectsMemoryDir, agentRoot, { force: true });
+
+        if (counters.failures.length > 0) {
+          const first = counters.failures[0];
+          ctx.ui.notify(
+            `❌ Markdown sync failed: ${counters.failures.length} scope(s) failed — ${first.scope}/${first.target}: ${first.message}; re-run /memory-sync-markdown to retry failed scopes.`,
+            'error',
+          );
+          return;
+        }
 
         let output = `\n✅ Markdown → SQLite sync complete!\n\n`;
         output += `📊 Results:\n`;

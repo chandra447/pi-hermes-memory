@@ -11,7 +11,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { resolveProjectsRoot } from "../paths.ts";
-import { MemoryStore } from "./memory-store.ts";
+import { MemoryMaintenanceError, MemoryStore } from "./memory-store.ts";
 import type { MemoryConfig } from "../types.ts";
 
 export interface RecoveryMaintenanceOptions {
@@ -19,9 +19,23 @@ export interface RecoveryMaintenanceOptions {
   globalDir: string;
 }
 
+export type RecoveryMaintenanceFailureCode =
+  | "lock_failed"
+  | "read_failed"
+  | "prune_failed"
+  | "maintenance_failed";
+
+export interface RecoveryMaintenanceFailure {
+  path: string;
+  code: RecoveryMaintenanceFailureCode;
+}
+
 export interface RecoveryMaintenanceResult {
   storesMaintained: number;
   failedStores: string[];
+  absentEntryArtifactsRetained: number;
+  absentEntryArtifactsDropped: number;
+  failures: RecoveryMaintenanceFailure[];
 }
 
 // loadConfig only ever stores a single AGENT_ROOT-relative segment here; an
@@ -50,16 +64,27 @@ export async function listMemoryStoreDirs(options: RecoveryMaintenanceOptions): 
 }
 
 export async function runRecoveryMaintenance(options: RecoveryMaintenanceOptions): Promise<RecoveryMaintenanceResult> {
-  const result: RecoveryMaintenanceResult = { storesMaintained: 0, failedStores: [] };
+  const result: RecoveryMaintenanceResult = {
+    storesMaintained: 0,
+    failedStores: [],
+    absentEntryArtifactsRetained: 0,
+    absentEntryArtifactsDropped: 0,
+    failures: [],
+  };
   for (const memoryDir of await listMemoryStoreDirs(options)) {
-    // The constructor only assigns config; maintainRecoveryFiles touches
-    // sidecar files without loading or writing MEMORY.md/USER.md/failures.md.
+    // Retention may compare a candidate with live entries but never restores them.
     const store = new MemoryStore({ ...options.config, memoryDir });
     try {
-      await store.maintainRecoveryFiles();
+      const counts = await store.maintainRecoveryFiles();
       result.storesMaintained++;
-    } catch {
+      result.absentEntryArtifactsRetained += counts?.absentEntryArtifactsRetained ?? 0;
+      result.absentEntryArtifactsDropped += counts?.absentEntryArtifactsDropped ?? 0;
+    } catch (error) {
       result.failedStores.push(memoryDir);
+      result.failures.push({
+        path: memoryDir,
+        code: error instanceof MemoryMaintenanceError ? error.code : "maintenance_failed",
+      });
     }
   }
   return result;
