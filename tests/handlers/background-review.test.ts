@@ -305,47 +305,55 @@ describe("setupBackgroundReview", () => {
   });
 
   it("reviewInProgress guard prevents double-trigger", async () => {
-    // Use a slow exec that never resolves to keep reviewInProgress true
-    let resolveExec: () => void;
+    // Hold the first exec open so the review stays in progress.
+    const execStarted = Promise.withResolvers<void>();
+    const releaseExec = Promise.withResolvers<void>();
+    let reviewStarts = 0;
+    let execStartedFlag = false;
     const slowPi = {
       on: (event: string, handler: Function) => {
         handlers[event] = handlers[event] || [];
         handlers[event].push(handler);
       },
       exec: async (...args: any[]) => {
+        execStartedFlag = true;
         execCalls.push(captureExecArgs(args));
-        await new Promise<void>((r) => { resolveExec = r; });
+        execStarted.resolve();
+        await releaseExec.promise;
         return { code: 0, stdout: "Saved", stderr: "" };
       },
       registerTool: () => {},
       registerCommand: () => {},
     } as any;
 
-    setup(slowPi, defaultConfig);
+    setup(slowPi, defaultConfig, { onReviewStarted: () => reviewStarts++ });
 
-    fireMessageEnd("user");
-    fireMessageEnd("user");
-    fireMessageEnd("user");
+    try {
+      fireMessageEnd("user");
+      fireMessageEnd("user");
+      fireMessageEnd("user");
 
-    // Fire 10 turn_end events — first triggers review (slow, won't resolve)
-    for (let i = 0; i < 10; i++) {
-      fireTurnEnd();
+      // Fire 10 turn_end events — first triggers review (slow, won't resolve)
+      for (let i = 0; i < 10; i++) {
+        fireTurnEnd();
+      }
+      await execStarted.promise;
+
+      assert.strictEqual(execCalls.length, 1, "exec should be called once for first trigger");
+
+      // Fire more turn_end events — should be blocked by reviewInProgress
+      for (let i = 0; i < 15; i++) {
+        fireTurnEnd();
+      }
+      assert.strictEqual(reviewStarts, 1, "reviewInProgress guard must prevent a second review from starting");
+
+      assert.strictEqual(execCalls.length, 1, "exec should still only be called once — reviewInProgress guard");
+    } finally {
+      // Resolve the pending exec and wait for cleanup so no review leaks into
+      // the next test even when an assertion fails.
+      releaseExec.resolve();
+      if (execStartedFlag) await reviewSettledSignal.promise;
     }
-    await settle(5);
-
-    assert.strictEqual(execCalls.length, 1, "exec should be called once for first trigger");
-
-    // Fire more turn_end events — should be blocked by reviewInProgress
-    for (let i = 0; i < 15; i++) {
-      fireTurnEnd();
-    }
-    await settle(5);
-
-    assert.strictEqual(execCalls.length, 1, "exec should still only be called once — reviewInProgress guard");
-
-    // Resolve the pending exec to clean up
-    resolveExec!();
-    await settle();
   });
 
   it("does NOT trigger for short conversations (< 4 message parts)", async () => {
@@ -365,7 +373,7 @@ describe("setupBackgroundReview", () => {
     for (let i = 0; i < 10; i++) {
       fireTurnEnd(shortBranch);
     }
-    await settle();
+    await reviewSettledSignal.promise;
 
     assert.strictEqual(execCalls.length, 0, "exec should NOT be called for short conversations");
   });
@@ -965,11 +973,13 @@ describe("setupBackgroundReview", () => {
 
   it("does not forward the turn abort signal to the child review", async () => {
     let capturedSignal: AbortSignal | undefined;
+    const childStarted = Promise.withResolvers<void>();
     const childGate = Promise.withResolvers<void>();
     const pi = createMockPi();
     setup(pi, defaultConfig, {
       execChildPrompt: async (_api, _prompt, _config, options) => {
         capturedSignal = options.signal;
+        childStarted.resolve();
         await childGate.promise;
         return { code: 0, stdout: "Saved memory", stderr: "" };
       },
@@ -982,12 +992,11 @@ describe("setupBackgroundReview", () => {
     for (let i = 0; i < 10; i++) {
       fireTurnEnd(makeBranch(10), { signal: turnAbort.signal });
     }
-    await settle(5);
+    await childStarted.promise;
 
     assert.ok(capturedSignal, "child review must receive a session signal");
     assert.notStrictEqual(capturedSignal, turnAbort.signal);
     turnAbort.abort();
-    await settle(5);
     assert.equal(capturedSignal.aborted, false, "turn abort must not cancel session review");
 
     childGate.resolve();
@@ -996,6 +1005,7 @@ describe("setupBackgroundReview", () => {
 
   it("session_shutdown aborts the child signal, waits for review, and stays silent", async () => {
     let capturedSignal: AbortSignal | undefined;
+    const firstChildStarted = Promise.withResolvers<void>();
     const childGate = Promise.withResolvers<void>();
     let childStarted = 0;
     const pi = createMockPi();
@@ -1003,6 +1013,7 @@ describe("setupBackgroundReview", () => {
       execChildPrompt: async (_api, _prompt, _config, options) => {
         childStarted++;
         capturedSignal = options.signal;
+        firstChildStarted.resolve();
         await childGate.promise;
         return { code: 0, stdout: "Saved memory", stderr: "" };
       },
@@ -1014,7 +1025,7 @@ describe("setupBackgroundReview", () => {
     for (let i = 0; i < 10; i++) {
       fireTurnEnd();
     }
-    await settle(5);
+    await firstChildStarted.promise;
     assert.ok(capturedSignal);
     assert.equal(capturedSignal.aborted, false);
 
@@ -1051,11 +1062,13 @@ describe("setupBackgroundReview", () => {
   });
 
   it("does not start fallback after session cancellation", async () => {
+    const directStarted = Promise.withResolvers<void>();
     const directGate = Promise.withResolvers<void>();
     let childStarted = 0;
     const pi = createMockPi();
     setup(pi, { ...defaultConfig, reviewTransport: "direct" } as MemoryConfig, {
       runDirectReview: async () => {
+        directStarted.resolve();
         await directGate.promise;
         return { ok: true, appliedCount: 1 };
       },
@@ -1071,7 +1084,7 @@ describe("setupBackgroundReview", () => {
     for (let i = 0; i < 10; i++) {
       fireTurnEnd();
     }
-    await settle(5);
+    await directStarted.promise;
 
     const shutdown = handlers["session_shutdown"][0]({}, makeCtx());
     directGate.resolve();
@@ -1087,11 +1100,13 @@ describe("setupBackgroundReview", () => {
 
   it("session_shutdown resolves after the grace bound when review ignores abort", async () => {
     let started = false;
+    const directStarted = Promise.withResolvers<void>();
     const pi = createMockPi();
     setup(pi, { ...defaultConfig, reviewTransport: "direct" } as MemoryConfig, {
       shutdownGraceMs: 20,
       runDirectReview: async () => {
         started = true;
+        directStarted.resolve();
         await new Promise(() => {});
         return { ok: true, appliedCount: 1 };
       },
@@ -1103,7 +1118,7 @@ describe("setupBackgroundReview", () => {
     for (let i = 0; i < 10; i++) {
       fireTurnEnd();
     }
-    await settle(5);
+    await directStarted.promise;
     assert.equal(started, true);
 
     const first = handlers["session_shutdown"][0]({}, makeCtx());
@@ -1141,7 +1156,7 @@ describe("setupBackgroundReview", () => {
         fn({}, crashCtx);
       }
     }
-    await settle();
+    await reviewSettledSignal.promise;
 
     // Should not throw — we got here = test passed
     assert.ok(true, "no crash when getBranch throws");
