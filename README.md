@@ -9,7 +9,7 @@
 [![omp status](https://omppackages.com/badge/pi-hermes-memory.svg)](https://omppackages.com/packages/pi-hermes-memory)
 [![CI](https://github.com/chandra447/pi-hermes-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/chandra447/pi-hermes-memory/actions/workflows/ci.yml)
 
-**[Documentation](https://chandra447.github.io/pi-hermes-memory/)** · [Getting started](https://chandra447.github.io/pi-hermes-memory/getting-started/) · [How it works](https://chandra447.github.io/pi-hermes-memory/architecture/) · [Benchmarks](https://chandra447.github.io/pi-hermes-memory/performance/) · [Contributing](CONTRIBUTING.md)
+**[Documentation](https://chandra447.github.io/pi-hermes-memory/)** · [Getting started](https://chandra447.github.io/pi-hermes-memory/getting-started/) · [How it works](https://chandra447.github.io/pi-hermes-memory/architecture/) · [Benchmarks](https://chandra447.github.io/pi-hermes-memory/performance/) · [Contributing](https://chandra447.github.io/pi-hermes-memory/contributing/)
 
 </div>
 
@@ -56,7 +56,7 @@ Measured results and how to reproduce them: [Performance and reliability](https:
 
 ## Contributing
 
-Behavior is specified with [OpenSpec](https://openspec.dev/) under `openspec/specs/`. Start with [CONTRIBUTING.md](CONTRIBUTING.md) or the [contributor walkthrough](https://chandra447.github.io/pi-hermes-memory/contributing/).
+Behavior is specified with [OpenSpec](https://openspec.dev/) under `openspec/specs/`. Start with the [contributor guide](https://chandra447.github.io/pi-hermes-memory/contributing/).
 
 ```bash
 git clone https://github.com/chandra447/pi-hermes-memory.git && cd pi-hermes-memory

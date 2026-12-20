@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         A new or changed tool, command, config key, file format or storage path is a T2 change. It needs an approved
-        proposal before code. See the tier table in [CONTRIBUTING.md](https://github.com/chandra447/pi-hermes-memory/blob/main/CONTRIBUTING.md#pick-a-tier).
+        proposal before code. See the tier table in the [contributor guide](https://chandra447.github.io/pi-hermes-memory/contributing/#pick-a-tier).
   - type: dropdown
     id: capability
     attributes:

@@ -5,7 +5,7 @@ description: Use when changing code, specs or docs in the pi-hermes-memory repo.
 
 # Contributing to pi-hermes-memory
 
-Read `AGENTS.md` for the invariants and `CONTRIBUTING.md` for the human version of this process. This skill is the short path.
+Read `AGENTS.md` for the invariants and `website/content/contributing.mdx` for the human version of this process. This skill is the short path.
 
 ## Changing async code
 

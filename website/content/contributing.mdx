@@ -132,6 +132,10 @@ Also run:
 - `npm run check:min-sdk` if you changed anything that imports from Pi.
 - `npm run check:spec` validates every spec and change strictly, rejects a change without `proposal.md` or `x-tier`, checks that every `src/` file is in the code map, and verifies that code literals quoted in a spec still exist in `src/`. Run it on Node 22.20 or newer.
 
+## Documentation
+
+Write each piece of documentation once, in `website/content/`. It publishes to [the documentation site](https://chandra447.github.io/pi-hermes-memory/) on merge to `main`. The README and `CONTRIBUTING.md` only link here. When you change user-visible behavior, update the matching page in the same PR. Preview with `mise run docs` or `cd website && npm install && npm run dev`.
+
 ## Pull requests
 
 - Use a conventional commit title such as `fix(store): verify a published write`.
@@ -155,8 +159,6 @@ Report security issues through [SECURITY.md](https://github.com/chandra447/pi-he
 
 ## Further reading
 
-- [CONTRIBUTING.md](https://github.com/chandra447/pi-hermes-memory/blob/main/CONTRIBUTING.md) is the canonical contributor guide.
-- [README.md](https://github.com/chandra447/pi-hermes-memory/blob/main/README.md) covers runtime behavior and configuration.
 - [OpenSpec specs](https://github.com/chandra447/pi-hermes-memory/tree/main/openspec/specs) hold the normative behavior for each capability.
 - [Effect RFC](https://github.com/chandra447/pi-hermes-memory/blob/main/docs/rfcs/0001-effect.md) explains why and where the extension uses Effect.
 - See [performance](./performance.mdx) for startup and storage benchmarks.

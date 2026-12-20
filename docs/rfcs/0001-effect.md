@@ -35,7 +35,7 @@ The [Promise adapter](../../src/effect/boundary.ts) translates interruption back
 
 ## How to evaluate a change
 
-Start with the [contributor walkthrough](../../CONTRIBUTING.md#worked-example--a-cancellable-retry). Record observable behavior in [OpenSpec](../../openspec/specs/) and use the RFC for rationale. Exercise cancellation before and after acquisition, retry exhaustion, shutdown during work and a second active session. Use temporary storage for all tests.
+Start with the [contributor walkthrough](https://chandra447.github.io/pi-hermes-memory/contributing/#worked-example-a-cancellable-retry). Record observable behavior in [OpenSpec](../../openspec/specs/) and use the RFC for rationale. Exercise cancellation before and after acquisition, retry exhaustion, shutdown during work and a second active session. Use temporary storage for all tests.
 
 ```bash
 npm run check
