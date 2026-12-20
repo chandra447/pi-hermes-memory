@@ -826,3 +826,152 @@ describe("registerSkillsCommand", () => {
     assert.ok(notifications[1].message.includes("Procedural Skills"));
   });
 });
+
+describe("SkillsManagerModal host compatibility", () => {
+  it("accepts Kitty CSI-u encodings for selection, move, slash search, and escape", async () => {
+    const harness = createModalHarness();
+    const captured: Array<{ scope: string; skillIds: string[] }> = [];
+    let closeCount = 0;
+    const modal = new SkillsManagerModal(
+      harness.tui as any,
+      harness.theme as any,
+      buildSkillRows(SAMPLE_SKILLS),
+      {
+        moveSelected: async (scope, skillIds) => {
+          captured.push({ scope, skillIds });
+          return { skills: SAMPLE_SKILLS, summaryLines: ["done"] };
+        },
+        deleteSelected: async () => ({ skills: SAMPLE_SKILLS, summaryLines: ["done"] }),
+        close: () => {
+          closeCount++;
+        },
+        projectName: "demo-project",
+      },
+    );
+
+    modal.handleInput("\x1b[32u");
+    modal.handleInput("\x1b[103u");
+    await nextTick();
+    assert.strictEqual(captured.length, 1);
+    assert.strictEqual(captured[0].scope, "global");
+    assert.deepStrictEqual(captured[0].skillIds, ["global:debug-typescript-errors"]);
+
+    modal.handleInput("\x1b[47u");
+    modal.handleInput("\x1b[120u");
+    let output = modal.render(100).join("\n");
+    assert.ok(output.includes("search: > x"));
+    assert.ok(output.includes("No skills match the current filters/search."));
+
+    modal.handleInput("\x1b[27u");
+    assert.strictEqual(closeCount, 1);
+  });
+
+  it("applies the filter panel with Kitty space and enter", () => {
+    const harness = createModalHarness();
+    const loaded = collectLoadedSkillsFromCommands(LOADED_SKILL_COMMANDS as any);
+    const rows = buildUnifiedSkillRows(SAMPLE_SKILLS, loaded);
+    const modal = new SkillsManagerModal(
+      harness.tui as any,
+      harness.theme as any,
+      rows,
+      {
+        moveSelected: async () => ({ skills: SAMPLE_SKILLS, summaryLines: ["done"] }),
+        deleteSelected: async () => ({ skills: SAMPLE_SKILLS, summaryLines: ["done"] }),
+        close: () => undefined,
+        projectName: "demo-project",
+      },
+      { managedSkills: SAMPLE_SKILLS, loadedSkills: loaded },
+    );
+
+    modal.handleInput("f");
+    modal.handleInput("\x1b[32u");
+    modal.handleInput("\x1b[B");
+    modal.handleInput("\x1b[32u");
+    modal.handleInput("\x1b[13u");
+
+    const output = modal.render(120).join("\n");
+    assert.ok(output.includes("langgraph-fundamentals"));
+    assert.ok(!output.includes("Deploy Checklist"));
+  });
+
+  it("keeps search input well-formed when backspacing over an emoji", () => {
+    const harness = createModalHarness();
+    const modal = new SkillsManagerModal(
+      harness.tui as any,
+      harness.theme as any,
+      buildSkillRows(SAMPLE_SKILLS),
+      {
+        moveSelected: async () => ({ skills: SAMPLE_SKILLS, summaryLines: ["done"] }),
+        deleteSelected: async () => ({ skills: SAMPLE_SKILLS, summaryLines: ["done"] }),
+        close: () => undefined,
+        projectName: "demo-project",
+      },
+    );
+
+    modal.handleInput("/");
+    modal.handleInput("a");
+    modal.handleInput("\x1b[128512u");
+    let output = modal.render(100).join("\n");
+    assert.ok(output.includes("No skills match the current filters/search."));
+
+    modal.handleInput("\x7f");
+    output = modal.render(100).join("\n");
+    assert.ok(output.isWellFormed());
+    assert.ok(!output.includes("No skills match the current filters/search."));
+  });
+
+  it("uses host size when present and tolerates a missing requestRender", () => {
+    const many: SkillIndex[] = Array.from({ length: 20 }, (_, index) => ({
+      skillId: `global:skill-${index}`,
+      scope: "global",
+      fileName: "SKILL.md",
+      path: `/tmp/global/skill-${index}/SKILL.md`,
+      name: `skill-${index}`,
+      displayName: `Skill ${String(index).padStart(2, "0")}`,
+      description: `Description ${index}`,
+      created: "2026-05-19",
+      updated: `2026-05-${String((index % 20) + 1).padStart(2, "0")}`,
+    }));
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    };
+    let renderRequests = 0;
+    const modal = new SkillsManagerModal(
+      {
+        requestRender: () => {
+          renderRequests++;
+        },
+        size: () => ({ rows: 30, columns: 100 }),
+      } as any,
+      theme as any,
+      buildSkillRows(many),
+      {
+        moveSelected: async () => ({ skills: many, summaryLines: ["done"] }),
+        deleteSelected: async () => ({ skills: many, summaryLines: ["done"] }),
+        close: () => undefined,
+        projectName: null,
+      },
+    );
+
+    const output = modal.render(120).join("\n");
+    assert.ok(output.includes("Showing 1-8 of 20"));
+    modal.handleInput(" ");
+    assert.ok(renderRequests > 0);
+
+    const withoutRequestRender = new SkillsManagerModal(
+      { size: () => ({ rows: 30, columns: 100 }) } as any,
+      theme as any,
+      buildSkillRows(many.slice(0, 2)),
+      {
+        moveSelected: async () => ({ skills: many, summaryLines: ["done"] }),
+        deleteSelected: async () => ({ skills: many, summaryLines: ["done"] }),
+        close: () => undefined,
+        projectName: null,
+      },
+    );
+    assert.doesNotThrow(() => withoutRequestRender.handleInput(" "));
+    assert.ok(withoutRequestRender.render(120).join("\n").includes("Procedural Skills"));
+  });
+});
