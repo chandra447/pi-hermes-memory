@@ -1,12 +1,13 @@
-import { keyHint, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
+import type { ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import stripAnsi from "strip-ansi";
 import {
-  Text,
   sliceByColumn,
   truncateToWidth,
   visibleWidth,
-  type Component,
-} from "@earendil-works/pi-tui";
+  wrapTextWithAnsi,
+  type RowsView,
+} from "../tui-compat.ts";
 
 export type SharedStatus = "success" | "failure" | "empty";
 
@@ -69,6 +70,21 @@ export function normalizeSharedOutputView(input: unknown): SharedOutputView {
   return { summary, expandedText, status };
 }
 
+function expandHint(theme: SharedOutputTheme | undefined, description: string): string {
+  if (typeof piCodingAgent.keyHint === "function") {
+    try {
+      return piCodingAgent.keyHint("app.tools.expand", description);
+    } catch {
+      // Fall through when the host theme or keybindings are unavailable.
+    }
+  }
+  const key = "ctrl+o";
+  if (typeof theme?.fg === "function") {
+    return `${theme.fg("dim", key)}${theme.fg("muted", ` ${description}`)}`;
+  }
+  return `${key} ${description}`;
+}
+
 function themed(
   theme: SharedOutputTheme | undefined,
   status: SharedStatus,
@@ -110,14 +126,21 @@ function renderView(
   options: ToolRenderResultOptions,
   theme: SharedOutputTheme | undefined,
   background: ToolCardBackground,
-): Component {
+): RowsView {
   if (options.expanded) {
-    return new Text(
-      view.expandedText || view.summary,
-      0,
-      0,
-      (line) => restoreBackground(line, background, theme),
-    );
+    const text = view.expandedText || view.summary;
+    return {
+      render(width: number): string[] {
+        if (!text || text.trim() === "") return [];
+        const normalized = text.replace(/\t/g, "   ");
+        const contentWidth = Math.max(1, width);
+        return wrapTextWithAnsi(normalized, contentWidth).map((line) => {
+          const padding = " ".repeat(Math.max(0, width - visibleWidth(line)));
+          return restoreBackground(`${line}${padding}`, background, theme);
+        });
+      },
+      invalidate(): void {},
+    };
   }
 
   return {
@@ -128,7 +151,7 @@ function renderView(
         : "";
       const fullSummary = `${partialPrefix}${view.summary}`;
       const hasHiddenText = view.expandedText.trim() !== view.summary.trim();
-      const hint = hasHiddenText ? ` (${keyHint("app.tools.expand", "to expand")})` : "";
+      const hint = hasHiddenText ? ` (${expandHint(theme, "to expand")})` : "";
       const hintWidth = visibleWidth(hint);
       const visibleHint = hintWidth < availableWidth ? hint : "";
       const summaryWidth = Math.max(1, availableWidth - visibleWidth(visibleHint));
@@ -152,7 +175,7 @@ export function createSharedToolResultRenderer(
     options: ToolRenderResultOptions,
     theme: SharedOutputTheme,
     context?: { isError?: boolean },
-  ): Component => {
+  ): RowsView => {
     const adapted = adapt(result);
     const displayView = {
       ...adapted,

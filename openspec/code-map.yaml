@@ -77,6 +77,7 @@ extension-lifecycle:
   - src/constants.ts
   - src/user-message.ts
   - src/handlers/message-parts.ts
+  - src/tui-compat.ts
   - src/tools/shared-output-view.ts
   - src/tools/tool-result-views.ts
 memory-commands:

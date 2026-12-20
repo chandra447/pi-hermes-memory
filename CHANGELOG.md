@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Background review prompts now include existing failure memories for the active project and globally, bounded to 2,000 characters of whole most-recent entries, content-scanned and context-fenced (#354, based on #321 by @Yang-on-main).
+- The extension loads on oh-my-pi 19, which no longer provides `@earendil-works/pi-tui`. The interactive skills manager and tool result views use local text, key, and input helpers, adapt to optional host render and size capabilities, and no longer declare a runtime or peer dependency on the removed package (#324, based on #325 by @abd1rahmane).
 
 ## [0.14.0] - 2026-12-20
 

@@ -11,14 +11,19 @@ import type { SkillIndex, SkillResult, SkillScope } from "../types.ts";
 import {
   Input,
   Key,
+  decodeKittyPrintable,
   fuzzyFilter,
   matchesKey,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
-  type Focusable,
-  type TUI,
-} from "@earendil-works/pi-tui";
+} from "../tui-compat.ts";
+
+interface SkillsManagerUi {
+  requestRender?: () => void;
+  size?: () => { rows: number; columns: number };
+  terminal?: { rows?: number };
+}
 
 export const MEMORY_SKILLS_KEYMAP = {
   moveGlobal: "g",
@@ -575,7 +580,7 @@ interface SkillsManagerCallbacks {
   projectName: string | null;
 }
 
-export class SkillsManagerModal implements Focusable {
+export class SkillsManagerModal {
   private _focused = false;
 
   get focused(): boolean {
@@ -606,7 +611,7 @@ export class SkillsManagerModal implements Focusable {
   ];
 
   constructor(
-    private readonly tui: TUI,
+    private readonly tui: SkillsManagerUi,
     private readonly theme: Theme,
     initialRows: SkillModalRow[],
     private readonly callbacks: SkillsManagerCallbacks,
@@ -696,7 +701,7 @@ export class SkillsManagerModal implements Focusable {
   private setFocusArea(area: "search" | "list" | "filters"): void {
     this.focusArea = area;
     this.syncSearchFocus();
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private setRows(managedSkills: SkillIndex[], retainSelectedSkillIds: string[] = [], focusSkillId?: string): void {
@@ -734,7 +739,7 @@ export class SkillsManagerModal implements Focusable {
     this.summaryLines = [
       `${row.selected ? "Selected" : "Cleared"} ${row.displayName}.`,
     ];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private selectAllFiltered(): void {
@@ -745,7 +750,7 @@ export class SkillsManagerModal implements Focusable {
     this.summaryLines = [
       `Selected ${rows.length} visible skill${rows.length === 1 ? "" : "s"}.`,
     ];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private clearSelection(): void {
@@ -753,7 +758,7 @@ export class SkillsManagerModal implements Focusable {
       row.selected = false;
     }
     this.summaryLines = ["Cleared all selections."];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private cycleSortMode(): void {
@@ -781,7 +786,7 @@ export class SkillsManagerModal implements Focusable {
     }
 
     this.summaryLines = [`Sort mode: ${sortModeLabel(this.sortMode)}.`];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private appendExternalReadOnlySummary(
@@ -812,7 +817,7 @@ export class SkillsManagerModal implements Focusable {
     const selectedRows = this.getSelectedRows();
     if (selectedRows.length === 0) {
       this.summaryLines = ["Select one or more skills first."];
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return { proceed: false };
     }
 
@@ -823,7 +828,7 @@ export class SkillsManagerModal implements Focusable {
       this.summaryLines = [
         `Blocked ${blockedExternalRows.length} external skill${blockedExternalRows.length === 1 ? "" : "s"}: read-only (${verb} unavailable).`,
       ];
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return { proceed: false };
     }
 
@@ -853,7 +858,7 @@ export class SkillsManagerModal implements Focusable {
     this.summaryLines = [
       `Delete ${selection.mutableIds.length} selected skill${selection.mutableIds.length === 1 ? "" : "s"}? Press y to confirm or n to cancel.${blockedCount > 0 ? ` (${blockedCount} external read-only item${blockedCount === 1 ? "" : "s"} will be skipped)` : ""}`,
     ];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private async runDeleteConfirmed(skillIds: string[]): Promise<void> {
@@ -875,7 +880,7 @@ export class SkillsManagerModal implements Focusable {
     this.filterCursor = 0;
     this.setFocusArea("filters");
     this.summaryLines = ["Filter panel open: space toggle · enter apply · esc cancel."];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private applyFilterPanel(): void {
@@ -894,14 +899,14 @@ export class SkillsManagerModal implements Focusable {
         ? "All categories were disabled; restored filters to [G] [P] [E]."
         : `Applied filters: ${filtersLabel(this.activeFilters)}`,
     ];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private cancelFilterPanel(): void {
     this.pendingFilters = null;
     this.setFocusArea("list");
     this.summaryLines = ["Filter changes cancelled."];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private handleFilterInput(data: string): void {
@@ -915,12 +920,12 @@ export class SkillsManagerModal implements Focusable {
     }
     if (matchesKey(data, Key.up)) {
       this.filterCursor = Math.max(0, this.filterCursor - 1);
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
     if (matchesKey(data, Key.down)) {
       this.filterCursor = Math.min(options.length - 1, this.filterCursor + 1);
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
     if (matchesKey(data, Key.space)) {
@@ -928,7 +933,7 @@ export class SkillsManagerModal implements Focusable {
       if (option) {
         draft[option.key] = !draft[option.key];
       }
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
     if (matchesKey(data, Key.enter)) {
@@ -941,7 +946,7 @@ export class SkillsManagerModal implements Focusable {
 
     this.busy = true;
     this.summaryLines = ["Applying skill changes…"];
-    this.tui.requestRender();
+    this.tui.requestRender?.();
 
     try {
       const result = await action;
@@ -955,7 +960,7 @@ export class SkillsManagerModal implements Focusable {
     } finally {
       this.busy = false;
       if (!this.closed) {
-        this.tui.requestRender();
+        this.tui.requestRender?.();
       }
     }
   }
@@ -965,7 +970,7 @@ export class SkillsManagerModal implements Focusable {
     if (rows.length === 0) return;
     const next = this.selectedIndex + delta;
     this.selectedIndex = Math.max(0, Math.min(next, rows.length - 1));
-    this.tui.requestRender();
+    this.tui.requestRender?.();
   }
 
   private pageSelection(delta: number): void {
@@ -974,7 +979,8 @@ export class SkillsManagerModal implements Focusable {
   }
 
   private getMaxVisibleRows(): number {
-    return Math.max(6, Math.min(14, this.tui.terminal.rows - 22));
+    const rows = this.tui.size?.()?.rows ?? this.tui.terminal?.rows ?? 24;
+    return Math.max(6, Math.min(14, rows - 22));
   }
 
   private focusSearchWithOptionalInput(data?: string): void {
@@ -982,7 +988,7 @@ export class SkillsManagerModal implements Focusable {
     if (data) {
       this.searchInput.handleInput(data);
       this.syncQueryFromInput();
-      this.tui.requestRender();
+      this.tui.requestRender?.();
     }
   }
 
@@ -992,6 +998,8 @@ export class SkillsManagerModal implements Focusable {
 
   handleInput(data: string): void {
     if (this.closed) return;
+    const printable = decodeKittyPrintable(data);
+    if (printable !== undefined) data = printable;
 
     if (this.busy) {
       if (matchesKey(data, Key.escape)) this.closeModal();
@@ -1009,7 +1017,7 @@ export class SkillsManagerModal implements Focusable {
       if (data === "n" || data === "N" || matchesKey(data, Key.escape)) {
         this.pendingDeleteConfirm = null;
         this.summaryLines = ["Delete cancelled."];
-        this.tui.requestRender();
+        this.tui.requestRender?.();
       }
       return;
     }
@@ -1032,7 +1040,7 @@ export class SkillsManagerModal implements Focusable {
 
       this.searchInput.handleInput(data);
       this.syncQueryFromInput();
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
 
@@ -1067,12 +1075,12 @@ export class SkillsManagerModal implements Focusable {
     }
     if (matchesKey(data, Key.home)) {
       this.selectedIndex = 0;
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
     if (matchesKey(data, Key.end)) {
       this.selectedIndex = Math.max(0, this.filteredRows.length - 1);
-      this.tui.requestRender();
+      this.tui.requestRender?.();
       return;
     }
     if (matchesKey(data, Key.space)) {
@@ -1306,16 +1314,7 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
               loadedSkills,
             },
           ),
-          {
-            overlay: true,
-            overlayOptions: {
-              anchor: "center",
-              width: "92%",
-              minWidth: 76,
-              maxHeight: "88%",
-              margin: 1,
-            },
-          },
+          { overlay: true },
         );
       } catch {
         const latestManagedSkills = await store.loadIndex();
