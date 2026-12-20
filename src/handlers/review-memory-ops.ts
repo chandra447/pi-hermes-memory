@@ -12,6 +12,7 @@ import { runAbortable } from "../effect/boundary.ts";
 import { MemoryStore } from "../store/memory-store.ts";
 import type { DatabaseManager } from "../store/db.ts";
 import type { MemoryCategory, MemoryConfig, MemoryResult, ThinkingLevel } from "../types.ts";
+import { DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS } from "../constants.ts";
 
 export interface ReviewMemoryOperation {
   action: "add" | "replace" | "remove";
@@ -53,14 +54,18 @@ export function usesDirectTransport(config: Pick<MemoryConfig, "reviewTransport"
   return (config.reviewTransport ?? "direct") === "direct";
 }
 
-/** One shared budget for a single review/flush/correction/consolidation
- * completion, on both the direct transport and the `pi -p` subprocess
- * fallback. Deliberately not configurable (#197): the bug was the double
- * spend, not the number — after the empty-response short-circuit the
- * painful case is one 120s call. Consolidation keeps its separate
- * `consolidationTimeoutMs` because it is user-visible and must actually
- * shrink. */
-export const REVIEW_COMPLETION_TIMEOUT_MS = 120_000;
+/** One budget for a single background-review completion, on both the direct
+ * transport and the `pi -p` subprocess fallback. Configurable through
+ * `reviewCompletionTimeoutMs` (default 120s, validated to 1000..600000ms by
+ * the config loader): raising it still bounds one completion per transport,
+ * not the whole review, so it cannot re-introduce the #197 double spend.
+ * Consolidation keeps its separate `consolidationTimeoutMs` because it is
+ * user-visible and must actually shrink. */
+export function resolveReviewCompletionTimeoutMs(
+  config: Pick<MemoryConfig, "reviewCompletionTimeoutMs">,
+): number {
+  return config.reviewCompletionTimeoutMs ?? DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS;
+}
 
 type ReviewLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride">;
 
@@ -849,7 +854,7 @@ const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemo
     }
     let requestAuth: DirectReviewAuth = { apiKey: auth.apiKey, headers: auth.headers, env: auth.env };
 
-    const timeoutMs = options.timeoutMs ?? REVIEW_COMPLETION_TIMEOUT_MS;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS;
     const thinking = effectiveThinkingOverride(options.config);
     const timestamp = yield* Clock.currentTimeMillis;
     const userMessage: Message = {

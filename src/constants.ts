@@ -42,6 +42,17 @@ export const DEFAULT_CONSOLIDATION_TIMEOUT_MS = 180000;
  * configured values verbatim; loadConfig warns below this.
  */
 export const DEFAULT_FLUSH_COMPACT_TIMEOUT_MS = 60_000;
+/**
+ * Ceiling for one background-review completion, shared by the in-process
+ * direct transport and the `pi -p` subprocess fallback. Keeps the original
+ * 120s bound for existing installations; configurable via
+ * `reviewCompletionTimeoutMs` within the bounds below.
+ */
+export const DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS = 120_000;
+/** Minimum accepted `reviewCompletionTimeoutMs`; lower integers clamp up. */
+export const REVIEW_COMPLETION_TIMEOUT_MIN_MS = 1_000;
+/** Maximum accepted `reviewCompletionTimeoutMs`; higher integers clamp down. */
+export const REVIEW_COMPLETION_TIMEOUT_MAX_MS = 600_000;
 
 /** Shutdown flush cap. Not configurable. */
 export const DEFAULT_FLUSH_SHUTDOWN_TIMEOUT_MS = 10_000;
