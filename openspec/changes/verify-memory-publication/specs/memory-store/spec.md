@@ -92,7 +92,7 @@ Before retention unlinks a retired or conflict artifact, the store SHALL compare
 - **THEN** existing count, byte, and age retention applies, no memory file is created, and no journal is created
 
 ### Requirement: Typed failure outcomes
-Expected mutation failures SHALL remain `success: false` values with existing error text plus an additive `error_code` of `write_conflict`, `cap_exceeded`, or `cancelled`; internal conflict control flow SHALL be distinguishable without message matching. Recovery maintenance SHALL keep `failedStores` and add typed `{path, code}` failure records (lock, read, prune, or maintenance failures) and additive absent-entry counts without entry content.
+Expected mutation failures SHALL remain `success: false` values with existing error text plus an additive `error_code` of `write_conflict`, `cap_exceeded`, or `cancelled`; internal conflict control flow SHALL be distinguishable without message matching. Recovery maintenance SHALL keep `failedStores` and add typed failure records containing a path and an error code (lock, read, prune, or maintenance failures) and additive absent-entry counts without entry content.
 
 #### Scenario: Conflict, capacity, and cancellation carry codes
 - **WHEN** retries exhaust, an enforced cap rejects a plan or verified state, or a mutation is cancelled

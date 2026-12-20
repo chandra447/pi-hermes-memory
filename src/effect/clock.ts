@@ -53,13 +53,10 @@ export function clockFromSeams(seams: TimeSeams = {}): Clock.Clock {
   };
 }
 
-/** Only the initial delay uses the injected scheduler. Shutdown waits use real time. */
-export const delayAndRun = Effect.fn('index.delayAndRun')(function* (
-  delayMs: number, setTimeoutFn: TimeSeams['setTimeoutFn'], run: () => void,
-) {
-  yield* withTimeSeams(Effect.sleep(delayMs), { setTimeoutFn });
-  yield* Effect.sync(run);
-});
+/** Even a zero-delay backfill must wait for a timer turn. */
+export function indexDelay(delayMs: number, setTimeoutFn: TimeSeams['setTimeoutFn']) {
+  return clockFromSeams({ setTimeoutFn }).sleep(Duration.millis(delayMs));
+}
 
 export const waitForIndex = Effect.fn('index.wait')(function* (promise: Promise<void>, timeoutMs: number) {
   return yield* Effect.timeoutOrElse(Effect.promise(() => promise).pipe(Effect.as(true)), {

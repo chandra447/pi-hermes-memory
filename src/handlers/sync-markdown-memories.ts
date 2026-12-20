@@ -187,6 +187,126 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function attemptScopeReconcile(
+  dbManager: DatabaseManager,
+  filePath: string | null,
+  target: MarkdownSyncFailure['target'],
+  project: string | null,
+  options?: SyncMarkdownOptions,
+): Promise<SyncAttemptOutcome> {
+  const exists = filePath ? fs.existsSync(filePath) : false;
+  let entries: string[] = [];
+  if (filePath && exists) {
+    try {
+      entries = readEntries(filePath);
+    } catch (error) {
+      throw new SyncScopeError("read-error", errorMessage(error));
+    }
+  }
+  try {
+    const result = target === 'failure'
+      ? reconcileMarkdownFailureScopes(dbManager, entries, options)
+      : reconcileMarkdownMemoryScope(dbManager, entries, target, project, options);
+    return { filesScanned: filePath && exists ? 1 : 0, entriesScanned: entries.length, result };
+  } catch (error) {
+    throw new SyncScopeError("reconcile-error", errorMessage(error));
+  }
+}
+
+type SyncScopeResult =
+  | { ok: true; outcome: SyncAttemptOutcome }
+  | { ok: false; code: MarkdownSyncFailureCode; attempts: number; message: string };
+
+async function reconcileUnlockedScope(
+  dbManager: DatabaseManager,
+  filePath: string | null,
+  target: MarkdownSyncFailure['target'],
+  project: string | null,
+  options?: SyncMarkdownOptions,
+): Promise<SyncScopeResult> {
+  try {
+    return { ok: true, outcome: await attemptScopeReconcile(dbManager, filePath, target, project, options) };
+  } catch (error) {
+    return {
+      ok: false,
+      code: error instanceof SyncScopeError ? error.code : "reconcile-error",
+      attempts: 1,
+      message: errorMessage(error),
+    };
+  }
+}
+
+async function reconcileFileScope(
+  dbManager: DatabaseManager,
+  filePath: string | null,
+  target: MarkdownSyncFailure['target'],
+  project: string | null,
+  options?: SyncMarkdownOptions,
+): Promise<SyncScopeResult> {
+  if (!filePath) {
+    return reconcileUnlockedScope(dbManager, filePath, target, project, options);
+  }
+
+  let attempts = 0;
+  try {
+    const outcome = await withMarkdownMutationLock(filePath, async () => {
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        attempts = attempt;
+        try {
+          return await attemptScopeReconcile(dbManager, filePath, target, project, options);
+        } catch (error) {
+          lastError = error;
+          if (error instanceof SyncScopeError && attempt < 2) continue;
+          throw error;
+        }
+      }
+      throw lastError;
+    });
+    return { ok: true, outcome };
+  } catch (error) {
+    if (error instanceof SyncScopeError) {
+      return { ok: false, code: error.code, attempts: Math.max(attempts, 1), message: error.message };
+    }
+    return { ok: false, code: "lock-error", attempts: 1, message: errorMessage(error) };
+  }
+}
+
+function recordSyncFailure(
+  counters: BackfillCounters,
+  failure: Omit<MarkdownSyncFailure, 'retryable'>,
+): void {
+  counters.failures.push({
+    scope: failure.scope,
+    target: failure.target,
+    project: failure.project,
+    file: failure.file,
+    code: failure.code,
+    retryable: true,
+    attempts: failure.attempts,
+    message: failure.message,
+  });
+  counters.warnings.push(`${failure.scope}/${failure.target}: ${failure.message}`);
+}
+
+function applySyncSuccess(
+  counters: BackfillCounters,
+  scope: string,
+  target: MarkdownSyncFailure['target'],
+  outcome: SyncAttemptOutcome,
+): void {
+  counters.filesScanned += outcome.filesScanned;
+  counters.entriesScanned += outcome.entriesScanned;
+  counters.imported += outcome.result.inserted;
+  counters.skipped += outcome.result.existing;
+  counters.removed += outcome.result.removed;
+  if (outcome.result.degraded) {
+    counters.warnings.push(
+      `${scope}/${target}: FTS5 search index error (${outcome.result.degradedReason}); run /memory-sync-markdown to rebuild`,
+    );
+  }
+}
+
 async function syncMarkdownMemoriesInternal(
   dbManager: DatabaseManager,
   globalDir: string,
@@ -214,89 +334,20 @@ async function syncMarkdownMemoriesInternal(
     project: string | null = null,
   ) => {
     const scope = path.basename(project ?? 'global');
-    const recordFailure = (code: MarkdownSyncFailureCode, attempts: number, message: string) => {
-      counters.failures.push({
+    const result = await reconcileFileScope(dbManager, filePath, target, project, options);
+    if (result.ok) {
+      applySyncSuccess(counters, scope, target, result.outcome);
+    } else {
+      recordSyncFailure(counters, {
         scope,
         target,
         project,
         file: filePath,
-        code,
-        retryable: true,
-        attempts,
-        message,
+        code: result.code,
+        attempts: result.attempts,
+        message: result.message,
       });
-      counters.warnings.push(`${scope}/${target}: ${message}`);
-    };
-
-    const attemptOnce = async (): Promise<SyncAttemptOutcome> => {
-      const exists = filePath ? fs.existsSync(filePath) : false;
-      let entries: string[] = [];
-      if (filePath && exists) {
-        try {
-          entries = readEntries(filePath);
-        } catch (error) {
-          throw new SyncScopeError("read-error", errorMessage(error));
-        }
-      }
-      try {
-        const result = target === 'failure'
-          ? reconcileMarkdownFailureScopes(dbManager, entries, options)
-          : reconcileMarkdownMemoryScope(dbManager, entries, target, project, options);
-        return { filesScanned: filePath && exists ? 1 : 0, entriesScanned: entries.length, result };
-      } catch (error) {
-        throw new SyncScopeError("reconcile-error", errorMessage(error));
-      }
-    };
-
-    const applySuccess = (outcome: SyncAttemptOutcome) => {
-      counters.filesScanned += outcome.filesScanned;
-      counters.entriesScanned += outcome.entriesScanned;
-      counters.imported += outcome.result.inserted;
-      counters.skipped += outcome.result.existing;
-      counters.removed += outcome.result.removed;
-      if (outcome.result.degraded) {
-        counters.warnings.push(
-          `${scope}/${target}: FTS5 search index error (${outcome.result.degradedReason}); run /memory-sync-markdown to rebuild`,
-        );
-      }
-    };
-
-    if (!filePath) {
-      try {
-        applySuccess(await attemptOnce());
-      } catch (error) {
-        const code = error instanceof SyncScopeError ? error.code : "reconcile-error";
-        recordFailure(code, 1, errorMessage(error));
-      }
-      return;
     }
-
-    let attempts = 0;
-    let outcome: SyncAttemptOutcome;
-    try {
-      outcome = await withMarkdownMutationLock(filePath, async () => {
-        let lastError: unknown;
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          attempts = attempt;
-          try {
-            return await attemptOnce();
-          } catch (error) {
-            lastError = error;
-            if (error instanceof SyncScopeError && attempt < 2) continue;
-            throw error;
-          }
-        }
-        throw lastError;
-      });
-    } catch (error) {
-      if (error instanceof SyncScopeError) {
-        recordFailure(error.code, Math.max(attempts, 1), error.message);
-      } else {
-        recordFailure("lock-error", 1, errorMessage(error));
-      }
-      return;
-    }
-    applySuccess(outcome);
   };
 
   await reconcileFile(globalMemoryFile, 'memory');

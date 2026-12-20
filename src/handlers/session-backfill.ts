@@ -1,5 +1,5 @@
 import { runAbortable } from '../effect/boundary.ts';
-import { waitForIndex } from '../effect/clock.ts';
+import { indexDelay, waitForIndex } from '../effect/clock.ts';
 import { measureLifecycle, measureLifecycleSync } from '../lifecycle-timing.ts';
 import type { DatabaseManager } from '../store/db.ts';
 import {
@@ -69,6 +69,52 @@ function notifyBestEffort(notify: NotifyFn | undefined, message: string, level: 
   }
 }
 
+type BackfillPassOptions = {
+  dbManager: DatabaseManager;
+  sessionsDir: string;
+  state: SessionBackfillState;
+  signal: AbortSignal;
+  indexSessionsFn: typeof indexChangedSessions | typeof indexChangedSessionsAsync;
+  maxFilesToIndex: number;
+  retentionCutoffMs: number;
+  sessionIndexExclude?: string[];
+  touchBackfillTimestampFn: typeof touchBackfillTimestamp;
+  notify?: NotifyFn;
+};
+
+async function runBackfillPass(options: BackfillPassOptions): Promise<void> {
+  const {
+    dbManager, sessionsDir, state, signal, indexSessionsFn,
+    maxFilesToIndex, retentionCutoffMs, sessionIndexExclude,
+    touchBackfillTimestampFn, notify,
+  } = options;
+  await measureLifecycle('session-backfill.callback', async () => {
+    try {
+      if (state.closed || signal.aborted) return;
+      const result = await indexSessionsFn(dbManager, sessionsDir, {
+        maxFilesToIndex,
+        retentionCutoffMs,
+        excludeDirs: sessionIndexExclude,
+        signal,
+      });
+      if (signal.aborted) return;
+      if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
+      notifyBestEffort(
+        notify,
+        formatBackfillResult(result),
+        result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info',
+      );
+    } catch (err) {
+      if (state.closed || signal.aborted) return;
+      notifyBestEffort(
+        notify,
+        `⚠️ Session backfill failed: ${err instanceof Error ? err.message : String(err)}`,
+        'warning',
+      );
+    }
+  });
+}
+
 /**
  * Schedule a best-effort, bounded incremental backfill of unindexed Pi sessions.
  *
@@ -89,7 +135,6 @@ export function scheduleSessionBackfill(
   const maxFilesToIndex = options.maxFilesToIndex ?? SESSION_BACKFILL_MAX_FILES;
   const touchBackfillTimestampFn = options.touchBackfillTimestampFn ?? touchBackfillTimestamp;
   const retentionCutoffMs = options.retentionCutoffMs ?? 0;
-  const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
 
   if (state.closed || state.inProgress) {
     return false;
@@ -112,42 +157,23 @@ export function scheduleSessionBackfill(
   if (!shouldRun) return false;
 
   const controller = new AbortController();
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
+  const { signal } = controller;
   state.inProgress = true;
   state.abort = controller;
-  state.promise = promise;
-
-  setTimeoutFn(() => {
-    const run = async () => {
-      await measureLifecycle('session-backfill.callback', async () => {
-        try {
-          if (state.closed || controller.signal.aborted) return;
-          const result = await indexSessionsFn(dbManager, sessionsDir, {
-            maxFilesToIndex,
-            retentionCutoffMs,
-            excludeDirs: options.sessionIndexExclude,
-            signal: controller.signal,
-          });
-          if (controller.signal.aborted) return;
-          if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
-          notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
-        } catch (err) {
-          if (state.closed || controller.signal.aborted) return;
-          notifyBestEffort(
-            options.notify,
-            `⚠️ Session backfill failed: ${err instanceof Error ? err.message : String(err)}`,
-            'warning',
-          );
-        } finally {
-          state.inProgress = false;
-          state.abort = undefined;
-          if (state.promise === promise) state.promise = null;
-        }
-      });
-    };
-    run().then(resolve, resolve);
-  }, 0);
+  state.promise = runAbortable(indexDelay(0, options.setTimeoutFn), signal)
+    .then(() => runBackfillPass({
+      dbManager, sessionsDir, state, signal, indexSessionsFn,
+      maxFilesToIndex, retentionCutoffMs, sessionIndexExclude: options.sessionIndexExclude,
+      touchBackfillTimestampFn, notify: options.notify,
+    }))
+    .catch(error => {
+      if (!signal.aborted) notifyBestEffort(options.notify, `⚠️ Session backfill failed: ${error instanceof Error ? error.message : String(error)}`, 'warning');
+    })
+    .finally(() => {
+      state.inProgress = false;
+      state.abort = undefined;
+      state.promise = null;
+    });
 
   return true;
 }

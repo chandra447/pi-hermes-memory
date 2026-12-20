@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { DatabaseManager, isDatabaseBusyError } from '../../src/store/db.js';
 import { openSqliteDatabase, type SqliteDatabase } from '../../src/store/sqlite/index.js';
 import { indexLiveSession } from '../../src/store/session-indexer.js';
+import { runWithBusyRetry } from '../../src/store/session-index-retry.js';
 import {
   scheduleLiveSessionIndex,
   closeLiveSessionIndex,
@@ -20,6 +21,14 @@ import {
 import { rmTestDirSync } from '../helpers/cleanup.js';
 
 const require = createRequire(import.meta.url);
+
+it('never starts a cancelled write and preserves the cancellation reason', async () => {
+  const reason = new Error('session closed');
+  let attempts = 0;
+  await assert.rejects(runWithBusyRetry(() => ++attempts, [10], AbortSignal.abort(reason)),
+    error => error === reason);
+  assert.equal(attempts, 0);
+});
 
 describe('bounded indexing lock waits', () => {
   let dir: string;
@@ -43,6 +52,21 @@ describe('bounded indexing lock waits', () => {
     lock = undefined;
     db.close();
     rmTestDirSync(dir);
+  });
+
+  it('settles both shutdown waits even if deferred timers never fire', async () => {
+    const live: SessionLiveIndexState = { inProgress: false, promise: null };
+    const backfill: SessionBackfillState = { inProgress: false, promise: null };
+    const setTimeoutFn = () => 0;
+    assert.ok(scheduleLiveSessionIndex(db, snapshot([]), { state: live, setTimeoutFn }));
+    assert.ok(scheduleSessionBackfill(db, dir, { state: backfill, setTimeoutFn, needsBackfillFn: () => true }));
+    const waits = Promise.all([live.promise, backfill.promise]);
+    closeLiveSessionIndex(live);
+    closeSessionBackfill(backfill);
+    await waits;
+    assert.equal(live.inProgress, false);
+    assert.equal(backfill.inProgress, false);
+    assert.equal(db.getStats().sessions, 0);
   });
 
   function lockWrites(): void {

@@ -11,7 +11,7 @@ git clone https://github.com/chandra447/pi-hermes-memory.git
 cd pi-hermes-memory
 npm ci
 npm run check
-npx tsx --test tests/store/memory-store.test.ts
+npm test -- tests/store/memory-store.test.ts
 ```
 
 Test from Pi with `pi -e ./src/index.ts`.
@@ -79,15 +79,17 @@ Read the [Effect RFC](docs/rfcs/0001-effect.md), the [repository conventions](AG
 | A write needs a lock | Use the existing scoped helper so errors and cancellation release the lease | [Markdown lock](src/store/markdown-mutation-lock.ts) |
 | A task outlives a tool call | Assign it to a session owner and close the owner on shutdown | [Session initialization](src/memory-initialization.ts) |
 
-Keep pure transformations in plain TypeScript. Run `npx tsx --test tests/effect/*.test.ts` and the tests for the changed module. For storage or loader changes also run `npm run check:production -- --upgrade` to exercise an installed upgrade and restart. Include the change slug, scenario names and test results in the PR.
+Keep pure transformations in plain TypeScript. Run `npm test -- tests/effect/*.test.ts` and the tests for the changed module. For storage or loader changes also run `npm run check:production -- --upgrade` to exercise an installed upgrade and restart. Include the change slug, scenario names and test results in the PR.
 
 ## Checks before you open the PR
 
 ```bash
 npm run check
-npx tsx --test <the test files for the code you touched>
+npm test -- tests/store/memory-store.test.ts   # substitute the affected test files
 npm run check:spec
 ```
+
+Use `npm test -- <files>` for focused runs. Each file and its child processes get a temporary home, Pi agent directory and session directory. The runner removes them on exit. Direct `tsx` invocations bypass this protection.
 
 Run `npm test` if you changed shared code such as `src/types.ts`, `src/config.ts` or `src/store/db.ts`. Run
 `npm run check:min-sdk` if you changed anything that imports from Pi.

@@ -12,7 +12,7 @@ npm run check:min-sdk                 # type-check against the oldest Pi SDK we 
 npm run check:production              # pack, install without peers, load through Pi's jiti, run loopback completions
 npm run check:spec                    # OpenSpec validation and repo gates; needs Node >= 22.20
 npm test                              # whole suite, one tsx process per file; slow
-npx tsx --test tests/store/memory-store.test.ts   # one test file; run this while working
+npm test -- tests/store/memory-store.test.ts   # isolated single-file run
 ```
 
 Run `npm run check` and the test files for the code you touched. Run `npm run check:spec` when you touch `openspec/`

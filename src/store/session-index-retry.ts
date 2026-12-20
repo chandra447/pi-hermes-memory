@@ -9,20 +9,12 @@ export async function runWithBusyRetry<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return operation();
     } catch (error) {
       if (!isDatabaseBusyError(error) || attempt >= delaysMs.length) throw error;
-      if (signal?.aborted) throw abortError(signal);
       await runAbortable(Effect.sleep(delaysMs[attempt]!), signal);
     }
   }
-}
-
-function abortError(signal: AbortSignal): unknown {
-  const reason = signal.reason;
-  if (reason instanceof Error) return reason;
-  const error = new Error('The operation was aborted');
-  error.name = 'AbortError';
-  return error;
 }

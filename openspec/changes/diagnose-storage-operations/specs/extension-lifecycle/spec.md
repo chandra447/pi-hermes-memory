@@ -2,7 +2,7 @@
 
 ### Requirement: Private storage operation timing
 
-When `PI_TIMING=1`, the extension SHALL report the duration of each guarded memory mutation, memory search and SQLite session search including readiness. Storage timing lines SHALL contain only the fixed prefix, an allowlisted operation, success or failure and elapsed milliseconds. Timing SHALL preserve the original result or exception.
+When `PI_TIMING` is set to `1`, the extension SHALL report the duration of each guarded memory mutation, memory search and SQLite session search including readiness. Storage timing lines SHALL contain only the fixed prefix, an allowlisted operation, success or failure and elapsed milliseconds. Timing SHALL preserve the original result or exception.
 
 #### Scenario: Guarded operation completes
 - **WHEN** timing is enabled at invocation of `memory_add`, `memory_remove`, `memory_replace`, `memory_search` or guarded `session_search`

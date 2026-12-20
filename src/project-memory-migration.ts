@@ -44,6 +44,10 @@ function readEntries(filePath: string): string[] {
   return raw.split(ENTRY_DELIMITER).map((entry) => entry.trim()).filter(Boolean);
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -71,6 +75,34 @@ function cleanAbandonedTemps(directory: string): void {
   }
 }
 
+function readExistingFileMode(filePath: string): number | undefined {
+  try {
+    const existing = fs.statSync(filePath);
+    return existing.isFile() ? existing.mode & 0o777 : undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new ProjectWriteError("write-failed", errorMessage(error), { cause: error });
+  }
+}
+
+function writeTempFile(temp: string, entries: string[], mode: number | undefined): void {
+  try {
+    fs.writeFileSync(temp, entries.join(ENTRY_DELIMITER), mode === undefined
+      ? { encoding: "utf-8" }
+      : { encoding: "utf-8", mode });
+  } catch (error) {
+    throw new ProjectWriteError("write-failed", errorMessage(error), { cause: error });
+  }
+}
+
+function renameTempFile(temp: string, target: string, options: ProjectMemoryMigrationOptions): void {
+  try {
+    (options.renameFile ?? ((source: string, target: string) => fs.renameSync(source, target)))(temp, target);
+  } catch (error) {
+    throw new ProjectWriteError("rename-failed", errorMessage(error), { cause: error });
+  }
+}
+
 function writeEntries(
   filePath: string,
   entries: string[],
@@ -80,32 +112,14 @@ function writeEntries(
   try {
     fs.mkdirSync(directory, { recursive: true });
   } catch (error) {
-    throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
+    throw new ProjectWriteError("write-failed", errorMessage(error), { cause: error });
   }
 
-  let mode: number | undefined;
-  try {
-    const existing = fs.statSync(filePath);
-    if (existing.isFile()) mode = existing.mode & 0o777;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
-    }
-  }
+  const mode = readExistingFileMode(filePath);
   const temp = path.join(directory, `${MIGRATION_TEMP_PREFIX}${process.pid}-${randomUUID()}.tmp`);
   try {
-    try {
-      fs.writeFileSync(temp, entries.join(ENTRY_DELIMITER), mode === undefined
-        ? { encoding: "utf-8" }
-        : { encoding: "utf-8", mode });
-    } catch (error) {
-      throw new ProjectWriteError("write-failed", error instanceof Error ? error.message : String(error), { cause: error });
-    }
-    try {
-      (options.renameFile ?? ((source: string, target: string) => fs.renameSync(source, target)))(temp, filePath);
-    } catch (error) {
-      throw new ProjectWriteError("rename-failed", error instanceof Error ? error.message : String(error), { cause: error });
-    }
+    writeTempFile(temp, entries, mode);
+    renameTempFile(temp, filePath, options);
   } finally {
     try {
       fs.unlinkSync(temp);
