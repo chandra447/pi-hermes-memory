@@ -3,7 +3,7 @@
 // npm access installs production dependencies; model traffic is loopback-only.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -50,7 +50,29 @@ try {
   const install = join(root, "install");
   await mkdir(install);
   await writeFile(join(install, "package.json"), JSON.stringify({ name: "production-smoke", private: true }));
-  npm(["install", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-audit", "--no-fund", join(root, packed.filename)], install);
+  const installPackage = (source) => npm(["install", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-audit", "--no-fund", source], install);
+  const runPhase = (phase) => {
+    for (const mode of ["eager", "lazy"]) {
+      const agent = join(root, mode);
+      execFileSync(process.execPath, [join(repo, "tests/integration/upgrade.mjs"), install, phase, mode], {
+        cwd: install, timeout: 30_000, stdio: "inherit",
+        env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(agent, "sessions") },
+      });
+    }
+  };
+  const upgrade = process.argv.includes("--upgrade");
+  if (upgrade) {
+    installPackage("pi-hermes-memory@0.13.1");
+    runPhase("seed");
+  }
+  installPackage(join(root, packed.filename));
+  if (upgrade) {
+    // The unreleased checkout can still have the same version as the npm baseline.
+    const entry = "src/index.ts";
+    assert.deepEqual(await readFile(join(install, "node_modules/pi-hermes-memory", entry)), await readFile(join(repo, entry)));
+    runPhase("upgrade");
+    runPhase("restart");
+  }
   const installed = join(install, "node_modules", "pi-hermes-memory");
   const requireFromPackage = createRequire(join(installed, "package.json"));
   for (const specifier of ["@earendil-works/pi-ai/compat", "@earendil-works/pi-coding-agent"]) {
