@@ -23,43 +23,46 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ProjectSkillsLocation } from "./types.js";
-import { MemoryStore } from "./store/memory-store.js";
-import { SkillStore } from "./store/skill-store.js";
-import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.js";
-import { indexSessionFromFile, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.js";
-import { runRecoveryMaintenance } from "./store/recovery-maintenance.js";
-import { scheduleSessionBackfill, joinSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, type SessionBackfillState } from "./handlers/session-backfill.js";
-import { scheduleLiveSessionIndex, waitForLiveSessionIndex, closeLiveSessionIndex, reportLiveSessionIndexError, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, type SessionLiveIndexState } from "./handlers/session-live-index.js";
-import { registerMemoryTool } from "./tools/memory-tool.js";
-import { registerSkillTool } from "./tools/skill-tool.js";
-import { registerSessionSearchTool } from "./tools/session-search-tool.js";
-import { registerMemorySearchTool } from "./tools/memory-search-tool.js";
-import { setupBackgroundReview } from "./handlers/background-review.js";
-import { setupSessionFlush } from "./handlers/session-flush.js";
-import { registerInsightsCommand } from "./handlers/insights.js";
-import { triggerConsolidation, registerConsolidateCommand } from "./handlers/auto-consolidate.js";
-import { setupCorrectionDetector } from "./handlers/correction-detector.js";
-import { registerSkillsCommand } from "./handlers/skills-command.js";
-import { registerInterviewCommand } from "./handlers/interview.js";
-import { registerSwitchProjectCommand } from "./handlers/switch-project.js";
-import { registerIndexSessionsCommand } from "./handlers/index-sessions.js";
-import { registerLearnMemoryCommand } from "./handlers/learn-memory.js";
-import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } from "./handlers/sync-markdown-memories.js";
-import { registerPreviewContextCommand } from "./handlers/preview-context.js";
-import { registerStandingPinCommand } from "./handlers/standing-pin.js";
-import { isMemoryChildProcess } from "./handlers/pi-child-process.js";
-import { StandingInstructions } from "./store/standing-instructions.js";
-import { STANDING_FILE } from "./constants.js";
-import { loadConfig } from "./config.js";
-import { shouldWarnAutoConsolidationFailure } from "./auto-consolidation-warning.js";
-import { detectProject, detectProjectSkills } from "./project.js";
-import { buildPromptContext } from "./prompt-context.js";
-import { migrateLegacyProjectMemoryDirs } from "./project-memory-migration.js";
-import { AGENT_ROOT } from "./paths.js";
-import { isDatabaseMigrationPending } from "./extension-root-migration.js";
-import { measureLifecycle, measureLifecycleSync } from "./lifecycle-timing.js";
-import { createMemoryInitializer, withMemoryInitialization, type EnsureMemoryReady } from "./memory-initialization.js";
+import type { ProjectSkillsLocation } from "./types.ts";
+import { MemoryStore } from "./store/memory-store.ts";
+import { AtomicLockCoordinator } from "./store/atomic-lock-coordinator.ts";
+import * as Effect from "effect/Effect";
+import { makeTaskOwner } from "./effect/boundary.ts";
+import { SkillStore } from "./store/skill-store.ts";
+import { DatabaseManager, DATABASE_CLOSED_MESSAGE } from "./store/db.ts";
+import { indexSessionFromFile, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs } from "./store/session-indexer.ts";
+import { runRecoveryMaintenance } from "./store/recovery-maintenance.ts";
+import { scheduleSessionBackfill, joinSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS, type SessionBackfillState } from "./handlers/session-backfill.ts";
+import { scheduleLiveSessionIndex, waitForLiveSessionIndex, closeLiveSessionIndex, reportLiveSessionIndexError, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, type SessionLiveIndexState } from "./handlers/session-live-index.ts";
+import { registerMemoryTool } from "./tools/memory-tool.ts";
+import { registerSkillTool } from "./tools/skill-tool.ts";
+import { registerSessionSearchTool } from "./tools/session-search-tool.ts";
+import { registerMemorySearchTool } from "./tools/memory-search-tool.ts";
+import { setupBackgroundReview } from "./handlers/background-review.ts";
+import { setupSessionFlush } from "./handlers/session-flush.ts";
+import { registerInsightsCommand } from "./handlers/insights.ts";
+import { triggerConsolidation, registerConsolidateCommand } from "./handlers/auto-consolidate.ts";
+import { setupCorrectionDetector } from "./handlers/correction-detector.ts";
+import { registerSkillsCommand } from "./handlers/skills-command.ts";
+import { registerInterviewCommand } from "./handlers/interview.ts";
+import { registerSwitchProjectCommand } from "./handlers/switch-project.ts";
+import { registerIndexSessionsCommand } from "./handlers/index-sessions.ts";
+import { registerLearnMemoryCommand } from "./handlers/learn-memory.ts";
+import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } from "./handlers/sync-markdown-memories.ts";
+import { registerPreviewContextCommand } from "./handlers/preview-context.ts";
+import { registerStandingPinCommand } from "./handlers/standing-pin.ts";
+import { isMemoryChildProcess } from "./handlers/pi-child-process.ts";
+import { StandingInstructions } from "./store/standing-instructions.ts";
+import { STANDING_FILE } from "./constants.ts";
+import { loadConfig } from "./config.ts";
+import { shouldWarnAutoConsolidationFailure } from "./auto-consolidation-warning.ts";
+import { detectProject, detectProjectSkills } from "./project.ts";
+import { buildPromptContext } from "./prompt-context.ts";
+import { migrateLegacyProjectMemoryDirs } from "./project-memory-migration.ts";
+import { AGENT_ROOT } from "./paths.ts";
+import { isDatabaseMigrationPending } from "./extension-root-migration.ts";
+import { measureLifecycle, measureLifecycleSync } from "./lifecycle-timing.ts";
+import { createMemoryInitializer, withMemoryInitialization, type EnsureMemoryReady } from "./memory-initialization.ts";
 
 /**
  * Whether Pi has trusted the current project.
@@ -172,6 +175,17 @@ export default function (pi: ExtensionAPI) {
   let persistenceInitialized = false;
 
   const store = new MemoryStore({ ...config, memoryDir: globalDir });
+  const sweeps = makeTaskOwner();
+  function scheduleSweep(target: MemoryStore) {
+    sweeps.fork(Effect.tryPromise({
+      try: signal => target.runOverflowSweep(signal),
+      catch: error => error,
+    }).pipe(Effect.map(({ notes }) => {
+      for (const note of notes) console.info(`🧠 ${note}`);
+    })), error => {
+      if (target === store) console.warn(`⚠️ Overflow consolidation sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
   // Factory may run with no session (Pi public contract). Do not snapshot
   // project identity from process.cwd() here — bind from session_start ctx.cwd
   // and from tool execute ctx.cwd.
@@ -255,11 +269,7 @@ export default function (pi: ExtensionAPI) {
     if (newlyBound) {
       // Same lifecycle boundary as the global store's sweep (#284): once per
       // newly bound project store, off the write path.
-      void newlyBound.runOverflowSweep().then((sweep) => {
-        for (const note of sweep.notes) console.info(`🧠 ${note}`);
-      }).catch(() => {
-        // Best effort — project-store consolidation never blocks the session.
-      });
+      scheduleSweep(newlyBound);
     }
   };
   // Never written by review, consolidation or the correction detector — see
@@ -338,11 +348,7 @@ export default function (pi: ExtensionAPI) {
       // session-start boundary, not on the write path (#284). Fire-and-forget:
       // the consolidation is an LLM turn, and blocking startup on it would just
       // move the 180s wait from the tool call to the first prompt.
-      void store.runOverflowSweep().then((sweep) => {
-        for (const note of sweep.notes) console.info(`🧠 ${note}`);
-      }).catch((err) => {
-        console.warn(`⚠️ Overflow consolidation sweep failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      scheduleSweep(store);
       scheduleSessionBackfill(dbManager, sessionsDir, {
         state: backfillState,
         notify: (message, level) => {
@@ -374,7 +380,9 @@ export default function (pi: ExtensionAPI) {
   const memoryPi = withMemoryInitialization(pi, initialization);
 
   // Skills and pinned instructions must be available even without a lookup.
+  let releaseLocks: (() => void) | undefined;
   pi.on("session_start", async (_event, ctx) => {
+    releaseLocks ??= AtomicLockCoordinator.registerSession();
     sessionContext = ctx;
     // Pinned directives must not depend on migration/SQLite being healthy.
     if (standingStore) await standingStore.load();
@@ -514,11 +522,14 @@ export default function (pi: ExtensionAPI) {
   // fully completes before close() runs. WARNING: do not register another
   // DB-writing session_shutdown handler after this block — it would run after
   // close() and silently no-op.
-  pi.on("session_shutdown", async (_event, ctx) => {
+  pi.on("session_shutdown", (_event, ctx) => shutdown(ctx).finally(() => releaseLocks?.()));
+
+  async function shutdown(ctx: ExtensionContext) {
     // First, before anything is closed: no further live-index timer may be
     // queued for this session (#313).
     closeLiveSessionIndex(liveIndexState);
     await initialization.close();
+    await sweeps.close();
     if (lazy && !initialization.isReady()) {
       databaseClosed = true;
       dbManager.close();
@@ -547,5 +558,5 @@ export default function (pi: ExtensionAPI) {
         measureLifecycleSync("shutdown.database-close", () => dbManager.close());
       } catch { /* best effort — never block shutdown */ }
     }
-  });
+  }
 }

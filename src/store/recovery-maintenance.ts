@@ -10,9 +10,9 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resolveProjectsRoot } from "../paths.js";
-import { MemoryStore } from "./memory-store.js";
-import type { MemoryConfig } from "../types.js";
+import { resolveProjectsRoot } from "../paths.ts";
+import { MemoryStore } from "./memory-store.ts";
+import type { MemoryConfig } from "../types.ts";
 
 export interface RecoveryMaintenanceOptions {
   config: MemoryConfig;

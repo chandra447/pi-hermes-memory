@@ -21,7 +21,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { OVERFLOW_EPISODE_FILE } from "../constants.js";
+import { OVERFLOW_EPISODE_FILE } from "../constants.ts";
 
 export interface OverflowEpisode {
   /** When the store crossed over its goal with no episode open; null = closed. */

@@ -40,3 +40,4 @@ plans/
 !.agents/skills/.openspec-target
 !.agents/skills/contributing-to-pi-hermes-memory/
 skills-lock.json
+.nfs*

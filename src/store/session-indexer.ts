@@ -1,7 +1,7 @@
 import fs from 'node:fs';
-import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../constants.js';
-import { DatabaseManager } from './db.js';
-import { parseMessageEntry, parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } from './session-parser.js';
+import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../constants.ts';
+import { DatabaseManager } from './db.ts';
+import { parseMessageEntry, parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } from './session-parser.ts';
 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;

@@ -22,10 +22,12 @@
  * | Shutdown                                      | budget 10000, no session signal  | n/a            | never                           |
  */
 
-import { projectUserMessage } from "../user-message.js";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import { projectUserMessage } from "../user-message.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
 import {
   buildMemoryTargetRoutingGuidance,
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
@@ -33,14 +35,16 @@ import {
   DIRECT_FLUSH_SYSTEM_PROMPT,
   ENTRY_DELIMITER,
   FLUSH_PROMPT,
-} from "../constants.js";
-import type { MemoryConfig } from "../types.js";
-import type { EnsureMemoryReady } from "../memory-initialization.js";
-import { measureLifecycle } from "../lifecycle-timing.js";
-import { collectMessageParts } from "./message-parts.js";
-import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
-import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+} from "../constants.ts";
+import type { MemoryConfig } from "../types.ts";
+import type { EnsureMemoryReady } from "../memory-initialization.ts";
+import { measureLifecycle } from "../lifecycle-timing.ts";
+import { collectMessageParts } from "./message-parts.ts";
+import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.ts";
+import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
+import { runAbortable } from "../effect/boundary.ts";
+import { withTimeSeams } from "../effect/clock.ts";
 
 /** Do not spawn pi -p when leftover time is below this, floored by the budget itself. */
 const FLUSH_SUBPROCESS_MIN_REMAINING_MS = 5_000;
@@ -77,20 +81,21 @@ export function resolveFlushHandoff(
   return { timeoutMs: leftover };
 }
 
-function linkBudget(parent: AbortSignal | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+const linkBudget = Effect.fn("session-flush.linkBudget")(function* (
+  parent: AbortSignal | undefined,
+  deadline: number,
+) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onParent = () => controller.abort();
   parent?.addEventListener("abort", onParent, { once: true });
   if (parent?.aborted) controller.abort();
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      clearTimeout(timer);
-      parent?.removeEventListener("abort", onParent);
-    },
-  };
-}
+  yield* Effect.addFinalizer(() => Effect.sync(() => parent?.removeEventListener("abort", onParent)));
+  const remainingMs = Math.max(0, deadline - (yield* Clock.currentTimeMillis));
+  yield* Effect.forkScoped(
+    Effect.sleep(remainingMs).pipe(Effect.andThen(Effect.sync(() => controller.abort()))),
+  );
+  return controller.signal;
+});
 
 function notifyCompactFailure(
   ctx: FlushContext,
@@ -152,7 +157,6 @@ export function setupSessionFlush(
   } = {},
 ): void {
   let userTurnCount = 0;
-  const now = deps.now ?? Date.now;
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
 
   pi.on("message_end", async (event, _ctx) => {
@@ -161,67 +165,74 @@ export function setupSessionFlush(
   });
 
   /** Shared flush logic — builds conversation snapshot and saves memories */
-  async function flush(
+  const runFlush = Effect.fn("session-flush.flush")(function* (
     ctx: FlushContext,
     signal: AbortSignal | undefined,
     timeoutMs: number,
     kind: FlushKind,
-  ): Promise<void> {
+  ) {
+    if (userTurnCount < config.flushMinTurns) return;
+
+    let entries;
     try {
-      if (userTurnCount < config.flushMinTurns) return;
+      entries = ctx.sessionManager.getBranch();
+    } catch {
+      return; // Context already stale
+    }
 
-      let entries;
-      try {
-        entries = ctx.sessionManager.getBranch();
-      } catch {
-        return; // Context already stale
-      }
+    const parts = collectMessageParts(entries, config.flushRecentMessages, config.userMessageCustomTypes);
+    const ready = yield* Effect.result(
+      Effect.tryPromise({
+        try: async () => {
+          await deps.ensureMemoryReady?.(ctx);
+        },
+        catch: (error) => error,
+      }),
+    );
+    if (ready._tag === "Failure") return; // Do not flush against an unloaded or partially migrated store.
+    const activeProjectStore = resolveProjectStore(projectStore);
+    const activeProjectName = resolveProjectName(projectName);
+    if (signal?.aborted) return;
+    if (timeoutMs <= 0) return; // explicit disable or degenerate config: silent
 
-      const parts = collectMessageParts(entries, config.flushRecentMessages, config.userMessageCustomTypes);
-      try {
-        await deps.ensureMemoryReady?.(ctx);
-      } catch {
-        return; // Do not flush against an unloaded or partially migrated store.
-      }
-      const activeProjectStore = resolveProjectStore(projectStore);
-      const activeProjectName = resolveProjectName(projectName);
-      if (signal?.aborted) return;
-      if (timeoutMs <= 0) return; // explicit disable or degenerate config: silent
+    const started = yield* Clock.currentTimeMillis;
+    const deadline = started + timeoutMs;
 
-      const started = now();
-
-      const budget = linkBudget(signal, timeoutMs);
-      try {
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const budgetSignal = yield* linkBudget(signal, deadline);
         if (usesDirectTransport(config)) {
-          try {
-            const directResult = await runDirect(
-              ctx,
-              store,
-              activeProjectStore,
-              {
-                systemPrompt: [
-                  DIRECT_FLUSH_SYSTEM_PROMPT,
-                  "",
-                  buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-                ].join("\n"),
-                userPrompt: buildDirectFlushUserPrompt(store, activeProjectStore, parts),
-                config,
-                timeoutMs,
-                signal: budget.signal,
-              },
-              dbManager,
-              activeProjectName,
-            );
-            if (directResult.ok) return;
-          } catch {
-            // Fall through with leftover, not a copied ceiling.
-          }
+          const directResult = yield* Effect.result(
+            Effect.tryPromise({
+              try: () =>
+                runDirect(
+                  ctx,
+                  store,
+                  activeProjectStore,
+                  {
+                    systemPrompt: [
+                      DIRECT_FLUSH_SYSTEM_PROMPT,
+                      "",
+                      buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+                    ].join("\n"),
+                    userPrompt: buildDirectFlushUserPrompt(store, activeProjectStore, parts),
+                    config,
+                    timeoutMs,
+                    signal: budgetSignal,
+                  },
+                  dbManager,
+                  activeProjectName,
+                ),
+              catch: (error) => error,
+            }),
+          );
+          if (directResult._tag === "Success" && directResult.success.ok) return;
         }
 
-        const handoff = resolveFlushHandoff(Boolean(signal?.aborted), timeoutMs, now() - started);
+        const elapsed = Math.max(0, (yield* Clock.currentTimeMillis) - started);
+        const handoff = resolveFlushHandoff(Boolean(signal?.aborted), timeoutMs, elapsed);
         if ("skip" in handoff) {
           if (handoff.skip === "budget_exhausted") {
-            const elapsed = Math.max(0, now() - started);
             notifyCompactFailure(
               ctx,
               kind,
@@ -242,33 +253,48 @@ export function setupSessionFlush(
           parts.join("\n\n"),
         ].join("\n");
 
-        try {
-          const childResult = await execChildPrompt(pi, flushMessage, config, {
-            cwd: ctx.cwd,
-            model: resolveChildPiModel(ctx.model),
-            signal,
-            timeoutMs: handoff.timeoutMs,
-          });
-          // pi.exec resolves {code, killed} on timeout/kill instead of rejecting.
-          // A signal kill can arrive as code 0 with killed true, so both shapes
-          // are misses worth surfacing; a non-zero code is the more specific
-          // report when the child did exit on its own.
+        const childResult = yield* Effect.result(
+          Effect.tryPromise({
+            try: () =>
+              execChildPrompt(pi, flushMessage, config, {
+                cwd: ctx.cwd,
+                model: resolveChildPiModel(ctx.model),
+                signal,
+                timeoutMs: handoff.timeoutMs,
+              }),
+            catch: (error) => error,
+          }),
+        );
+        // pi.exec resolves {code, killed} on timeout/kill instead of rejecting.
+        // A signal kill can arrive as code 0 with killed true, so both shapes
+        // are misses worth surfacing; a non-zero code is the more specific
+        // report when the child did exit on its own.
+        if (childResult._tag === "Success") {
+          const child = childResult.success;
           if (!signal?.aborted) {
-            if (typeof childResult?.code === "number" && childResult.code !== 0) {
-              notifyCompactFailure(ctx, kind, `child exited with code ${childResult.code}`);
-            } else if (childResult?.killed === true) {
+            if (typeof child?.code === "number" && child.code !== 0) {
+              notifyCompactFailure(ctx, kind, `child exited with code ${child.code}`);
+            } else if (child?.killed === true) {
               notifyCompactFailure(ctx, kind, "child was killed before it saved");
             }
           }
-        } catch (err) {
-          if (!signal?.aborted) {
-            const detail = err instanceof Error ? err.message : String(err);
-            notifyCompactFailure(ctx, kind, `child error: ${detail}`);
-          }
+        } else if (!signal?.aborted) {
+          const detail = childResult.failure instanceof Error ? childResult.failure.message : String(childResult.failure);
+          notifyCompactFailure(ctx, kind, `child error: ${detail}`);
         }
-      } finally {
-        budget.dispose();
-      }
+      }),
+    );
+  });
+
+  /** Shared flush logic — builds conversation snapshot and saves memories */
+  async function flush(
+    ctx: FlushContext,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    kind: FlushKind,
+  ): Promise<void> {
+    try {
+      await runAbortable(withTimeSeams(runFlush(ctx, signal, timeoutMs, kind), { now: deps.now }));
     } catch {
       // Best-effort flush — never throw into compaction or shutdown.
     }

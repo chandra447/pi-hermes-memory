@@ -7,6 +7,9 @@ description: Use when changing code, specs or docs in the pi-hermes-memory repo.
 
 Read `AGENTS.md` for the invariants and `CONTRIBUTING.md` for the human version of this process. This skill is the short path.
 
+## Changing async code
+
+Read the Effect section of `AGENTS.md` and the installed `node_modules/effect/AGENTS.md`. Follow `src/store/markdown-mutation-lock.ts` for polling and lease release. Use `src/effect/boundary.ts` for Promise callbacks and tracked background work. Preserve injected clocks and test cancellation during the operation. For child prompts the watchdog owns the timeout. Run `npm run check` and the tests of both the module and its callers.
 ## 1. Find the capability
 
 1. Open `openspec/code-map.yaml`. Find the `src/` file you will touch. Its key is the capability.

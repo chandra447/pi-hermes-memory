@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Shutdown cancels background overflow consolidation and leaves interrupted work eligible for the next session.
+- The last session releases idle lock database connections on shutdown or reload (#335).
 - Replacing, removing or evicting a global memory keeps matching project memories visible in search.
 
 ## [0.13.1] - 2026-12-19

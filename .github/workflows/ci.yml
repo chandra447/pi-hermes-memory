@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   check:
@@ -52,6 +51,24 @@ jobs:
       - run: npm ci
 
       - run: npm test
+
+  production:
+    name: Production Install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      # Packs the extension, installs it without dev or peer dependencies, and
+      # loads it through Pi's real jiti loader. Catches runtime dependencies
+      # (like effect subpaths) that resolve in the repo but not in a user install.
+      - run: npm run check:production
 
   lint:
     name: Lint

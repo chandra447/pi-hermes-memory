@@ -1,5 +1,5 @@
-import type { SharedOutputView } from "./shared-output-view.js";
-import { normalizeSharedOutputView } from "./shared-output-view.js";
+import type { SharedOutputView } from "./shared-output-view.ts";
+import { normalizeSharedOutputView } from "./shared-output-view.ts";
 
 function record(value: unknown): Record<string, any> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)

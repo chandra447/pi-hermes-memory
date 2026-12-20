@@ -1,6 +1,8 @@
-import { measureLifecycleSync } from '../lifecycle-timing.js';
-import { isDatabaseClosedError, type DatabaseManager } from '../store/db.js';
-import { indexLiveSession } from '../store/session-indexer.js';
+import { runAbortable } from '../effect/boundary.ts';
+import { delayAndRun, waitForIndex } from '../effect/clock.ts';
+import { measureLifecycleSync } from '../lifecycle-timing.ts';
+import { isDatabaseClosedError, type DatabaseManager } from '../store/db.ts';
+import { indexLiveSession } from '../store/session-indexer.ts';
 
 export const SESSION_LIVE_INDEX_DELAY_MS = 50;
 export const SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -71,28 +73,26 @@ export function scheduleLiveSessionIndex(
     return false;
   }
 
-  const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
   const indexLiveSessionFn = options.indexLiveSessionFn ?? indexLiveSession;
   const delayMs = options.delayMs ?? SESSION_LIVE_INDEX_DELAY_MS;
 
+  const run = () => {
+    measureLifecycleSync('live-index.callback', () => {
+      try {
+        dbManager.withCorruptionRecovery(() => {
+          indexLiveSessionFn(dbManager, sessionManager);
+        });
+      } catch (err) {
+        try { options.onError?.(err); } catch { /* best effort */ }
+      } finally {
+        state.inProgress = false;
+        state.promise = null;
+      }
+    });
+  };
+
   state.inProgress = true;
-  state.promise = new Promise<void>((resolve) => {
-    setTimeoutFn(() => {
-      measureLifecycleSync('live-index.callback', () => {
-        try {
-          dbManager.withCorruptionRecovery(() => {
-            indexLiveSessionFn(dbManager, sessionManager);
-          });
-        } catch (err) {
-          try { options.onError?.(err); } catch { /* best effort */ }
-        } finally {
-          state.inProgress = false;
-          state.promise = null;
-          resolve();
-        }
-      });
-    }, delayMs);
-  });
+  state.promise = runAbortable(delayAndRun(delayMs, options.setTimeoutFn, run));
 
   return true;
 }
@@ -106,15 +106,5 @@ export async function waitForLiveSessionIndex(
     return true;
   }
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timeout = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
+  return runAbortable(waitForIndex(promise, timeoutMs));
 }

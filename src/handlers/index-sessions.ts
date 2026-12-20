@@ -5,11 +5,11 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { DatabaseManager } from '../store/db.js';
-import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.js';
-import { getSessionFiles, isSessionFile } from '../store/session-parser.js';
-import type { MemoryConfig } from '../types.js';
-import { AGENT_ROOT } from '../paths.js';
+import { DatabaseManager } from '../store/db.ts';
+import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.ts';
+import { getSessionFiles, isSessionFile } from '../store/session-parser.ts';
+import type { MemoryConfig } from '../types.ts';
+import { AGENT_ROOT } from '../paths.ts';
 
 const SESSIONS_DIR = process.env.PI_CODING_AGENT_SESSION_DIR || path.join(AGENT_ROOT, 'sessions');
 

@@ -1,5 +1,5 @@
-import { userMessageFromEntry } from "../user-message.js";
-import { getMessageText } from "../types.js";
+import { userMessageFromEntry } from "../user-message.ts";
+import { getMessageText } from "../types.ts";
 
 export function applyRecentMessageLimit(parts: string[], recentMessages = 0): string[] {
   if (Number.isFinite(recentMessages) && recentMessages > 0) {

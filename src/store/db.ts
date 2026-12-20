@@ -1,11 +1,11 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { SCHEMA_SQL } from './schema.js';
-import { AtomicLockCoordinator } from './atomic-lock-coordinator.js';
-import { canonicalStoragePathSync } from './canonical-storage-path.js';
-import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.js';
-import { measureLifecycleSync } from '../lifecycle-timing.js';
-import { MDSYNC_METADATA_KEY_PREFIX } from '../constants.js';
+import { SCHEMA_SQL } from './schema.ts';
+import { AtomicLockCoordinator } from './atomic-lock-coordinator.ts';
+import { canonicalStoragePathSync } from './canonical-storage-path.ts';
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
+import { measureLifecycleSync } from '../lifecycle-timing.ts';
+import { DATABASE_CLOSED_MESSAGE, MDSYNC_METADATA_KEY_PREFIX } from '../constants.ts';
 
 type DatabaseFileSuffix = '' | '-wal' | '-shm';
 
@@ -57,7 +57,7 @@ export const FTS5_MIGRATION_MAX_LOCK_ATTEMPTS = 3;
  * `session_shutdown`. Callers use it to tell an intentional close apart from a
  * real failure — for example a live-index timer that fires during teardown.
  */
-export const DATABASE_CLOSED_MESSAGE = 'Memory session has shut down';
+export { DATABASE_CLOSED_MESSAGE };
 
 export function isDatabaseClosedError(error: unknown): boolean {
   return error instanceof Error && error.message === DATABASE_CLOSED_MESSAGE;

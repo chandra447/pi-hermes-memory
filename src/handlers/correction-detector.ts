@@ -8,11 +8,13 @@
  * - Negative patterns: suppress even if a positive pattern matched
  */
 
-import { collectMessageParts } from "./message-parts.js";
-import { projectUserMessage } from "../user-message.js";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { collectMessageParts } from "./message-parts.ts";
+import { projectUserMessage } from "../user-message.ts";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
 import {
   buildMemoryTargetRoutingGuidance,
   CORRECTION_SAVE_PROMPT,
@@ -22,13 +24,14 @@ import {
   CORRECTION_DIRECTIVE_WORDS,
   DIRECT_CORRECTION_SYSTEM_PROMPT,
   ENTRY_DELIMITER,
-} from "../constants.js";
-import type { MemoryConfig } from "../types.js";
-import type { EnsureMemoryReady } from "../memory-initialization.js";
-import { getMessageText } from "../types.js";
-import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
-import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
+} from "../constants.ts";
+import type { MemoryConfig } from "../types.ts";
+import type { EnsureMemoryReady } from "../memory-initialization.ts";
+import { getMessageText } from "../types.ts";
+import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
+import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.ts";
+import { runAbortable } from "../effect/boundary.ts";
 
 /**
  * Extract the directive part from a correction message.
@@ -141,6 +144,141 @@ export function setupCorrectionDetector(
   let correctionInProgress = false;
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
 
+  const saveCorrection = Effect.fn("correctionDetector.save")(function* (
+    ctx: ExtensionContext,
+    correctionText: string,
+  ) {
+    const ready = yield* Effect.result(
+      Effect.tryPromise({
+        try: async () => {
+          await deps.ensureMemoryReady?.(ctx, ctx.signal);
+        },
+        catch: error => error,
+      }),
+    );
+    if (Result.isFailure(ready)) {
+      // Keep the correction eligible for the next turn after a transient load
+      // failure, without consuming the successful-capture rate limit.
+      pendingCorrection ??= correctionText;
+      return;
+    }
+    turnsSinceLastCorrection = 0;
+
+    // Build conversation snapshot
+    const entries = ctx.sessionManager.getBranch();
+    const recentParts = collectMessageParts(entries, 6, config.userMessageCustomTypes);
+
+    const activeProjectStore = resolveProjectStore(projectStore);
+    const activeProjectName = resolveProjectName(projectName);
+    const currentMemory = store.getMemoryEntries().join(ENTRY_DELIMITER);
+    const currentUser = store.getUserEntries().join(ENTRY_DELIMITER);
+    const currentProject = activeProjectStore ? activeProjectStore.getMemoryEntries().join(ENTRY_DELIMITER) : null;
+
+    const promptBody = [
+      "--- Current Memory ---",
+      currentMemory || "(empty)",
+      "",
+      "--- Current User Profile ---",
+      currentUser || "(empty)",
+    ];
+
+    if (currentProject !== null) {
+      promptBody.push(
+        "",
+        "--- Current Project Memory ---",
+        currentProject || "(empty)",
+      );
+    }
+
+    promptBody.push(
+      "",
+      "--- User Correction to Save ---",
+      correctionText,
+      "",
+      "--- Recent Conversation ---",
+      recentParts.join("\n\n"),
+    );
+
+    let savedViaLlm = false;
+    let handledDirect = false;
+
+    if (usesDirectTransport(config)) {
+      const directAttempt = yield* Effect.result(
+        Effect.tryPromise({
+          try: () => runDirect(
+            ctx,
+            store,
+            activeProjectStore,
+            {
+              systemPrompt: [
+                DIRECT_CORRECTION_SYSTEM_PROMPT,
+                "",
+                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+              ].join("\n"),
+              userPrompt: promptBody.join("\n"),
+              config,
+              timeoutMs: 30000,
+              signal: ctx.signal,
+            },
+            dbManager,
+            activeProjectName,
+          ),
+          catch: error => error,
+        }),
+      );
+      if (Result.isSuccess(directAttempt) && directAttempt.success.ok) {
+        savedViaLlm = directAttempt.success.appliedCount > 0;
+        handledDirect = true;
+      }
+    }
+
+    if (!handledDirect) {
+      const subprocessPrompt = [
+        CORRECTION_SAVE_PROMPT,
+        "",
+        buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+        "",
+        ...promptBody,
+      ].join("\n");
+      const result = yield* Effect.tryPromise({
+        try: () => execChildPrompt(pi, subprocessPrompt, config, {
+          cwd: ctx.cwd,
+          model: resolveChildPiModel(ctx.model),
+          signal: ctx.signal,
+          timeoutMs: 30000,
+        }),
+        catch: error => error,
+      });
+      if (result.code === 0 && result.stdout) {
+        const output = result.stdout.trim();
+        savedViaLlm = !!output && !output.toLowerCase().includes("nothing to save");
+      }
+    }
+
+    if (savedViaLlm) {
+      ctx.ui.notify("🔧 Correction detected — memory updated", "info");
+    }
+
+    // Also save as a failure memory for learning
+    if (correctionText) {
+      yield* Effect.result(
+        Effect.tryPromise({
+          try: async () => {
+            const directive = extractCorrectionDirective(correctionText);
+            const failureReason = "User corrected the agent";
+            const scopedProjectName = activeProjectStore ? activeProjectName : null;
+            await store.addFailure(directive, {
+              category: "correction",
+              failureReason,
+              project: scopedProjectName ?? undefined,
+            });
+          },
+          catch: error => error,
+        }),
+      );
+    }
+  });
+
   // Flag on message_end (user role)
   pi.on("message_end", async (event, _ctx) => {
     const message = projectUserMessage(event.message, config.userMessageCustomTypes);
@@ -168,125 +306,7 @@ export function setupCorrectionDetector(
     correctionInProgress = true;
 
     try {
-      try {
-        await deps.ensureMemoryReady?.(ctx, ctx.signal);
-      } catch {
-        // Keep the correction eligible for the next turn after a transient load
-        // failure, without consuming the successful-capture rate limit.
-        pendingCorrection ??= correctionText;
-        return;
-      }
-      turnsSinceLastCorrection = 0;
-      // Build conversation snapshot
-      const entries = ctx.sessionManager.getBranch();
-      const recentParts = collectMessageParts(entries, 6, config.userMessageCustomTypes);
-
-      const activeProjectStore = resolveProjectStore(projectStore);
-      const activeProjectName = resolveProjectName(projectName);
-      const currentMemory = store.getMemoryEntries().join(ENTRY_DELIMITER);
-      const currentUser = store.getUserEntries().join(ENTRY_DELIMITER);
-      const currentProject = activeProjectStore ? activeProjectStore.getMemoryEntries().join(ENTRY_DELIMITER) : null;
-
-      const promptBody = [
-        "--- Current Memory ---",
-        currentMemory || "(empty)",
-        "",
-        "--- Current User Profile ---",
-        currentUser || "(empty)",
-      ];
-
-      if (currentProject !== null) {
-        promptBody.push(
-          "",
-          "--- Current Project Memory ---",
-          currentProject || "(empty)",
-        );
-      }
-
-      promptBody.push(
-        "",
-        "--- User Correction to Save ---",
-        correctionText,
-        "",
-        "--- Recent Conversation ---",
-        recentParts.join("\n\n"),
-      );
-
-      let savedViaLlm = false;
-
-      const runSubprocessCorrection = async (): Promise<void> => {
-        const subprocessPrompt = [
-          CORRECTION_SAVE_PROMPT,
-          "",
-          buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-          "",
-          ...promptBody,
-        ].join("\n");
-        const result = await execChildPrompt(pi, subprocessPrompt, config, {
-          cwd: ctx.cwd,
-          model: resolveChildPiModel(ctx.model),
-          signal: ctx.signal,
-          timeoutMs: 30000,
-        });
-        if (result.code === 0 && result.stdout) {
-          const output = result.stdout.trim();
-          savedViaLlm = !!output && !output.toLowerCase().includes("nothing to save");
-        }
-      };
-
-      let handledDirect = false;
-      if (usesDirectTransport(config)) {
-        try {
-          const directResult = await runDirect(
-            ctx,
-            store,
-            activeProjectStore,
-            {
-              systemPrompt: [
-                DIRECT_CORRECTION_SYSTEM_PROMPT,
-                "",
-                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-              ].join("\n"),
-              userPrompt: promptBody.join("\n"),
-              config,
-              timeoutMs: 30000,
-              signal: ctx.signal,
-            },
-            dbManager,
-            activeProjectName,
-          );
-          if (directResult.ok) {
-            savedViaLlm = directResult.appliedCount > 0;
-            handledDirect = true;
-          }
-        } catch {
-          // Fall through to subprocess below.
-        }
-      }
-
-      if (!handledDirect) {
-        await runSubprocessCorrection();
-      }
-
-      if (savedViaLlm) {
-        ctx.ui.notify("🔧 Correction detected — memory updated", "info");
-      }
-
-      // Also save as a failure memory for learning
-      try {
-        if (correctionText) {
-          const directive = extractCorrectionDirective(correctionText);
-          const failureReason = "User corrected the agent";
-          const scopedProjectName = activeProjectStore ? activeProjectName : null;
-          await store.addFailure(directive, {
-            category: "correction",
-            failureReason,
-            project: scopedProjectName ?? undefined,
-          });
-        }
-      } catch {
-        // Best-effort — don't block the session
-      }
+      await runAbortable(saveCorrection(ctx, correctionText));
     } catch {
       // Best-effort — don't block the session
     } finally {

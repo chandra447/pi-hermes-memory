@@ -64,6 +64,7 @@ configuration:
   - src/config.ts
   - src/paths.ts
 extension-lifecycle:
+  - src/effect/*.ts
   - src/index.ts
   - src/memory-initialization.ts
   - src/lifecycle-timing.ts

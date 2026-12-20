@@ -1,9 +1,9 @@
 import { isBuiltin } from 'node:module';
-import { bunSqliteDriver } from './bun-driver.js';
-import { nodeSqliteDriver } from './node-driver.js';
-import type { SqliteDatabase, SqliteOpenOptions } from './types.js';
+import { bunSqliteDriver } from './bun-driver.ts';
+import { nodeSqliteDriver } from './node-driver.ts';
+import type { SqliteDatabase, SqliteOpenOptions } from './types.ts';
 
-export type * from './types.js';
+export type * from './types.ts';
 
 /**
  * Open a database through the SQLite driver. Every store opens its connections

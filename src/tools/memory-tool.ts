@@ -6,8 +6,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
 import {
   formatFailureMemoryContent,
   reconcileMarkdownFailureScopes,
@@ -17,13 +17,13 @@ import {
   replaceSyncedMemories,
   syncMemoryEntry,
   isFts5QueryError,
-} from "../store/sqlite-memory-store.js";
-import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
-import type { MemoryCategory, MemoryResult } from "../types.js";
-import { normalizeMemoryLookupText } from "../store/memory-lookup.js";
-import { createSharedToolResultRenderer } from "./shared-output-view.js";
-import { memoryResultView } from "./tool-result-views.js";
+} from "../store/sqlite-memory-store.ts";
+import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
+import type { MemoryCategory, MemoryResult } from "../types.ts";
+import { normalizeMemoryLookupText } from "../store/memory-lookup.ts";
+import { createSharedToolResultRenderer } from "./shared-output-view.ts";
+import { memoryResultView } from "./tool-result-views.ts";
 
 function appendSyncWarning(result: MemoryResult, warning: string): MemoryResult {
   const warnings = [...(((result as any).warnings ?? []) as string[]), warning];

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.js';
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
 
 export interface AtomicLockOptions {
   staleMs: number;
@@ -83,13 +83,32 @@ const pendingReleases = new Map<string, () => void>();
 const sharedCoordinators = new Map<string, AtomicLockCoordinator>();
 /** Every coordinator that currently holds an open connection, shared or not. */
 const openCoordinators = new Set<AtomicLockCoordinator>();
+/** Live extension/session instances using the shared coordinators in this process. */
+let liveSessions = 0;
 
 export class AtomicLockCoordinator {
+  /** Session disposal can race a final lease release or another SDK session. */
+  static registerSession(): () => void {
+    liveSessions++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--liveSessions !== 0) return;
+      for (const release of [...pendingReleases.values()]) release();
+      for (const coordinator of sharedCoordinators.values()) {
+        coordinator.cleanupSharedWhenIdle = true;
+        coordinator.maybeCloseSharedAfterSettle();
+      }
+    };
+  }
   private readonly pid: number;
   private readonly incarnation: string | null;
   private readonly probeIncarnation: (pid: number) => string | null;
   private cachedDb: DatabaseLike | null = null;
   private lastSweepMs = 0;
+  private readonly activeLeases = new Set<string>();
+  private cleanupSharedWhenIdle = false;
 
   constructor(private readonly dbPath: string, options: AtomicLockCoordinatorOptions = {}) {
     this.pid = options.pid ?? process.pid;
@@ -161,6 +180,7 @@ export class AtomicLockCoordinator {
     }
 
     if (!acquired) return null;
+    this.activeLeases.add(this.pendingReleaseKey(key, token));
     return {
       token,
       release: () => this.release(key, token),
@@ -221,11 +241,22 @@ export class AtomicLockCoordinator {
       try {
         this.deleteOwnedLock(key, token);
         pendingReleases.delete(pendingKey);
+        this.activeLeases.delete(pendingKey);
+        this.maybeCloseSharedAfterSettle();
         return;
       } catch {
       }
     }
+    // Keep the lease active until the retry succeeds.
     pendingReleases.set(pendingKey, () => this.release(key, token));
+  }
+
+  private maybeCloseSharedAfterSettle(): void {
+    if (!this.cleanupSharedWhenIdle || liveSessions > 0 || this.activeLeases.size > 0) return;
+    this.cleanupSharedWhenIdle = false;
+    this.discardCachedDb();
+    const key = path.resolve(this.dbPath);
+    if (sharedCoordinators.get(key) === this) sharedCoordinators.delete(key);
   }
 
   private deleteOwnedLock(key: string, token: string): void {

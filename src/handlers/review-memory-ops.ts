@@ -2,12 +2,16 @@
  * Parse and apply structured memory operations from direct background review.
  */
 
+import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
 import { completeSimple, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import type { DatabaseManager } from "../store/db.js";
-import type { MemoryCategory, MemoryConfig, MemoryResult, ThinkingLevel } from "../types.js";
+import { runAbortable } from "../effect/boundary.ts";
+import { MemoryStore } from "../store/memory-store.ts";
+import type { DatabaseManager } from "../store/db.ts";
+import type { MemoryCategory, MemoryConfig, MemoryResult, ThinkingLevel } from "../types.ts";
 
 export interface ReviewMemoryOperation {
   action: "add" | "replace" | "remove";
@@ -753,21 +757,49 @@ function withHostUpgradeHint(message: string, hostCanStream: boolean): string {
   return `${message} (this provider is registered by an extension; upgrade Pi to 0.86.0 or later so direct memory completions can use it)`;
 }
 
-export async function runDirectMemoryCompletion(
+class DirectCompletionError extends Data.TaggedError("DirectCompletionError")<{
+  readonly message: string;
+}> {}
+
+interface DirectReviewDependencies {
+  completeSimple?: typeof completeSimple;
+  /** Test seam: replaces the console.warn sink for the provider notice. */
+  onProviderNotice?: (message: string) => void;
+  /** Test seam: dedupe state for the provider notice; omit for the process default. */
+  providerNoticeState?: { logged: boolean };
+}
+
+/** Links the Effect fiber's abort signal with the caller's signal so a provider
+ * completion observes both per-model timeout interruption and caller cancellation. */
+function linkAbortSignals(
+  fiberSignal: AbortSignal,
+  external: AbortSignal | undefined,
+): { signal: AbortSignal; dispose: () => void } {
+  if (!external || external === fiberSignal) return { signal: fiberSignal, dispose: () => {} };
+  if (external.aborted) return { signal: external, dispose: () => {} };
+  if (fiberSignal.aborted) return { signal: fiberSignal, dispose: () => {} };
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  fiberSignal.addEventListener("abort", abort, { once: true });
+  external.addEventListener("abort", abort, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      fiberSignal.removeEventListener("abort", abort);
+      external.removeEventListener("abort", abort);
+    },
+  };
+}
+
+const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemoryCompletion")(function* (
   ctx: DirectReviewContext,
   store: MemoryStore,
   projectStore: MemoryStore | null,
   options: RunDirectMemoryCompletionOptions,
-  dbManager: DatabaseManager | null = null,
-  projectName?: string | null,
-  deps: {
-    completeSimple?: typeof completeSimple;
-    /** Test seam: replaces the console.warn sink for the provider notice. */
-    onProviderNotice?: (message: string) => void;
-    /** Test seam: dedupe state for the provider notice; omit for the process default. */
-    providerNoticeState?: { logged: boolean };
-  } = {},
-): Promise<DirectReviewResult> {
+  dbManager: DatabaseManager | null,
+  projectName: string | null | undefined,
+  deps: DirectReviewDependencies,
+): Effect.fn.Return<DirectReviewResult, unknown> {
   // Extension-registered providers (kiro, antigravity, ...) live in the session's
   // model runtime, not in pi-ai's global api registry, so route through the
   // registry when it can stream and keep the global call as the fallback.
@@ -800,7 +832,10 @@ export async function runDirectMemoryCompletion(
     // next iteration's listener would never fire for an already-aborted
     // signal, so continuing would burn a full timeout per remaining model.
     if (options.signal?.aborted) return aborted();
-    const auth = await resolveRequestAuth(ctx.modelRegistry, model);
+    const auth = yield* Effect.tryPromise({
+      try: () => resolveRequestAuth(ctx.modelRegistry, model),
+      catch: (error) => error,
+    });
     if (options.signal?.aborted) return aborted();
     if (!auth.ok || !hasRequestAuth(ctx.modelRegistry, model, auth)) {
       lastResult = {
@@ -814,136 +849,176 @@ export async function runDirectMemoryCompletion(
     }
     let requestAuth: DirectReviewAuth = { apiKey: auth.apiKey, headers: auth.headers, env: auth.env };
 
-    const controller = new AbortController();
     const timeoutMs = options.timeoutMs ?? REVIEW_COMPLETION_TIMEOUT_MS;
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = () => controller.abort();
-    if (options.signal) {
-      options.signal.addEventListener("abort", onExternalAbort, { once: true });
-      if (options.signal.aborted) controller.abort();
-    }
-
     const thinking = effectiveThinkingOverride(options.config);
+    const timestamp = yield* Clock.currentTimeMillis;
     const userMessage: Message = {
       role: "user",
       content: [{ type: "text", text: options.userPrompt }],
-      timestamp: Date.now(),
+      timestamp,
     };
 
     const request = { systemPrompt: options.systemPrompt, messages: [userMessage] };
 
-    const completeOnce = async () => {
-      const response = await complete(
-        model,
-        request,
-        buildDirectReviewCompletionOptions(model, requestAuth, thinking, controller.signal, sessionId),
-      );
-      // Pi reports provider failures as an error message, not a throw: HTTP
-      // errors from any provider, and setup failures (unknown or unconfigured
-      // provider) from hosts that stream through the model registry. Settling
-      // them here keeps the cause on the result; left alone they parse as
-      // `parse_error` with no error text. Auth rejections take the same route
-      // so the rotation retry below still sees them.
-      if (response.stopReason === "error") {
-        throw new Error(response.errorMessage || "provider returned an error response");
-      }
-      return response;
-    };
+    const completeOnce = (attemptAuth: DirectReviewAuth) =>
+      Effect.callback<AssistantMessage, DirectCompletionError>((resume, fiberSignal) => {
+        const linked = linkAbortSignals(fiberSignal, options.signal);
+        const fail = (error: unknown) => {
+          linked.dispose();
+          resume(Effect.fail(new DirectCompletionError({
+            message: error instanceof Error ? error.message : String(error),
+          })));
+        };
+        try {
+          Promise.resolve(complete(
+            model,
+            request,
+            buildDirectReviewCompletionOptions(model, attemptAuth, thinking, linked.signal, sessionId),
+          )).then(
+            (response) => {
+              linked.dispose();
+              // Pi reports provider failures as an error message, not a throw: HTTP
+              // errors from any provider, and setup failures (unknown or unconfigured
+              // provider) from hosts that stream through the model registry. Settling
+              // them here keeps the cause on the result; left alone they parse as
+              // `parse_error` with no error text. Auth rejections take the same route
+              // so the rotation retry below still sees them.
+              if (response.stopReason === "error") {
+                resume(Effect.fail(new DirectCompletionError({
+                  message: response.errorMessage || "provider returned an error response",
+                })));
+              } else {
+                resume(Effect.succeed(response));
+              }
+            },
+            fail,
+          );
+        } catch (error) {
+          fail(error);
+        }
+        return Effect.sync(() => linked.dispose());
+      });
 
-    try {
-      let response;
-      try {
-        response = await completeOnce();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (controller.signal.aborted || !isAuthRejection(message)) throw err;
-
-        // Thrown failures and error assistant responses share this path. API keys
-        // and OAuth headers can both rotate, so re-resolve through Pi and retry
-        // once only when the effective request auth actually changed; otherwise
-        // this is a real auth problem and the subprocess fallback should handle
-        // it (#139).
-        const rotated = await resolveRequestAuth(ctx.modelRegistry, model);
-        if (!rotated.ok || !hasRequestAuth(ctx.modelRegistry, model, rotated) || sameRequestAuth(rotated, requestAuth)) throw err;
-
-        requestAuth = { apiKey: rotated.apiKey, headers: rotated.headers, env: rotated.env };
-        response = await completeOnce();
-      }
-
-      if (options.signal?.aborted) {
-        clearTimeout(timeout);
-        return aborted();
-      }
-      if (response.stopReason === "aborted" || controller.signal.aborted) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
-        if (mi < models.length - 1) { clearTimeout(timeout); continue; }
-        return lastResult;
-      }
-
-      const { text, source } = responseChannelText(response.content);
-      // The thinking-only signature means the provider's server-side thinking
-      // default is swallowing the answer channel (#197). Recovery works, but
-      // it is best-effort; surface the misconfiguration once per process so
-      // the user can fix the provider instead of relying on the recovery.
-      if (source === "thinking" && text.trim() !== "") {
-        notifyThinkingChannelProvider(model, deps);
+    const attemptCompletion = Effect.gen(function* () {
+      const first = yield* Effect.result(completeOnce(requestAuth));
+      if (first._tag === "Success") return first.success;
+      const message = first.failure.message;
+      if (options.signal?.aborted || !isAuthRejection(message)) {
+        return yield* Effect.fail(first.failure);
       }
 
-      // Thinking-sourced text takes its own extraction (#235): candidates are
-      // validated on their `operations` array and scanned from the end, and
-      // the winner's trailing-ness sets how much to trust it. The text channel
-      // keeps the shared cascade untouched so today's parse successes do not
-      // move.
-      let operations: ReviewMemoryOperation[] | null;
-      let unparsableThinking = false;
-      if (source === "thinking") {
-        const extraction = extractThinkingOperations(text);
-        if (extraction) {
-          operations = mapOperationsArray(extraction.payload.operations) ?? [];
-          // A candidate that is not trailing is draft-grade: apply only its
-          // adds. Trusting a draft's replace/remove — or reaching back to an
-          // earlier candidate when the trailing one is empty — would execute
-          // operations the model may have rejected; a missed save is
-          // recoverable, a wrong deletion is not.
-          if (!extraction.trailing) {
-            operations = operations.filter((operation) => operation.action === "add");
-          }
-        } else {
-          operations = null;
-          unparsableThinking = true;
+      // Thrown failures and error assistant responses share this path. API keys
+      // and OAuth headers can both rotate, so re-resolve through Pi and retry
+      // once only when the effective request auth actually changed; otherwise
+      // this is a real auth problem and the subprocess fallback should handle
+      // it (#139).
+      const rotated = yield* Effect.tryPromise({
+        try: () => resolveRequestAuth(ctx.modelRegistry, model),
+        catch: (error) => error,
+      });
+      if (!rotated.ok || !hasRequestAuth(ctx.modelRegistry, model, rotated) || sameRequestAuth(rotated, requestAuth)) {
+        return yield* Effect.fail(first.failure);
+      }
+
+      requestAuth = { apiKey: rotated.apiKey, headers: rotated.headers, env: rotated.env };
+      return yield* completeOnce(requestAuth);
+    });
+
+    // One per-model timeout, shared across the initial attempt and the single
+    // auth-rotation retry; the provider observes interruption through the
+    // Effect-provided abort signal.
+    const attempt = yield* attemptCompletion.pipe(Effect.timeoutOption(timeoutMs), Effect.result);
+    if (attempt._tag === "Failure") {
+      if (options.signal?.aborted) return aborted();
+      const err = attempt.failure;
+      lastResult = {
+        ok: false,
+        appliedCount: 0,
+        fallbackReason: "provider_error",
+        error: withHostUpgradeHint(err instanceof Error ? err.message : String(err), hostCanStream),
+      };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+    if (attempt.success._tag === "None") {
+      if (options.signal?.aborted) return aborted();
+      lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+    const response = attempt.success.value;
+
+    if (options.signal?.aborted) return aborted();
+    if (response.stopReason === "aborted") {
+      lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+
+    const { text, source } = responseChannelText(response.content);
+    // The thinking-only signature means the provider's server-side thinking
+    // default is swallowing the answer channel (#197). Recovery works, but
+    // it is best-effort; surface the misconfiguration once per process so
+    // the user can fix the provider instead of relying on the recovery.
+    if (source === "thinking" && text.trim() !== "") {
+      notifyThinkingChannelProvider(model, deps);
+    }
+
+    // Thinking-sourced text takes its own extraction (#235): candidates are
+    // validated on their `operations` array and scanned from the end, and
+    // the winner's trailing-ness sets how much to trust it. The text channel
+    // keeps the shared cascade untouched so today's parse successes do not
+    // move.
+    let operations: ReviewMemoryOperation[] | null;
+    let unparsableThinking = false;
+    if (source === "thinking") {
+      const extraction = extractThinkingOperations(text);
+      if (extraction) {
+        operations = mapOperationsArray(extraction.payload.operations) ?? [];
+        // A candidate that is not trailing is draft-grade: apply only its
+        // adds. Trusting a draft's replace/remove — or reaching back to an
+        // earlier candidate when the trailing one is empty — would execute
+        // operations the model may have rejected; a missed save is
+        // recoverable, a wrong deletion is not.
+        if (!extraction.trailing) {
+          operations = operations.filter((operation) => operation.action === "add");
         }
       } else {
-        operations = parseReviewOperations(text);
+        operations = null;
+        unparsableThinking = true;
       }
+    } else {
+      operations = parseReviewOperations(text);
+    }
 
-      // A clean stop with no usable output — nothing in either channel, or
-      // thinking-sourced output that parses to nothing — settles
-      // empty_response: the subprocess would run the same model against the
-      // same server-side thinking default and fail the same way (#197). The
-      // chain still walks llmFallbackModels first, like parse_error does: a
-      // silent primary model should not end the review while a configured
-      // fallback may answer (#235). Never the subprocess on this path.
-      // Truncated responses (stopReason "length") still fall through to
-      // parse_error so the chain can retry them.
-      if ((!text.trim() || unparsableThinking) && response.stopReason === "stop") {
-        lastResult = { ok: true, appliedCount: 0, fallbackReason: "empty_response" };
-        if (mi < models.length - 1) { clearTimeout(timeout); continue; }
-        return lastResult;
-      }
-      if (operations === null) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "parse_error" };
-        if (mi < models.length - 1) { clearTimeout(timeout); continue; }
-        return lastResult;
-      }
-      if (operations.length === 0) {
-        clearTimeout(timeout);
-        return { ok: true, appliedCount: 0, fallbackReason: "empty" };
-      }
-      if (controller.signal.aborted || options.signal?.aborted) {
-        return aborted();
-      }
+    // A clean stop with no usable output — nothing in either channel, or
+    // thinking-sourced output that parses to nothing — settles
+    // empty_response: the subprocess would run the same model against the
+    // same server-side thinking default and fail the same way (#197). The
+    // chain still walks llmFallbackModels first, like parse_error does: a
+    // silent primary model should not end the review while a configured
+    // fallback may answer (#235). Never the subprocess on this path.
+    // Truncated responses (stopReason "length") still fall through to
+    // parse_error so the chain can retry them.
+    if ((!text.trim() || unparsableThinking) && response.stopReason === "stop") {
+      lastResult = { ok: true, appliedCount: 0, fallbackReason: "empty_response" };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+    if (operations === null) {
+      lastResult = { ok: false, appliedCount: 0, fallbackReason: "parse_error" };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+    if (operations.length === 0) {
+      return { ok: true, appliedCount: 0, fallbackReason: "empty" };
+    }
+    if (options.signal?.aborted) {
+      return aborted();
+    }
 
-      const applied = await applyReviewOperations(
+    const applied = yield* Effect.tryPromise({
+      try: () => applyReviewOperations(
         store,
         projectStore,
         operations,
@@ -954,43 +1029,54 @@ export async function runDirectMemoryCompletion(
           expectedTarget: options.expectedTarget,
           signal: options.signal,
         },
-      );
-      if (applied.aborted && applied.appliedCount === 0) {
-        return aborted();
-      }
-      if (applied.error) {
-        lastResult = {
-          ok: false,
-          appliedCount: 0,
-          fallbackReason: "provider_error",
-          error: applied.error,
-        };
-        if (mi < models.length - 1) { clearTimeout(timeout); continue; }
-        return lastResult;
-      }
-      clearTimeout(timeout);
-      return { ok: true, appliedCount: applied.appliedCount };
-    } catch (err) {
-      if (options.signal?.aborted) {
-        clearTimeout(timeout);
-        return aborted();
-      }
-      if (controller.signal.aborted) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
-      } else {
-        lastResult = {
-          ok: false,
-          appliedCount: 0,
-          fallbackReason: "provider_error",
-          error: withHostUpgradeHint(err instanceof Error ? err.message : String(err), hostCanStream),
-        };
-      }
-      if (mi < models.length - 1) { clearTimeout(timeout); continue; }
-      return lastResult!;
-    } finally {
-      clearTimeout(timeout);
-      options.signal?.removeEventListener("abort", onExternalAbort);
+      ),
+      catch: (error) => error,
+    }).pipe(Effect.result);
+    if (applied._tag === "Failure") {
+      if (options.signal?.aborted) return aborted();
+      lastResult = {
+        ok: false,
+        appliedCount: 0,
+        fallbackReason: "provider_error",
+        error: withHostUpgradeHint(applied.failure instanceof Error ? applied.failure.message : String(applied.failure), hostCanStream),
+      };
+      if (mi < models.length - 1) continue;
+      return lastResult;
     }
+    if (applied.success.aborted && applied.success.appliedCount === 0) {
+      return aborted();
+    }
+    if (applied.success.error) {
+      lastResult = {
+        ok: false,
+        appliedCount: 0,
+        fallbackReason: "provider_error",
+        error: applied.success.error,
+      };
+      if (mi < models.length - 1) continue;
+      return lastResult;
+    }
+    return { ok: true, appliedCount: applied.success.appliedCount };
   }
   return lastResult ?? { ok: false, appliedCount: 0, fallbackReason: "provider_error", error: "All fallback models failed" };
+});
+
+export async function runDirectMemoryCompletion(
+  ctx: DirectReviewContext,
+  store: MemoryStore,
+  projectStore: MemoryStore | null,
+  options: RunDirectMemoryCompletionOptions,
+  dbManager: DatabaseManager | null = null,
+  projectName?: string | null,
+  deps: DirectReviewDependencies = {},
+): Promise<DirectReviewResult> {
+  return runAbortable(runDirectMemoryCompletionEffect(
+    ctx,
+    store,
+    projectStore,
+    options,
+    dbManager,
+    projectName,
+    deps,
+  ));
 }

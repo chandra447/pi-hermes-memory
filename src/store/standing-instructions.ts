@@ -25,9 +25,9 @@ import * as path from "node:path";
 import {
   STANDING_MAX_CHARS,
   STANDING_MAX_ENTRIES,
-} from "../constants.js";
-import { scanContent } from "./content-scanner.js";
-import { withMarkdownMutationLock } from "./markdown-mutation-lock.js";
+} from "../constants.ts";
+import { scanContent } from "./content-scanner.ts";
+import { withMarkdownMutationLock } from "./markdown-mutation-lock.ts";
 
 export interface StandingInstructionResult {
   success: boolean;

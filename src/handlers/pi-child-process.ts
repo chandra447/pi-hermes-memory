@@ -3,11 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as Effect from "effect/Effect";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import stripAnsi from "strip-ansi";
-import type { MemoryConfig, ThinkingLevel } from "../types.js";
-import { AGENT_ROOT } from "../paths.js";
-import { MEMORY_WRITE_TOOL_NAMES } from "../constants.js";
+import type { MemoryConfig, ThinkingLevel } from "../types.ts";
+import { runAbortable } from "../effect/boundary.ts";
+import { AGENT_ROOT } from "../paths.ts";
+import { MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
 
 type ChildLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmThinkingOverride" | "childExtensionPaths">;
 
@@ -458,6 +460,125 @@ async function writePromptToTemporaryFile(prompt: string): Promise<{ dir: string
   }
 }
 
+const runChildWithPromptFile = Effect.fn("piChildProcess.runChildWithPromptFile")(function* (
+  pi: Pick<ExtensionAPI, "exec">,
+  config: ChildLlmConfig,
+  options: ExecChildPromptOptions,
+  temporary: { dir: string; filePath: string },
+) {
+  const execOptions = {
+    cwd: options.cwd,
+    timeout: options.timeoutMs + WATCHDOG_EXIT_GRACE_MS,
+  };
+  const promptReference = `@${temporary.filePath}`;
+  const cancellationPath = join(temporary.dir, "cancel");
+  let cancellationRequest: Promise<void> | undefined;
+  let activeChild: Promise<PiExecResult> | undefined;
+
+  const requestCancellation = (): Promise<void> => {
+    cancellationRequest ??= fs.writeFile(cancellationPath, "", { mode: 0o600 }).catch(() => {});
+    return cancellationRequest;
+  };
+  const onAbort = (): void => { void requestCancellation(); };
+
+  // No signal is forwarded to pi.exec: the watchdog owns child timeouts and
+  // cancellation through the cancel file, and kills the process group itself.
+  const runChild = (invocation: ChildPiInvocation): Effect.Effect<PiExecResult, unknown> =>
+    Effect.tryPromise({
+      try: () => {
+        const child = Promise.resolve(pi.exec(invocation.command, invocation.args, execOptions)) as Promise<PiExecResult>;
+        activeChild = child;
+        return child.finally(() => {
+          if (activeChild === child) activeChild = undefined;
+        });
+      },
+      catch: (error) => error,
+    });
+
+  // Interruption (runtime disposal, an enclosing scope) requests the same
+  // cancellation and waits at most the watchdog grace period for the child.
+  const cancelAndWait = Effect.gen(function* () {
+    yield* Effect.tryPromise({ try: () => requestCancellation(), catch: (error) => error }).pipe(Effect.ignore);
+    const child = activeChild;
+    if (!child) return;
+    const settled = Effect.callback<void>((resume) => {
+      void child.then(() => resume(Effect.void), () => resume(Effect.void));
+    });
+    yield* settled.pipe(Effect.timeoutOption(WATCHDOG_EXIT_GRACE_MS), Effect.asVoid);
+  });
+
+  const body = Effect.gen(function* () {
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) {
+      yield* Effect.tryPromise({ try: () => requestCancellation(), catch: (error) => error }).pipe(Effect.ignore);
+    }
+
+    const retryable = options.retryWithoutOverrides === true && hasChildLlmOverrides(config);
+    const primaryAttempt = Effect.gen(function* () {
+      const invocation = yield* Effect.try({
+        try: () => resolveWatchedChildPiInvocation(
+          resolveChildPiInvocation(buildChildPiPromptArgs(promptReference, config, process.argv.slice(2), options.model)),
+          options.timeoutMs,
+          cancellationPath,
+        ),
+        catch: (error) => error,
+      });
+      return yield* runChild(invocation);
+    });
+    const primary = yield* primaryAttempt.pipe(
+      Effect.map((result) => ({ _tag: "result" as const, result })),
+      Effect.catch((error) => Effect.succeed({ _tag: "error" as const, error })),
+    );
+    if (primary._tag === "result") {
+      if (primary.result.code === 0 || !retryable || !shouldRetryWithoutOverrides(primary.result)) {
+        return primary.result;
+      }
+    } else if (!retryable || !shouldRetryWithoutOverridesForError(primary.error)) {
+      return yield* Effect.fail(primary.error);
+    }
+
+    const retryInvocation = yield* Effect.try({
+      try: () => resolveWatchedChildPiInvocation(
+        resolveChildPiInvocation(basePromptArgs(promptReference, config, options.model)),
+        options.timeoutMs,
+        cancellationPath,
+      ),
+      catch: (error) => error,
+    });
+    return yield* runChild(retryInvocation);
+  });
+
+  return yield* body.pipe(
+    Effect.ensuring(Effect.sync(() => { options.signal?.removeEventListener("abort", onAbort); })),
+    Effect.onInterrupt(() => cancelAndWait),
+  );
+});
+
+const execChildPromptEffect = Effect.fn("piChildProcess.execChildPrompt")(function* (
+  pi: Pick<ExtensionAPI, "exec">,
+  prompt: string,
+  config: ChildLlmConfig,
+  options: ExecChildPromptOptions,
+  dependencies: ExecChildPromptDependencies,
+) {
+  return yield* Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () => writePromptToTemporaryFile(prompt),
+      catch: (error) => error,
+    }),
+    (temporary) => runChildWithPromptFile(pi, config, options, temporary),
+    (temporary) => Effect.tryPromise({
+      try: () => dependencies.removeTemporaryDirectory(temporary.dir),
+      catch: (error) => error,
+    }).pipe(
+      Effect.catch(() => Effect.tryPromise({
+        try: () => fs.unlink(temporary.filePath),
+        catch: (error) => error,
+      }).pipe(Effect.ignore)),
+    ),
+  );
+});
+
 export async function execChildPrompt(
   pi: Pick<ExtensionAPI, "exec">,
   prompt: string,
@@ -465,61 +586,5 @@ export async function execChildPrompt(
   options: ExecChildPromptOptions,
   dependencies: ExecChildPromptDependencies = DEFAULT_EXEC_CHILD_PROMPT_DEPENDENCIES,
 ): Promise<PiExecResult> {
-  const execOptions = {
-    cwd: options.cwd,
-    timeout: options.timeoutMs + WATCHDOG_EXIT_GRACE_MS,
-  };
-  const temporaryPrompt = await writePromptToTemporaryFile(prompt);
-  const promptReference = `@${temporaryPrompt.filePath}`;
-  const cancellationPath = join(temporaryPrompt.dir, "cancel");
-  let cancellationRequest: Promise<void> | undefined;
-  const requestCancellation = () => {
-    cancellationRequest ??= fs.writeFile(cancellationPath, "", { mode: 0o600 }).catch(() => {});
-  };
-  options.signal?.addEventListener("abort", requestCancellation, { once: true });
-  if (options.signal?.aborted) {
-    requestCancellation();
-    await cancellationRequest;
-  }
-
-  try {
-    try {
-      const invocation = resolveWatchedChildPiInvocation(
-        resolveChildPiInvocation(buildChildPiPromptArgs(promptReference, config, process.argv.slice(2), options.model)),
-        options.timeoutMs,
-        cancellationPath,
-      );
-      const result = await pi.exec(invocation.command, invocation.args, execOptions) as PiExecResult;
-      if (
-        result.code === 0 ||
-        !options.retryWithoutOverrides ||
-        !hasChildLlmOverrides(config) ||
-        !shouldRetryWithoutOverrides(result)
-      ) {
-        return result;
-      }
-    } catch (error) {
-      if (
-        !options.retryWithoutOverrides ||
-        !hasChildLlmOverrides(config) ||
-        !shouldRetryWithoutOverridesForError(error)
-      ) {
-        throw error;
-      }
-    }
-
-    const retryInvocation = resolveWatchedChildPiInvocation(
-      resolveChildPiInvocation(basePromptArgs(promptReference, config, options.model)),
-      options.timeoutMs,
-      cancellationPath,
-    );
-    return await pi.exec(retryInvocation.command, retryInvocation.args, execOptions) as PiExecResult;
-  } finally {
-    options.signal?.removeEventListener("abort", requestCancellation);
-    try {
-      await dependencies.removeTemporaryDirectory(temporaryPrompt.dir);
-    } catch {
-      try { await fs.unlink(temporaryPrompt.filePath); } catch {}
-    }
-  }
+  return runAbortable(execChildPromptEffect(pi, prompt, config, options, dependencies));
 }

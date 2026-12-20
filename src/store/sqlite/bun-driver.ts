@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { assertNotPromise } from './assert-not-promise.js';
+import { assertNotPromise } from './assert-not-promise.ts';
 import type {
   SqliteBackupProgress,
   SqliteDatabase,
@@ -11,7 +11,7 @@ import type {
   SqliteOpenOptions,
   SqliteRunResult,
   SqliteStatement,
-} from './types.js';
+} from './types.ts';
 
 interface BunStatement {
   run(...params: any[]): SqliteRunResult;

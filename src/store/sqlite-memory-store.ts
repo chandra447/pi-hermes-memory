@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { DatabaseManager } from './db.js';
+import { DatabaseManager } from './db.ts';
 import {
   buildFallbackFts5Query,
   buildNaturalLanguageFallbackQuery,
@@ -8,10 +8,10 @@ import {
   isFts5QueryError,
   normalizeFts5Query,
   normalizeNaturalLanguageFts5Query,
-} from './fts-query.js';
-import { normalizeMemoryLookupText } from './memory-lookup.js';
-import { MDSYNC_METADATA_KEY_PREFIX } from '../constants.js';
-import type { MemoryCategory } from '../types.js';
+} from './fts-query.ts';
+import { normalizeMemoryLookupText } from './memory-lookup.ts';
+import { MDSYNC_METADATA_KEY_PREFIX } from '../constants.ts';
+import type { MemoryCategory } from '../types.ts';
 
 export { isFts5QueryError };
 
