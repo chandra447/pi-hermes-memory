@@ -193,7 +193,7 @@ Lazy initialization SHALL be active only when `lazyInitialization` is `true` and
 - **THEN** session start succeeds, `resources_discover` returns the global and project skill paths, the standing-instructions block appears in prompts before and after a memory search rejects with the database error
 
 ### Requirement: Shared first-use initialization
-The first memory-dependent tool or command in lazy mode SHALL initialize memory once, load global and project stores, and join scheduled history backfill before running; concurrent callers SHALL share initialization, failures SHALL be retried, and a failed project bind SHALL be cleared for retry or project switching.
+The first memory-dependent tool or command in lazy mode SHALL initialize memory once, load global and project stores, and schedule history backfill without waiting for it; concurrent callers SHALL share initialization, failures SHALL be retried, and a failed project bind SHALL be cleared for retry or project switching.
 
 #### Scenario: Concurrent search and write share one load
 - **WHEN** two `memory_search` calls and one project-targeted `memory_add` call run concurrently as the first operations in a lazy session
@@ -260,15 +260,19 @@ In lazy mode background review, correction detection, and session flush SHALL ke
 - **THEN** initialization is attempted again and the earlier correction is saved on that later turn
 
 ### Requirement: Lazy session-history and shutdown behavior
-In lazy mode live session indexing SHALL be skipped until memory initialization is ready and JSONL SHALL remain the history source. The first legacy `session_search` SHALL backfill scheduled history before returning, anchor search SHALL read JSONL without the database, and shutdown SHALL index an activated session and close storage after bounded waits while leaving an unused session database-free.
+In lazy mode live session indexing SHALL be skipped until memory initialization is ready and JSONL SHALL remain the history source. The first legacy `session_search` SHALL search committed history without waiting for backfill, anchor search SHALL read JSONL without the database, and shutdown SHALL index an activated session and close storage after bounded waits while leaving an unused session database-free.
 
 #### Scenario: First SQLite search backfills history
 - **WHEN** JSONL session history exists and a lazy session runs its first legacy `session_search`
-- **THEN** the history is indexed before the search returns and the result includes matching historical messages
+- **THEN** the search can return before indexing finishes with an incomplete coverage notice
 
 #### Scenario: Large scheduled batch completes before search
+- **WHEN** all forty scheduled sessions finish indexing before the first lazy query reads committed rows
+- **THEN** the query can find matches across all forty sessions without an incomplete coverage notice
+
+#### Scenario: Large scheduled batch continues after search
 - **WHEN** forty multi-message history files exist and a lazy session runs its first legacy `session_search`
-- **THEN** all forty sessions and their one thousand messages are indexed before the search returns
+- **THEN** a blocked backfill does not hold the search open and all forty sessions and their one thousand messages become searchable after completion
 
 #### Scenario: Anchor search does not touch the database
 - **WHEN** `sessionSearch.variant` is `anchors` and a lazy session runs `session_search` with a Markdown request
@@ -455,3 +459,40 @@ The benchmark SHALL print one JSON object to stdout and exit 0 only when all cor
 #### Scenario: Passing run exits zero
 - **WHEN** every correctness check and configured budget passes
 - **THEN** the benchmark exits 0 and prints one JSON object with ok true and no failures
+
+### Requirement: Hosts without a separate terminal UI package
+The extension SHALL load and register its tools, commands, and events on hosts that provide only the extension API and no separate terminal UI package, and its package metadata SHALL declare no runtime or peer dependency on one. Tool result views SHALL render as plain text rows for any viewport width.
+
+#### Scenario: Extension package has no runtime terminal UI dependency
+- **WHEN** the package manifest is inspected
+- **THEN** it declares no runtime or peer dependency on a separate terminal UI package
+
+#### Scenario: Expanded results render as padded rows
+- **WHEN** an expanded tool result contains wide characters and ANSI styling at a narrow width
+- **THEN** every rendered row is padded to the viewport width and wide characters are never split
+
+#### Scenario: Expanded styling keeps the card background
+- **WHEN** an expanded tool result resets ANSI styling between lines
+- **THEN** the tool-card background stays active across every rendered row
+
+### Requirement: Transient maintenance progress
+Only active local work SHALL occupy the maintenance footer slot. Completion, failure, deferral, cancellation and pause SHALL clear that work immediately without erasing concurrent local progress. Diagnostics SHALL remain available through /memory-maintenance. Hosts without a status line SHALL receive at most one progress notice per run.
+
+#### Scenario: Concurrent resume without sticky diagnostics
+- **WHEN** another process owns a sweep and local indexing finishes
+- **THEN** neither remote contention nor a completion message remains in the footer
+
+#### Scenario: Local failure while indexing
+- **WHEN** consolidation fails while a local import is still active
+- **THEN** only indexing remains in the footer and the command shows the consolidation failure
+
+### Requirement: Maintenance command lifecycle
+The extension SHALL register memory-maintenance once per extension and clear local progress displays and subscriptions on shutdown or replacement. Missing UI support SHALL NOT prevent background work.
+
+#### Scenario: Reload while active
+- **WHEN** the session is replaced during discovery
+- **THEN** the old session cannot update the new status line
+
+#### Scenario: Headless operation
+- **WHEN** no status line is available
+- **THEN** work continues without UI errors and command output remains available through the notification fallback
