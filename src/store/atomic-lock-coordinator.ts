@@ -72,6 +72,27 @@ function selfIncarnation(): string | null {
   }
   return currentProcessIncarnation;
 }
+
+// A live process keeps its start time, so contended polls can reuse a recent
+// probe instead of spawning ps/powershell inside every lock transaction. A PID
+// reused within the window is still reclaimed once the cached value expires.
+export const INCARNATION_PROBE_CACHE_MS = 5_000;
+export function cacheIncarnationProbe(
+  probe: (pid: number) => string | null,
+  now: () => number = Date.now,
+): (pid: number) => string | null {
+  const cache = new Map<number, { value: string | null; at: number }>();
+  return (pid) => {
+    const time = now();
+    const hit = cache.get(pid);
+    if (hit && time - hit.at < INCARNATION_PROBE_CACHE_MS) return hit.value;
+    const value = probe(pid);
+    if (cache.size >= 256) cache.clear();
+    cache.set(pid, { value, at: time });
+    return value;
+  };
+}
+const probeOtherIncarnation = cacheIncarnationProbe(probeProcessIncarnation);
 const RELEASE_ATTEMPTS = 3;
 // Opportunistic dead-row GC: a row must be older than the grace period before
 // a dead pid makes it collectable (guards against a pid we cannot observe, and
@@ -113,17 +134,40 @@ export class AtomicLockCoordinator {
   constructor(private readonly dbPath: string, options: AtomicLockCoordinatorOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.probeIncarnation = options.probeIncarnation
-      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeProcessIncarnation(pid));
+      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeOtherIncarnation(pid));
     this.incarnation = options.incarnation
       ?? this.probeIncarnation(this.pid)
       ?? null;
   }
 
+  // Concurrent first opens can collide while switching the lock database to WAL.
+  // SQLite may return BUSY immediately on this upgrade despite busy_timeout.
+  // Let the caller's existing cancellable acquisition loop handle contention.
+  private openForElection(): DatabaseLike | null {
+    try {
+      return this.open();
+    } catch (error) {
+      if (error instanceof Error && 'code' in error &&
+          (error.code === 'SQLITE_BUSY' || error.code === 'SQLITE_LOCKED')) return null;
+      throw error;
+    }
+  }
+
+  /** Read-only scheduling hint. Only tryAcquire can grant ownership or reclaim a lease. */
+  hasFreshOwner(key: string, staleMs: number): boolean {
+    const db = this.openForElection();
+    if (!db) return false;
+    const row = db.prepare('SELECT pid, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { pid: number; acquired_at: number } | undefined;
+    return !!row && (staleMs <= 0 || Date.now() - row.acquired_at < staleMs) && processIsAlive(row.pid);
+  }
+
   tryAcquire(key: string, options: AtomicLockOptions): AtomicLockLease | null {
     this.retryPendingReleases(key);
+    const db = this.openForElection();
+    if (!db) return null;
     const token = randomUUID();
     const now = Date.now();
-    const db = this.open();
     this.sweepDeadLocks(db, now);
     let acquired = false;
 
@@ -198,10 +242,13 @@ export class AtomicLockCoordinator {
    * synchronous work between this call and the actual write is not atomic
    * with it.
    */
-  isCurrentOwner(key: string, token: string): boolean {
+  isCurrentOwner(key: string, token: string, staleMs?: number): boolean {
     const db = this.open();
-    const row = db.prepare('SELECT token FROM locks WHERE lock_key = ?').get(key) as { token: string } | undefined;
-    return row?.token === token;
+    const row = db.prepare('SELECT token, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { token: string; acquired_at: number } | undefined;
+    if (row?.token !== token) return false;
+    if (staleMs !== undefined && Date.now() - row.acquired_at >= staleMs) return false;
+    return true;
   }
 
   /**

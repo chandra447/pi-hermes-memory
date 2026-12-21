@@ -13,7 +13,7 @@ import { MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
 
 type ChildLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmThinkingOverride" | "childExtensionPaths">;
 
-interface PiExecResult {
+export interface PiExecResult {
   code: number;
   stdout?: string;
   stderr?: string;
@@ -49,6 +49,8 @@ interface ExecChildPromptOptions {
   model?: ChildPiModel;
   timeoutMs: number;
   retryWithoutOverrides?: boolean;
+  /** Run a tool-free, extension-free child (no -e flags, --no-tools). */
+  isolated?: boolean;
 }
 
 interface ExecChildPromptDependencies {
@@ -319,6 +321,32 @@ export function buildChildPiPromptArgs(
   return args;
 }
 
+/**
+ * Args for an isolated, tool-free proposal child. No extension paths are
+ * loaded — not Hermes, not configured paths, not provider-auth adapters — and
+ * every tool, skill, prompt template, context file and project-trust source is
+ * disabled. The only extension mechanism that could load is explicit `-e`, and
+ * this builder never emits one.
+ */
+export function buildIsolatedChildPiPromptArgs(prompt: string, config: ChildLlmConfig): string[] {
+  const args = ["-p", "--no-session"];
+  const model = normalizedModelOverride(config);
+  const thinking = effectiveThinkingOverride(config);
+  if (model) args.push("--model", model);
+  if (thinking) args.push("--thinking", thinking);
+  args.push(
+    "--no-extensions",
+    "--no-tools",
+    "--exclude-tools", "mcp__*",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+    "--no-approve",
+  );
+  args.push(prompt);
+  return args;
+}
+
 function basePromptArgs(prompt: string, config: ChildLlmConfig, activeModel?: ChildPiModel): string[] {
   // Always use --no-extensions + own path so the retry also avoids loading
   // all settings.json packages — matching the primary code path.
@@ -467,7 +495,9 @@ const runChildWithPromptFile = Effect.fn("piChildProcess.runChildWithPromptFile"
   temporary: { dir: string; filePath: string },
 ) {
   const execOptions = {
-    cwd: options.cwd,
+    // An isolated proposal child runs inside its private prompt directory so
+    // project-local discovery has nothing to see even if a flag is ignored.
+    cwd: options.isolated ? temporary.dir : options.cwd,
     timeout: options.timeoutMs + WATCHDOG_EXIT_GRACE_MS,
   };
   const promptReference = `@${temporary.filePath}`;
@@ -513,11 +543,17 @@ const runChildWithPromptFile = Effect.fn("piChildProcess.runChildWithPromptFile"
       yield* Effect.tryPromise({ try: () => requestCancellation(), catch: (error) => error }).pipe(Effect.ignore);
     }
 
-    const retryable = options.retryWithoutOverrides === true && hasChildLlmOverrides(config);
+    const retryable = !options.isolated
+      && options.retryWithoutOverrides === true
+      && hasChildLlmOverrides(config);
     const primaryAttempt = Effect.gen(function* () {
       const invocation = yield* Effect.try({
         try: () => resolveWatchedChildPiInvocation(
-          resolveChildPiInvocation(buildChildPiPromptArgs(promptReference, config, process.argv.slice(2), options.model)),
+          resolveChildPiInvocation(
+            options.isolated
+              ? buildIsolatedChildPiPromptArgs(promptReference, config)
+              : buildChildPiPromptArgs(promptReference, config, process.argv.slice(2), options.model),
+          ),
           options.timeoutMs,
           cancellationPath,
         ),
@@ -587,4 +623,14 @@ export async function execChildPrompt(
   dependencies: ExecChildPromptDependencies = DEFAULT_EXEC_CHILD_PROMPT_DEPENDENCIES,
 ): Promise<PiExecResult> {
   return runAbortable(execChildPromptEffect(pi, prompt, config, options, dependencies));
+}
+
+export async function execIsolatedChildPrompt(
+  pi: Pick<ExtensionAPI, "exec">,
+  prompt: string,
+  config: ChildLlmConfig,
+  options: { signal?: AbortSignal; timeoutMs: number },
+  dependencies: ExecChildPromptDependencies = DEFAULT_EXEC_CHILD_PROMPT_DEPENDENCIES,
+): Promise<PiExecResult> {
+  return runAbortable(execChildPromptEffect(pi, prompt, config, { ...options, isolated: true }, dependencies));
 }

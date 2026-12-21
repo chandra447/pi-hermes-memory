@@ -9,6 +9,8 @@ import { rmTestDir } from "./helpers/cleanup.js";
 // Bind the entry point to a disposable agent root, never the user's memory.
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-lazy-startup-"));
 const previousRoot = process.env.PI_CODING_AGENT_DIR;
+const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+process.env.PI_CODING_AGENT_SESSION_DIR = path.join(root, "sessions");
 process.env.PI_CODING_AGENT_DIR = root;
 const { default: registerExtension } = await import("../src/index.js");
 const { MemoryStore } = await import("../src/store/memory-store.js");
@@ -86,6 +88,8 @@ afterEach(async () => {
 after(async () => {
   if (previousRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousRoot;
+  if (previousSessions === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+  else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
   await rmTestDir(root);
 });
 
@@ -150,14 +154,41 @@ describe("lazy startup lifecycle", () => {
     assert.equal(existsSync(path.join(globalDir, "sessions.db")), true);
   });
 
-  it("backfills JSONL history before the first SQLite session search returns", async () => {
+  it("searches committed history while paused and removes the notice after resume", { timeout: 10000 }, async () => {
     const file = await writeSession();
     ctx.sessionManager.getSessionFile = () => file;
     register();
     await emit("session_start");
+    const maintenance = commands["memory-maintenance"];
+    await maintenance.handler("status", ctx);
+    await maintenance.handler("pause", ctx);
+    await maintenance.handler("pause", ctx);
     assert.equal(existsSync(path.join(globalDir, "sessions.db")), false);
+    const partial = await tools.session_search.execute("id", { query: "historical" }, undefined, undefined, ctx);
+    assert.equal(partial.details.partialCoverage, true);
+    assert.match(partial.content[0].text, /History incomplete/);
+    const completed = Promise.withResolvers<void>();
+    ctx.ui.notify = (text: string) => {
+      if (text.includes("Session backfill complete")) completed.resolve();
+    };
+    await maintenance.handler("resume", ctx);
+    await maintenance.handler("resume", ctx);
+    await completed.promise;
+    const result = await tools.session_search.execute("id", { query: "historical" }, undefined, undefined, ctx);
+    assert.equal(result.details.partialCoverage, undefined);
+    assert.equal(result.details.count, 1);
+    assert.match(result.content[0].text, /historical deployment decision/);
+  });
+
+  it("allows an explicit import while automatic history is paused", async () => {
+    await writeSession();
+    register();
+    await emit("session_start");
+    await commands["memory-maintenance"].handler("pause", ctx);
+    await commands["memory-index-sessions"].handler("", ctx);
     const result = await tools.session_search.execute("id", { query: "historical" }, undefined, undefined, ctx);
     assert.equal(result.details.count, 1);
+    assert.equal(result.details.partialCoverage, undefined);
     assert.match(result.content[0].text, /historical deployment decision/);
   });
 
@@ -256,7 +287,7 @@ describe("lazy startup lifecycle", () => {
     assert.equal(close.mock.callCount(), 1);
   });
 
-  it("waits for the full scheduled batch across forty multi-message history files", async (t) => {
+  it("imports forty multi-message files after returning the first lazy search", { timeout: 15000 }, async (t) => {
     const dir = path.join(root, "sessions", "workspace");
     await fs.mkdir(dir, { recursive: true });
     const timestamp = new Date().toISOString();
@@ -274,7 +305,13 @@ describe("lazy startup lifecycle", () => {
     const getDb = t.mock.method(DatabaseManager.prototype, "getDb");
     register();
     await emit("session_start");
-    await tools.session_search.execute("id", { query: "historical" }, undefined, undefined, ctx);
+    const completed = Promise.withResolvers<void>();
+    ctx.ui.notify = (text: string) => {
+      if (text.includes("Session backfill complete")) completed.resolve();
+    };
+    const first = await tools.session_search.execute("id", { query: "historical" }, undefined, undefined, ctx);
+    assert.equal(first.details.partialCoverage, true);
+    await completed.promise;
     const stats = getDb.mock.calls[0].this.getStats();
     assert.equal(stats.sessions, 40);
     assert.equal(stats.messages, 1000);

@@ -18,6 +18,7 @@ interface SearchResult {
   output?: string;
   outputChars?: number;
   outputTruncated?: boolean;
+  partialCoverage?: true;
   snippetChars?: number;
   truncatedCount?: number;
   ranges?: SessionAnchorRange[];
@@ -25,6 +26,7 @@ interface SearchResult {
 
 interface SessionSearchToolOptions {
   sessionsDir?: string;
+  isHistoryIncomplete?: () => boolean;
 }
 
 const DEFAULT_SESSIONS_DIR = path.join(AGENT_ROOT, 'sessions');
@@ -60,7 +62,7 @@ export function registerSessionSearchTool(
     return;
   }
 
-  registerLegacySessionSearchTool(pi, dbManager);
+  registerLegacySessionSearchTool(pi, dbManager, options);
 }
 
 function registerAnchorSessionSearchTool(pi: ExtensionAPI, sessionsDir: string, userMessageCustomTypes: readonly string[]): void {
@@ -143,7 +145,7 @@ function compactReason(reason: string | undefined): string {
   return oneLine.length <= 180 ? oneLine : `${oneLine.slice(0, 177)}...`;
 }
 
-function registerLegacySessionSearchTool(pi: ExtensionAPI, dbManager: DatabaseManager): void {
+function registerLegacySessionSearchTool(pi: ExtensionAPI, dbManager: DatabaseManager, options: SessionSearchToolOptions): void {
   pi.registerTool({
     name: 'session_search',
     label: 'Session Search',
@@ -192,16 +194,19 @@ Returns bounded conversation snippets with session dates and project context. La
         return { content: [{ type: 'text' as const, text: result.message! }], details: result };
       }
 
+      const partial = options.isHistoryIncomplete?.();
+      const notice = partial ? 'History incomplete. Search again after indexing finishes.\n\n' : '';
       const totalMessages = getIndexedMessageCount(dbManager);
       if (totalMessages === 0) {
         const result: SearchResult = { success: false, message: 'No sessions indexed yet. Run /memory-index-sessions to import past sessions.' };
-        return { content: [{ type: 'text' as const, text: result.message! }], details: result };
+        if (partial) result.partialCoverage = true;
+        return { content: [{ type: 'text' as const, text: notice + result.message }], details: result };
       }
 
       const results = searchSessions(dbManager, query, { project, role, limit });
 
       if (results.length === 0) {
-        const output = capLegacyOutput('No results found. Try a different search term or broader query.');
+        const output = capLegacyOutput(notice + 'No results found. Try a different search term or broader query.');
         const result: SearchResult = {
           success: true,
           count: 0,
@@ -209,6 +214,7 @@ Returns bounded conversation snippets with session dates and project context. La
           outputChars: output.text.length,
           outputTruncated: output.truncated,
         };
+        if (partial) result.partialCoverage = true;
         return { content: [{ type: 'text' as const, text: output.text }], details: result };
       }
 
@@ -231,7 +237,7 @@ Returns bounded conversation snippets with session dates and project context. La
         ].join('\n'));
       }
 
-      const output = capLegacyOutput(blocks.join('\n\n').trim());
+      const output = capLegacyOutput(notice + blocks.join('\n\n').trim());
       const finalResult: SearchResult = {
         success: true,
         count: results.length,
@@ -240,6 +246,7 @@ Returns bounded conversation snippets with session dates and project context. La
         outputChars: output.text.length,
         outputTruncated: output.truncated,
       };
+      if (partial) finalResult.partialCoverage = true;
       return { content: [{ type: 'text' as const, text: output.text }], details: finalResult };
     },
   });

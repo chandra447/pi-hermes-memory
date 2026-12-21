@@ -24,7 +24,8 @@ pi install npm:pi-hermes-memory
 Then, inside Pi:
 
 ```text
-/memory-index-sessions   # make past conversations searchable (one-time)
+/memory-maintenance      # check background indexing and consolidation
+/memory-index-sessions   # explicitly import past conversations
 /learn-memory-tool       # a short tour of the memory tools
 ```
 

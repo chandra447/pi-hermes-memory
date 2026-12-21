@@ -82,11 +82,11 @@ export function memoryResultView(result: unknown): SharedOutputView {
 export function searchResultView(result: unknown): SharedOutputView {
   const base = normalizeSharedOutputView(result);
   const data = resultData(result);
-  if (!data || data.success === false) return base;
-  if (typeof data.count === "number") {
-    return { ...base, summary: data.count === 1 ? "Found 1 result" : `Found ${data.count} results` };
-  }
-  return base;
+  if (!data) return base;
+  const summary = data.success !== false && typeof data.count === "number"
+    ? (data.count === 1 ? "Found 1 result" : `Found ${data.count} results`)
+    : base.summary;
+  return { ...base, summary: data.partialCoverage === true ? `History incomplete · ${summary}` : summary };
 }
 
 export function skillResultView(result: unknown): SharedOutputView {

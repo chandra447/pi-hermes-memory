@@ -13,6 +13,12 @@ import {
 import { readSessionRecords } from './session-stream.ts';
 import { runWithBusyRetry } from './session-index-retry.ts';
 import {
+  discoverSessionHistory,
+  type SessionDiscoveryCandidate,
+  type SessionDiscoveryOptions,
+  type SessionDiscoveryResult,
+} from './session-discovery.ts';
+import {
   checkpointIsValid,
   deleteFailureRecord,
   fingerprintFile,
@@ -78,6 +84,7 @@ export interface IncrementalIndexOptions {
   retentionCutoffMs?: number;
   excludeDirs?: string[];
   signal?: AbortSignal;
+  fence?: () => void;
 }
 
 export type IncrementalIndexAsyncOptions = IncrementalIndexOptions;
@@ -85,6 +92,26 @@ export type IncrementalIndexAsyncOptions = IncrementalIndexOptions;
 export interface SessionIndexAsyncOptions {
   signal?: AbortSignal;
   force?: boolean;
+  fence?: () => void;
+}
+
+/**
+ * Thrown when a session-history owner lost its lease or generation before a
+ * publication transaction committed. Callers treat it as a silent stop, never
+ * as a parse error or a finished pass.
+ */
+export class SessionPublicationFenceError extends Error {
+  readonly code = 'SESSION_HISTORY_OWNERSHIP_LOST';
+
+  constructor(message = 'Session history ownership was lost before publication') {
+    super(message);
+    this.name = 'SessionPublicationFenceError';
+  }
+}
+
+export function isSessionPublicationFenceError(error: unknown): error is SessionPublicationFenceError {
+  return error instanceof SessionPublicationFenceError
+    || (typeof error === 'object' && error !== null && 'code' in error && error.code === 'SESSION_HISTORY_OWNERSHIP_LOST');
 }
 
 function isWithinRetention(mtimeMs: number, retentionCutoffMs: number | undefined): boolean {
@@ -134,7 +161,7 @@ export async function indexSessionFromFileAsync(
       const outcome = await runScanAsync(
         dbManager,
         filePath,
-        { force: options.force ?? false, recordFailure: false, signal: options.signal },
+        { force: options.force ?? false, recordFailure: false, signal: options.signal, fence: options.fence },
         attempt,
       );
       return outcome.result;
@@ -262,7 +289,7 @@ export async function indexLiveSessionAsync(
         const outcome = await runScanAsync(
           dbManager,
           sessionFile,
-          { force: options.force ?? false, recordFailure: false, signal: options.signal },
+          { force: options.force ?? false, recordFailure: false, signal: options.signal, fence: options.fence },
           attempt,
         );
         if (outcome.result) return outcome.result;
@@ -363,6 +390,7 @@ interface ScanOptions {
   force: boolean;
   recordFailure: boolean;
   signal?: AbortSignal;
+  fence?: () => void;
 }
 
 let stageTableCounter = 0;
@@ -466,6 +494,7 @@ function publishStagedSession(
   lastOffset: number,
   beforeFingerprint: string,
   attempt: ScanAttempt,
+  fence?: () => void,
 ): void {
   const header = attempt.header!;
   const after = mutationDetected(filePath, stat, beforeFingerprint);
@@ -478,6 +507,7 @@ function publishStagedSession(
     const db = dbManager.getDb();
     ensureStageTable(db, attempt);
     const work = () => {
+      fence?.();
       let added = 0;
       let updated = 0;
       let removed = 0;
@@ -580,10 +610,16 @@ function publishStagedSession(
   attempt.finalStatus = 'published';
 }
 
-function discardMutatedSession(dbManager: DatabaseManager, filePath: string, sessionId: string): void {
+function discardMutatedSession(
+  dbManager: DatabaseManager,
+  filePath: string,
+  sessionId: string,
+  fence?: () => void,
+): void {
   withWriteTimeout(dbManager, () => {
     const db = dbManager.getDb();
     const work = () => {
+      fence?.();
       db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
       db.prepare('UPDATE sessions SET message_count = 0 WHERE id = ?').run(sessionId);
       db.prepare('DELETE FROM extension_metadata WHERE key = ?').run(`${SESSION_CHECKPOINT_PREFIX}${filePath}`);
@@ -615,6 +651,7 @@ function* scanFileSteps(
   attempt: ScanAttempt,
 ): Generator<(() => void) | undefined, ScanOutcome> {
   throwIfAborted(options.signal);
+  options.fence?.();
   const stat = statSessionFile(filePath);
   const stored = options.force ? undefined : readCheckpoint(dbManager, filePath);
   const checkpoint = checkpointIsValid(dbManager, filePath, stored, stat) ? stored : undefined;
@@ -720,6 +757,7 @@ function* scanFileSteps(
     if (options.recordFailure) {
       yield () => {
         withWriteTimeout(dbManager, () => {
+          options.fence?.();
           writeFailureRecord(dbManager, filePath, { size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) });
         });
       };
@@ -728,11 +766,11 @@ function* scanFileSteps(
   }
 
   attempt.finalStatus = undefined;
-  yield () => publishStagedSession(dbManager, filePath, stat, lastOffset, beforeFingerprint, attempt);
+  yield () => publishStagedSession(dbManager, filePath, stat, lastOffset, beforeFingerprint, attempt, options.fence);
   if (attempt.finalStatus === 'mutated') {
     const sessionId = attempt.header.id;
     yield () => {
-      discardMutatedSession(dbManager, filePath, sessionId);
+      discardMutatedSession(dbManager, filePath, sessionId, options.fence);
       attempt.committed = true;
     };
     return { result: null, noSession: false };
@@ -764,7 +802,7 @@ function runScanSync(
   }
 }
 
-async function yieldToEventLoop(): Promise<void> {
+export async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => { setImmediate(resolve); });
 }
 
@@ -885,6 +923,213 @@ function importSessionFile(dbManager: DatabaseManager, file: string, result: Bul
   recordOutcome(result, outcome, file);
 }
 
+export type SessionCandidateImportStatus =
+  | 'indexed'
+  | 'skipped'
+  | 'error'
+  | 'non-session'
+  | 'expired'
+  | 'ignored-failure';
+
+export interface SessionCandidateImportEvent {
+  candidate: SessionDiscoveryCandidate;
+  status: SessionCandidateImportStatus;
+  /** True when the candidate reached the file scanner. */
+  processed: boolean;
+  messagesIndexed: number;
+  error?: string;
+}
+
+export interface SessionCandidateBatchOptions {
+  force?: boolean;
+  retentionCutoffMs?: number;
+  signal?: AbortSignal;
+  fence?: () => void;
+  onEvent?: (event: SessionCandidateImportEvent) => void;
+}
+
+async function scanCandidateWithRecovery(
+  dbManager: DatabaseManager,
+  filePath: string,
+  classification: 'session' | 'damaged',
+  options: SessionCandidateBatchOptions,
+): Promise<ScanOutcome> {
+  let recovered = false;
+  for (;;) {
+    const attempt = createAttempt();
+    try {
+      return await runScanAsync(
+        dbManager,
+        filePath,
+        {
+          force: options.force ?? false,
+          recordFailure: classification === 'damaged',
+          signal: options.signal,
+          fence: options.fence,
+        },
+        attempt,
+      );
+    } catch (error) {
+      if (!recovered && DatabaseManager.isCorruptionError(error)) {
+        recovered = true;
+        dbManager.recoverFromCorruption(error);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/**
+ * Recheck and import one discovered candidate batch under the per-database
+ * queue. Events are emitted per candidate so callers keep committed counts
+ * when a later file is interrupted.
+ */
+export async function indexSessionCandidatesAsync(
+  dbManager: DatabaseManager,
+  candidates: readonly SessionDiscoveryCandidate[],
+  options: SessionCandidateBatchOptions = {},
+): Promise<void> {
+  return serializePerDatabase(dbManager, options.signal, async () => {
+    const emit = (event: SessionCandidateImportEvent): void => options.onEvent?.(event);
+    for (const candidate of candidates) {
+      throwIfAborted(options.signal);
+      options.fence?.();
+
+      let classification: 'session' | 'non-session' | 'damaged';
+      let metadata: SessionFileMetadata;
+      try {
+        metadata = getSessionFileMetadata(candidate.path);
+        if (options.retentionCutoffMs && !isWithinRetention(metadata.mtimeMs, options.retentionCutoffMs)) {
+          emit({ candidate, status: 'expired', processed: false, messagesIndexed: 0 });
+          continue;
+        }
+        if (!options.force && storedSessionFileMatches(dbManager, metadata)) {
+          emit({ candidate, status: 'skipped', processed: false, messagesIndexed: 0 });
+          continue;
+        }
+        classification = classifySessionFile(candidate.path);
+        if (classification === 'non-session') {
+          emit({ candidate, status: 'non-session', processed: false, messagesIndexed: 0 });
+          continue;
+        }
+        if (!options.force && classification === 'damaged') {
+          const failure = readFailureRecord(dbManager, candidate.path);
+          if (matchesFailureRecord(failure, metadata)) {
+            emit({ candidate, status: 'ignored-failure', processed: false, messagesIndexed: 0 });
+            continue;
+          }
+        }
+      } catch (error) {
+        if (isSessionPublicationFenceError(error)) throw error;
+        emit({
+          candidate,
+          status: 'error',
+          processed: true,
+          messagesIndexed: 0,
+          error: `Error indexing ${candidate.path}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        continue;
+      }
+
+      try {
+        const outcome = await scanCandidateWithRecovery(dbManager, candidate.path, classification, options);
+        if (!outcome.result) {
+          emit({
+            candidate,
+            status: 'error',
+            processed: true,
+            messagesIndexed: 0,
+            error: `Failed to parse: ${candidate.path}`,
+          });
+        } else if (outcome.result.skipped) {
+          emit({ candidate, status: 'skipped', processed: true, messagesIndexed: 0 });
+        } else {
+          emit({
+            candidate,
+            status: 'indexed',
+            processed: true,
+            messagesIndexed: outcome.result.messagesIndexed,
+          });
+        }
+      } catch (error) {
+        if (
+          isSessionPublicationFenceError(error)
+          || DatabaseManager.isCorruptionError(error)
+          || isDatabaseBusyError(error)
+          || options.signal?.aborted
+          || (error instanceof Error && error.name === 'AbortError')
+        ) {
+          throw error;
+        }
+        emit({
+          candidate,
+          status: 'error',
+          processed: true,
+          messagesIndexed: 0,
+          error: `Error indexing ${candidate.path}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+      await yieldToEventLoop();
+    }
+  });
+}
+
+export function applySessionCandidateImportEvent(result: BulkIndexResult, event: SessionCandidateImportEvent): void {
+  if (event.processed) result.sessionsProcessed++;
+  switch (event.status) {
+    case 'indexed':
+      result.sessionsIndexed++;
+      result.messagesIndexed += event.messagesIndexed;
+      break;
+    case 'skipped':
+      result.sessionsSkipped++;
+      break;
+    case 'expired':
+      result.expiredSkipped = (result.expiredSkipped ?? 0) + 1;
+      break;
+    case 'non-session':
+      result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+      break;
+    case 'error':
+      result.errors.push(event.error ?? `Failed to parse: ${event.candidate.path}`);
+      break;
+    case 'ignored-failure':
+      break;
+  }
+}
+
+function seedSkippedCounts(result: BulkIndexResult, discovery: SessionDiscoveryResult, includeSkipped: boolean): void {
+  result.errors.push(...discovery.errors);
+  if (includeSkipped) result.sessionsSkipped += discovery.sessionsSkipped;
+  if (discovery.nonSessionSkipped > 0) result.nonSessionSkipped = discovery.nonSessionSkipped;
+  if (discovery.expiredSkipped > 0) result.expiredSkipped = discovery.expiredSkipped;
+}
+
+export function pruneMissingFailurePaths(
+  dbManager: DatabaseManager,
+  paths: readonly string[],
+  fence?: () => void,
+): void {
+  if (paths.length === 0) return;
+  let active = false;
+  try {
+    const db = dbManager.getDb();
+    db.exec('BEGIN IMMEDIATE');
+    active = true;
+    fence?.();
+    for (const filePath of paths) deleteFailureRecord(dbManager, filePath);
+    db.exec('COMMIT');
+    active = false;
+  } catch (error) {
+    if (active) {
+      try { dbManager.getDb().exec('ROLLBACK'); } catch { /* best effort */ }
+    }
+    if (isSessionPublicationFenceError(error)) throw error;
+    // Best effort cleanup; never fail indexing for a stale failure record.
+  }
+}
+
 /**
  * Index all sessions from disk. Forces a full streaming parse of every candidate
  * so manual imports repair samples/config changes and corrupted stored files.
@@ -930,45 +1175,30 @@ export async function indexAllSessionsAsync(
   excludeDirs: string[] = [],
   options: SessionIndexAsyncOptions = {},
 ): Promise<BulkIndexResult> {
-  return serializePerDatabase(dbManager, options.signal, () =>
-    withAsyncCorruptionRecovery(dbManager, async () => {
-      const files = getSessionFiles(sessionsDir, projectDir, excludeDirs);
-      const result = emptyBulkIndexResult();
-      let expiredSkipped = 0;
-      for (const file of files) {
-        throwIfAborted(options.signal);
-        if (retentionCutoffMs > 0) {
-          try {
-            if (!isWithinRetention(getSessionFileMetadata(file).mtimeMs, retentionCutoffMs)) {
-              expiredSkipped++;
-              continue;
-            }
-          } catch { /* let indexing report */ }
-        }
-        try {
-          const classification = classifySessionFile(file);
-          if (classification === 'non-session') {
-            result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
-            continue;
-          }
-          result.sessionsProcessed++;
-          const attempt = createAttempt();
-          const outcome = await runScanAsync(
-            dbManager,
-            file,
-            { force: true, recordFailure: classification === 'damaged', signal: options.signal },
-            attempt,
-          );
-          recordOutcome(result, outcome, file);
-          await yieldToEventLoop();
-        } catch (err) {
-          if (DatabaseManager.isCorruptionError(err) || isDatabaseBusyError(err) || options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
-          result.errors.push(`Error indexing ${file}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-      if (expiredSkipped > 0) result.expiredSkipped = expiredSkipped;
-      return result;
-    }));
+  const discovery = await discoverSessionHistory(dbManager, sessionsDir, {
+    projectDir,
+    excludeDirs,
+    retentionCutoffMs,
+    mode: 'manual',
+    signal: options.signal,
+  });
+  pruneMissingFailurePaths(dbManager, discovery.missingFailurePaths, options.fence);
+  const result = emptyBulkIndexResult();
+  seedSkippedCounts(result, discovery, false);
+  const batchSize = 50;
+  for (let index = 0; index < discovery.candidates.length; index += batchSize) {
+    throwIfAborted(options.signal);
+    const batch = discovery.candidates.slice(index, index + batchSize);
+    await indexSessionCandidatesAsync(dbManager, batch, {
+      force: true,
+      retentionCutoffMs,
+      signal: options.signal,
+      fence: options.fence,
+      onEvent: (event) => applySessionCandidateImportEvent(result, event),
+    });
+    await yieldToEventLoop();
+  }
+  return result;
 }
 
 /**
@@ -1038,61 +1268,29 @@ export async function indexChangedSessionsAsync(
   sessionsDir: string,
   options: IncrementalIndexAsyncOptions = {},
 ): Promise<BulkIndexResult> {
-  return serializePerDatabase(dbManager, options.signal, () =>
-    withAsyncCorruptionRecovery(dbManager, async () => {
-      const files = getSessionFiles(sessionsDir, options.projectDir, options.excludeDirs);
-      const maxFilesToIndex = options.maxFilesToIndex ?? 50;
-      const result = emptyBulkIndexResult();
-      if (!options.projectDir) {
-        try { withWriteTimeout(dbManager, () => pruneMissingFailureRecords(dbManager, new Set(files))); } catch { /* best effort */ }
-      }
-      const changed: Array<SessionFileMetadata & { classification: 'session' | 'damaged' }> = [];
-      for (const file of files) {
-        throwIfAborted(options.signal);
-        try {
-          const metadata = getSessionFileMetadata(file);
-          if (!isWithinRetention(metadata.mtimeMs, options.retentionCutoffMs)) continue;
-          if (storedSessionFileMatches(dbManager, metadata)) {
-            result.sessionsSkipped++;
-            continue;
-          }
-          const classification = classifySessionFile(file);
-          if (classification === 'non-session') {
-            result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
-            continue;
-          }
-          if (!classifyAndRecordFailure(dbManager, file, classification)) continue;
-          changed.push({ ...metadata, classification });
-        } catch (err) {
-          result.errors.push(`Error indexing ${file}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        await yieldToEventLoop();
-      }
-      changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const metadata of changed) {
-        throwIfAborted(options.signal);
-        if (result.sessionsProcessed >= maxFilesToIndex) {
-          result.reachedLimit = true;
-          break;
-        }
-        try {
-          result.sessionsProcessed++;
-          const attempt = createAttempt();
-          const outcome = await runScanAsync(
-            dbManager,
-            metadata.path,
-            { force: false, recordFailure: metadata.classification === 'damaged', signal: options.signal },
-            attempt,
-          );
-          recordOutcome(result, outcome, metadata.path);
-          await yieldToEventLoop();
-        } catch (err) {
-          if (DatabaseManager.isCorruptionError(err) || isDatabaseBusyError(err) || options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
-          result.errors.push(`Error indexing ${metadata.path}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-      return result;
-    }));
+  const maxFilesToIndex = options.maxFilesToIndex ?? 50;
+  const discovery = await discoverSessionHistory(dbManager, sessionsDir, {
+    projectDir: options.projectDir,
+    excludeDirs: options.excludeDirs,
+    retentionCutoffMs: options.retentionCutoffMs,
+    mode: 'incremental',
+    signal: options.signal,
+  });
+  pruneMissingFailurePaths(dbManager, discovery.missingFailurePaths, options.fence);
+  const result = emptyBulkIndexResult();
+  seedSkippedCounts(result, discovery, true);
+  if (discovery.candidates.length > maxFilesToIndex) result.reachedLimit = true;
+  const batch = discovery.candidates.slice(0, maxFilesToIndex);
+  if (batch.length > 0) {
+    await indexSessionCandidatesAsync(dbManager, batch, {
+      force: false,
+      retentionCutoffMs: options.retentionCutoffMs,
+      signal: options.signal,
+      fence: options.fence,
+      onEvent: (event) => applySessionCandidateImportEvent(result, event),
+    });
+  }
+  return result;
 }
 
 export function countSessionFiles(sessionsDir: string, excludeDirs: string[] = [], sessionOnly = true): number {
@@ -1116,6 +1314,10 @@ function isRecentBackfillTimestamp(value: string | null, nowMs: number): boolean
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return false;
   return nowMs - parsed < SESSION_BACKFILL_INTERVAL_MS;
+}
+
+export function isBackfillCompletionFresh(dbManager: DatabaseManager, now = new Date()): boolean {
+  return isRecentBackfillTimestamp(getLastBackfillTimestamp(dbManager), now.getTime());
 }
 
 function sessionFileDemandsWork(dbManager: DatabaseManager, file: string): boolean {
