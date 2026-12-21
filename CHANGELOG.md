@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-21
+
 ### Changed
 - **Breaking:** The first lazy `session_search` no longer waits for history import. Results say when history is incomplete. Repeat the search after indexing finishes for full coverage.
 - **Breaking:** Automatic policy-only overflow sweeps use resumable batches even when `consolidationChunking` is off. Concurrent sessions share the work instead of issuing duplicate consolidation requests.
