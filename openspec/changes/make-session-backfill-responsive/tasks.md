@@ -9,4 +9,4 @@
 - [x] 1.3 Coordinate manual and startup ownership, distinct roots, damaged candidates, interruption, restart, lease contention and bounded shutdown; test each scenario. Verify: `npm test -- tests/handlers/index-sessions.test.ts tests/handlers/session-backfill.test.ts tests/maintenance-resume.test.ts`.
 - [x] 1.4 Remove first-use join, surface partial coverage on empty and populated searches, test clearing progress and document migration in sessions.mdx. Verify: `npm test -- tests/lazy-startup.test.ts tests/tools/session-search-tool.test.ts`.
 - [x] 1.4a Fence file publication and completion by generation and reuse compatible owner results before scanning. Verify: `npm test -- tests/handlers/session-backfill-process.test.ts tests/store/session-indexer.test.ts`.
-- [ ] 1.5 Check capability mapping, SDK compatibility and types. Verify: `npm run check && npm run check:min-sdk && npm run check:spec`.
+- [x] 1.5 Check capability mapping, SDK compatibility and types. Verify: `npm run check && npm run check:min-sdk && npm run check:spec`.

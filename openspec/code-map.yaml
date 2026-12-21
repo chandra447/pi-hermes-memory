@@ -91,3 +91,4 @@ memory-commands:
   - src/handlers/insights.ts
   - src/handlers/interview.ts
   - src/handlers/learn-memory.ts
+  - src/handlers/maintenance-status.ts

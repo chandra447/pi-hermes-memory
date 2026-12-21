@@ -9,6 +9,7 @@ description: Every pi-hermes-memory slash command, including interactive manager
 |---|---|
 | `/memory-insights` | Shows everything stored in memory, the user profile, active project memory, and recall usage |
 | `/memory-skills` | Opens an interactive skills manager for search, multi-select, move, and delete |
+| `/memory-maintenance` | Shows background indexing and consolidation progress, and pauses or resumes automatic work for this session |
 | `/memory-consolidate` | Manually trigger memory consolidation for all stores and the active project |
 | `/memory-interview` | Answer a few questions to pre-fill your user profile |
 | `/memory-switch-project` | Lists project memories and their entry counts |
@@ -90,6 +91,35 @@ Move and delete behavior:
 - project moves require active project context; outside a detected project directory the `p` hotkey is disabled.
 
 See [Skills](./skills.mdx) for skill scopes and `projectSkillsLocation` behavior.
+
+## `/memory-maintenance`
+
+Shows local automatic maintenance and controls it for the current session.
+
+```text
+/memory-maintenance              # same as status
+/memory-maintenance status
+/memory-maintenance pause
+/memory-maintenance resume
+```
+
+The report lists history, memory, user, failure and project work by phase, with counts, partial history coverage and the reason for a pause or failure. It omits memory text, prompts, paths, credentials and raw provider errors. `/memory-index-sessions` appears separately as a `manual import`; pause does not stop it.
+
+Cross-session visibility:
+
+- After initialization, the report also shows safe progress owned by another Pi session for the same index or memory target, labeled `(other session)`.
+- Expired or replaced owners are not shown as running; a failed shared read is reported as `unknown`, never `complete`.
+- Shared records expose only fixed phases, counters, and reason categories — never lease tokens, process identifiers, or filesystem paths.
+- `pause` and `resume` are session-local. They affect automatic history backfill and consolidation in this session only; other Pi processes continue, and live indexing and explicit commands remain available.
+
+Command behavior:
+
+- Before lazy initialization, bare `/memory-maintenance` and `pause`/`resume` read no storage. Cold status reports inactive work; cold pause sets an in-memory gate and cold resume only clears it. A new session starts unpaused.
+- Repeated `pause` or `resume` calls are idempotent: at most one owner transition happens, so a resumed session starts at most one eligible job per resource.
+- `pause` stops new automatic batches and preserves committed progress; `resume` rechecks existing eligibility, leases, and time budgets without resetting retry counters.
+- Unrecognized actions show usage with a warning and leave running work unchanged.
+- Only active local work appears below the prompt. Progress clears on completion, pause or failure. Run `/memory-maintenance` to inspect the last outcome or work in other sessions. Without a status line, the extension sends at most one progress notice per run.
+- On shutdown, extension reload, or session replacement, the previous display slot is cleared and late updates cannot reach the new session's status line.
 
 ## `/memory-consolidate`
 
