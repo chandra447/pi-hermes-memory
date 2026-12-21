@@ -38,7 +38,7 @@ import type {
 } from "../types.ts";
 import { AGENT_ROOT } from "../paths.ts";
 import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.ts";
-import { readOverflowEpisodes, writeOverflowEpisodes } from "./overflow-episodes.ts";
+import { readOverflowEpisodes, updateOverflowEpisodes } from "./overflow-episodes.ts";
 
 const MAX_EXTERNAL_WRITE_RETRIES = 2;
 const RECOVERY_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -81,18 +81,91 @@ type PublicationCheck = {
   exactFingerprint?: boolean;
 };
 
-/** Result of one lifecycle-boundary overflow sweep (see `runOverflowSweep`). */
+/** Result of one lifecycle-boundary overflow sweep (see `runAutomaticSweep`). */
 export interface OverflowSweepResult {
   /** Episodes past their grace window that were acted on this pass. */
   attempted: number;
-  /** Episodes whose consolidation freed space and were reloaded. */
+  /** Episodes whose consolidation completed successfully. */
   consolidated: number;
-  /** Episodes another session was already consolidating (#144) — not failures. */
+  /** Episodes left eligible for a later session (paused, cancelled, observed). */
   deferred: number;
-  /** Episodes whose consolidation ran and changed nothing. */
+  /** Episodes that terminally failed or proved unproductive this pass. */
   failed: number;
   /** Human-readable, advisory-only notes for whoever logs the sweep. */
   notes: string[];
+}
+
+export interface ConsolidationEditInput {
+  action: "add" | "replace" | "remove";
+  oldText?: string;
+  content?: string;
+  oldDigest?: string;
+}
+
+export interface ConsolidationPendingCommit {
+  beforeRevision: string;
+  afterRevision: string;
+  nextCursor: number;
+  nextBatchChars: number;
+  nextFastSuccesses: number;
+  batchDigests: string[];
+  createdAt: number;
+}
+
+export interface ConsolidationCommitInfo {
+  entriesBefore: string[];
+  entriesAfter: string[];
+  rawEntriesBefore: string[];
+  rawEntriesAfter: string[];
+  usageBefore: number;
+  usageAfter: number;
+  revisionBefore: string;
+  revisionAfter: string;
+}
+
+export interface ConsolidationCommitOptions {
+  expectedRevision: string;
+  presentedEntries: string[];
+  cursor: number;
+  signal?: AbortSignal;
+  validateOwnership?: () => boolean | Promise<boolean>;
+  onBeforePublish?: (pending: ConsolidationPendingCommit) => Promise<void> | void;
+  onAfterPublish?: (info: ConsolidationCommitInfo & { pending: ConsolidationPendingCommit }) => Promise<void> | void;
+  nextCursor: (info: { cursor: number; entriesBefore: string[]; entriesAfter: string[] }) => number;
+  nextBatchChars: number;
+  nextFastSuccesses: number;
+}
+
+export type ConsolidationCommitReason =
+  | "stale"
+  | "unsafe"
+  | "invalid"
+  | "no-shrink"
+  | "not-owner"
+  | "storage"
+  | "cancelled";
+
+export type ConsolidationCommitOutcome =
+  | {
+    ok: true;
+    info: ConsolidationCommitInfo;
+    pending: ConsolidationPendingCommit;
+    warning?: string;
+    finalized: boolean;
+  }
+  | {
+    ok: false;
+    reason: ConsolidationCommitReason;
+    message?: string;
+  };
+
+export interface ConsolidationTargetState {
+  filePath: string;
+  revision: string;
+  rawEntries: string[];
+  entries: string[];
+  usage: number;
+  goal: number;
 }
 
 export class MemoryStore {
@@ -137,6 +210,21 @@ export class MemoryStore {
 
   async getStorageIdentity(target: "memory" | "user" | "failure"): Promise<string> {
     return this.resolveStoragePath(target);
+  }
+
+  getMemoryDir(): string {
+    return this.memoryDir;
+  }
+
+  /** Public gate for the automatic sweep runner and tests. */
+  isOverflowSweepEnabled(): boolean {
+    return this.overflowSweepEnabled();
+  }
+
+  async readOpenOverflowEpisode(
+    target: "memory" | "user" | "failure",
+  ): Promise<{ identity: string; episode: { openAt: number; cooldownUntil: number } } | null> {
+    return this.openOverflowEpisode(target);
   }
 
   private async resolveStoragePath(target: "memory" | "user" | "failure"): Promise<string> {
@@ -219,7 +307,7 @@ export class MemoryStore {
   // write is refused for being over the Markdown cap, and reset on the next
   // successful write. Policy-only writes always succeed, so that window can
   // never be open there. The episode below is the policy-only equivalent, and
-  // it is the same `overflowGraceMs()` window — see `runOverflowSweep`.
+  // it is the same `overflowGraceMs()` window — see `runAutomaticSweep`.
 
   /**
    * Whether the policy-only overflow path is live for this store. Keeps the
@@ -250,8 +338,8 @@ export class MemoryStore {
    *
    * This is a crossing test, not a state test: being over the goal does not
    * open a new episode while one is already open, and the cooldown stamped by
-   * `runOverflowSweep` bounds how often a fresh one may arm. Closing happens as
-   * soon as the store is back at or below the goal.
+   * a terminal automatic sweep bounds how often a fresh one may arm. Closing
+   * happens as soon as the store is back at or below the goal.
    *
    * Episode bookkeeping never fails a memory write — the caller has already
    * landed it.
@@ -259,24 +347,20 @@ export class MemoryStore {
   private async settleOverflowEpisode(target: "memory" | "user" | "failure"): Promise<void> {
     try {
       const identity = await this.getStorageIdentity(target);
-      const state = await readOverflowEpisodes(this.memoryDir);
-      const episode = state[identity];
       const overGoal = this.charCount(target) > this.charLimit(target);
-
-      if (!overGoal) {
-        if (episode && episode.openAt !== null) {
-          state[identity] = { ...episode, openAt: null };
-          await writeOverflowEpisodes(this.memoryDir, state);
+      await updateOverflowEpisodes(this.memoryDir, (state) => {
+        const episode = state[identity];
+        if (!overGoal) {
+          if (episode && episode.openAt !== null) {
+            state[identity] = { ...episode, openAt: null };
+          }
+          return;
         }
-        return;
-      }
-
-      if (episode && episode.openAt !== null) return; // already open — this is the fix
-      const now = Date.now();
-      if (episode && now < episode.cooldownUntil) return; // cooling down
-
-      state[identity] = { openAt: now, cooldownUntil: episode?.cooldownUntil ?? 0 };
-      await writeOverflowEpisodes(this.memoryDir, state);
+        if (episode && episode.openAt !== null) return; // already open — this is the fix
+        const now = Date.now();
+        if (episode && now < episode.cooldownUntil) return; // cooling down
+        state[identity] = { openAt: now, cooldownUntil: episode?.cooldownUntil ?? 0 };
+      });
     } catch {
       // Advisory only: the write already landed, so a sidecar failure must not
       // surface as a memory error.
@@ -322,86 +406,236 @@ export class MemoryStore {
     }
   }
 
+  /** Grace window applied to policy-only overflow episodes (see runAutomaticSweep). */
+  overflowGraceWindowMs(): number {
+    return this.overflowGraceMs();
+  }
+
+  overflowCooldownWindowMs(): number {
+    return this.overflowCooldownMs();
+  }
+
+  /** Read the authoritative target file without touching the frozen snapshot. */
+  async readTargetForConsolidation(target: "memory" | "user" | "failure"): Promise<ConsolidationTargetState> {
+    const filePath = await this.resolveStoragePath(target);
+    const state = await this.readFileState(filePath);
+    const rawEntries = [...state.entries];
+    return {
+      filePath,
+      revision: state.fingerprint,
+      rawEntries,
+      entries: [...new Set(rawEntries.map((entry) => this.stripMetadata(entry)))],
+      usage: rawEntries.length ? rawEntries.join(ENTRY_DELIMITER).length : 0,
+      goal: this.charLimit(target),
+    };
+  }
+
   /**
-   * Lifecycle-boundary sweep (#284). The write path only records an episode;
-   * the LLM consolidation runs here, at session start, the way the #202
-   * recovery sweep does — so a `memory_add` that already succeeded can never
-   * block for `DEFAULT_CONSOLIDATION_TIMEOUT_MS` on a `pi -p` child.
+   * Validate and atomically publish one automatic proposal batch.
    *
-   * An episode is acted on only once it is past `overflowGraceMs()`, which is
-   * the documented "consolidate manually first" window, now actually honoured
-   * in policy-only. Whatever the run reports, the episode is closed and a
-   * cooldown stamped, so a store that stays over its goal cannot re-arm on
-   * every subsequent write. The existing lock/deferred/reload machinery is
-   * reused unchanged — `deferred` is another session's work, not a failure.
+   * The Markdown mutation lock is held for the entire check → pending record
+   * → publish → finalize sequence, so takeover, concurrent writes and commit
+   * serialize on the same short lock. `validateOwnership` must check the
+   * caller's consolidation lease token under that lock. Entry text never goes
+   * into the pending record.
    */
-  async runOverflowSweep(signal?: AbortSignal): Promise<OverflowSweepResult> {
-    const result: OverflowSweepResult = { attempted: 0, consolidated: 0, deferred: 0, failed: 0, notes: [] };
-    if (!this.overflowSweepEnabled()) return result;
+  async commitConsolidationEdits(
+    target: "memory" | "user" | "failure",
+    edits: readonly ConsolidationEditInput[],
+    options: ConsolidationCommitOptions,
+  ): Promise<ConsolidationCommitOutcome> {
+    const storagePath = await this.resolveStoragePath(target);
+    return withMarkdownMutationLock(storagePath, async () => {
+      if (options.signal?.aborted) return { ok: false, reason: "cancelled" };
+      if (options.validateOwnership && !(await options.validateOwnership())) {
+        return { ok: false, reason: "not-owner" };
+      }
+      const state = await this.readFileState(storagePath);
+      if (state.fingerprint !== options.expectedRevision) {
+        return { ok: false, reason: "stale" };
+      }
+      const rawEntriesBefore = [...state.entries];
+      const entriesBefore = rawEntriesBefore.map((entry) => this.stripMetadata(entry));
+      const presented = options.presentedEntries;
+      const presentedSet = new Set(presented);
 
-    for (const target of ["memory", "user", "failure"] as const) {
-      let open;
+      // Exact batch identities must still exist. Host-side duplicate disk rows
+      // are treated as one logical entry: removing it removes all copies and
+      // replacing it collapses them to one.
+      for (const entry of presented) {
+        const matches = entriesBefore.filter((candidate) => candidate === entry).length;
+        if (matches === 0) return { ok: false, reason: "stale" };
+      }
+      if (presentedSet.size !== presented.length) {
+        return { ok: false, reason: "unsafe", message: "presented batch contains duplicate entries" };
+      }
+
+      let plannedRaw = [...rawEntriesBefore];
+      const referenced = new Set<string>();
+      const today = new Date().toISOString().split("T")[0];
+
+      for (const edit of edits) {
+        if (edit.action === "add") {
+          const content = edit.content?.trim() ?? "";
+          if (!content) return { ok: false, reason: "invalid", message: "add requires content" };
+          const scanError = scanContent(content);
+          if (scanError) return { ok: false, reason: "unsafe", message: scanError };
+          const delimiterError = this.delimiterError(content);
+          if (delimiterError) return { ok: false, reason: "unsafe", message: delimiterError };
+          if (plannedRaw.some((entry) => this.stripMetadata(entry) === content)) {
+            return { ok: false, reason: "unsafe", message: "add would duplicate an existing entry" };
+          }
+          plannedRaw.push(this.encodeEntry(content, today, today));
+          continue;
+        }
+
+        const oldText = typeof edit.oldText === "string" ? edit.oldText : "";
+        if (!oldText || !presentedSet.has(oldText)) {
+          return { ok: false, reason: "unsafe", message: "edit references an entry outside the presented batch" };
+        }
+        if (edit.oldDigest !== undefined
+          && edit.oldDigest !== createHash("sha256").update(oldText).digest("hex")) {
+          return { ok: false, reason: "unsafe", message: "edit digest does not match its entry reference" };
+        }
+        if (referenced.has(oldText)) {
+          return { ok: false, reason: "unsafe", message: "edit references the same entry more than once" };
+        }
+        const matches = plannedRaw.filter((entry) => this.stripMetadata(entry) === oldText);
+        if (matches.length === 0) {
+          return { ok: false, reason: "stale", message: "edit no longer matches a current entry" };
+        }
+        referenced.add(oldText);
+
+        if (edit.action === "remove") {
+          plannedRaw = plannedRaw.filter((entry) => this.stripMetadata(entry) !== oldText);
+          continue;
+        }
+
+        const content = edit.content?.trim() ?? "";
+        if (!content) return { ok: false, reason: "invalid", message: "replace requires content" };
+        const scanError = scanContent(content);
+        if (scanError) return { ok: false, reason: "unsafe", message: scanError };
+        const delimiterError = this.delimiterError(content);
+        if (delimiterError) return { ok: false, reason: "unsafe", message: delimiterError };
+        if (plannedRaw.some((entry) => this.stripMetadata(entry) !== oldText && this.stripMetadata(entry) === content)) {
+          return { ok: false, reason: "unsafe", message: "replacement would duplicate an existing entry" };
+        }
+        const replacementError = this.validateWholeEntryReplacement(matches, oldText, content);
+        if (replacementError) return { ok: false, reason: "unsafe", message: replacementError };
+        const firstIndex = plannedRaw.findIndex((entry) => this.stripMetadata(entry) === oldText);
+        const decoded = this.decodeEntry(matches[0]!);
+        const encoded = this.encodeEntry(content, decoded.created, today, decoded.project ?? undefined);
+        plannedRaw = plannedRaw.flatMap((entry, index) => {
+          if (this.stripMetadata(entry) !== oldText) return [entry];
+          return index === firstIndex ? [encoded] : [];
+        });
+      }
+
+      const usageBefore = rawEntriesBefore.length ? rawEntriesBefore.join(ENTRY_DELIMITER).length : 0;
+      const usageAfter = plannedRaw.length ? plannedRaw.join(ENTRY_DELIMITER).length : 0;
+      if (usageAfter >= usageBefore) {
+        return { ok: false, reason: "no-shrink" };
+      }
+
+      const entriesAfter = plannedRaw.map((entry) => this.stripMetadata(entry));
+      const beforeRevision = state.fingerprint;
+      const afterRevision = this.fingerprint(plannedRaw.join(ENTRY_DELIMITER));
+      const computedNextCursor = Math.max(0, Math.trunc(options.nextCursor({
+        cursor: options.cursor,
+        entriesBefore,
+        entriesAfter,
+      })));
+      const nextCursor = entriesAfter.length === 0 ? 0 : computedNextCursor % entriesAfter.length;
+      const pending: ConsolidationPendingCommit = {
+        beforeRevision,
+        afterRevision,
+        nextCursor,
+        nextBatchChars: options.nextBatchChars,
+        nextFastSuccesses: options.nextFastSuccesses,
+        batchDigests: presented.map((entry) => createHash("sha256").update(entry).digest("hex")),
+        createdAt: Date.now(),
+      };
+
+      if (options.onBeforePublish) {
+        try {
+          await options.onBeforePublish(pending);
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("consolidation-fenced:")) {
+            return { ok: false, reason: "not-owner" };
+          }
+          return { ok: false, reason: "storage" };
+        }
+      }
+      if (options.signal?.aborted) return { ok: false, reason: "cancelled" };
+      // Re-check after the hook: a suspended owner resumed here must not
+      // publish after a takeover, and takeover/commit serialize on this same
+      // mutation lock.
+      if (options.validateOwnership && !(await options.validateOwnership())) {
+        return { ok: false, reason: "not-owner" };
+      }
+
+      const pin: AttemptPin = {
+        before: rawEntriesBefore,
+        entries: plannedRaw,
+        expectedFingerprint: beforeRevision,
+      };
+      this.attemptPins[target] = pin;
       try {
-        open = await this.openOverflowEpisode(target);
-      } catch {
-        continue;
-      }
-      if (signal?.aborted) break;
-      if (!open) continue;
-
-      const now = Date.now();
-      if (now - open.episode.openAt < this.overflowGraceMs()) continue;
-
-      result.attempted++;
-      const consolidation = await this.consolidator!(target, signal).catch(
-        (err): ConsolidationResult => ({ consolidated: false, error: `consolidator threw ${String(err).slice(0, 200)}` }),
-      );
-      // Leave an interrupted episode eligible for the next session.
-      if (signal?.aborted) break;
-
-      try {
-        const state = await readOverflowEpisodes(this.memoryDir);
-        state[open.identity] = { openAt: null, cooldownUntil: now + this.overflowCooldownMs() };
-        await writeOverflowEpisodes(this.memoryDir, state);
-      } catch {
-        // Closing the episode is bookkeeping; never let it break the sweep.
+        this.setEntries(target, [...plannedRaw]);
+        await this.saveToDisk(target);
+      } catch (error) {
+        delete this.fileFingerprints[storagePath];
+        try {
+          const latest = await this.readFileState(storagePath);
+          this.setEntries(target, [...new Set(latest.entries)]);
+          this.fileFingerprints[storagePath] = latest.fingerprint;
+        } catch {
+          // The caller reloads from disk after any failed commit.
+        }
+        if (error instanceof ExternalMemoryWriteConflict) {
+          return { ok: false, reason: "stale" };
+        }
+        return { ok: false, reason: "storage" };
+      } finally {
+        delete this.attemptPins[target];
       }
 
-      if (consolidation.deferred) {
-        result.deferred++;
-        result.notes.push(`Overflow consolidation for '${target}' is deferred — another session holds the lock (#144). Not an error.`);
-        continue;
+      let warning: string | undefined;
+      if (this.mutationObserver) {
+        try {
+          const observed = await this.mutationObserver(target, [...plannedRaw]);
+          if (observed) warning = observed;
+        } catch (error) {
+          warning = `SQLite sync failed after consolidation: ${String(error).slice(0, 200)}`;
+        }
       }
-      if (!consolidation.consolidated) {
-        result.failed++;
-        result.notes.push(`Overflow consolidation for '${target}' ran but freed no space: ${consolidation.error || "no reason reported"}. Advisory only.`);
-        continue;
-      }
-      result.consolidated++;
-      try {
-        await this.loadFromDisk();
-      } catch {
-        // The consolidation already landed on disk; a reload failure only
-        // delays visibility, so keep the sweep result and move on.
-        result.notes.push(`Overflow consolidation for '${target}' succeeded but reloading memory failed.`);
-      }
-    }
 
-    return result;
+      const info: ConsolidationCommitInfo = {
+        entriesBefore,
+        entriesAfter,
+        rawEntriesBefore,
+        rawEntriesAfter: [...plannedRaw],
+        usageBefore,
+        usageAfter,
+        revisionBefore: beforeRevision,
+        revisionAfter: afterRevision,
+      };
+      let finalized = true;
+      if (options.onAfterPublish) {
+        try {
+          await options.onAfterPublish({ ...info, pending });
+        } catch {
+          finalized = false;
+        }
+      }
+      return { ok: true, info, pending, ...(warning ? { warning } : {}), finalized };
+    });
   }
 
   // ─── Load from disk ───
 
   async loadFromDisk(): Promise<void> {
-    await fs.mkdir(this.memoryDir, { recursive: true });
-    for (const target of ["memory", "user", "failure"] as const) {
-      const filePath = await this.resolveStoragePath(target);
-      const state = await this.readFileState(filePath);
-      this.setEntries(target, [...new Set(state.entries)]);
-      this.fileFingerprints[filePath] = state.fingerprint;
-    }
-
-    // Deduplicate preserving order
+    await this.refreshFromDisk();
     // Capture frozen snapshot for system prompt injection
     // Strip metadata comments — the LLM doesn't need to see timestamps
     const strippedMemory = this.memoryEntries.map((e) => this.stripMetadata(e));
@@ -410,6 +644,22 @@ export class MemoryStore {
       memory: this.renderBlock("memory", strippedMemory),
       user: this.renderBlock("user", strippedUser),
     };
+  }
+
+  /**
+   * Reload entries and fingerprints from disk without changing the frozen
+   * system-prompt snapshot. Automatic maintenance uses this so a merge landed
+   * mid-session becomes visible to tools without invalidating Pi's prompt
+   * cache.
+   */
+  async refreshFromDisk(): Promise<void> {
+    await fs.mkdir(this.memoryDir, { recursive: true });
+    for (const target of ["memory", "user", "failure"] as const) {
+      const filePath = await this.resolveStoragePath(target);
+      const state = await this.readFileState(filePath);
+      this.setEntries(target, [...new Set(state.entries)]);
+      this.fileFingerprints[filePath] = state.fingerprint;
+    }
   }
 
   /**

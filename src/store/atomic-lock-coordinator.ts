@@ -221,10 +221,13 @@ export class AtomicLockCoordinator {
    * synchronous work between this call and the actual write is not atomic
    * with it.
    */
-  isCurrentOwner(key: string, token: string): boolean {
+  isCurrentOwner(key: string, token: string, staleMs?: number): boolean {
     const db = this.open();
-    const row = db.prepare('SELECT token FROM locks WHERE lock_key = ?').get(key) as { token: string } | undefined;
-    return row?.token === token;
+    const row = db.prepare('SELECT token, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { token: string; acquired_at: number } | undefined;
+    if (row?.token !== token) return false;
+    if (staleMs !== undefined && Date.now() - row.acquired_at >= staleMs) return false;
+    return true;
   }
 
   /**

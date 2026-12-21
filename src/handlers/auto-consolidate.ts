@@ -15,12 +15,8 @@
  */
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { createHash } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { MemoryStore } from "../store/memory-store.ts";
 import { DatabaseManager } from "../store/db.ts";
@@ -35,11 +31,11 @@ import {
   ENTRY_DELIMITER,
 } from "../constants.ts";
 import type { ConsolidationResult, MemoryConfig } from "../types.ts";
-import { AGENT_ROOT } from "../paths.ts";
 import { cleanChildStderr, execChildPrompt } from "./pi-child-process.ts";
 import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext } from "./review-memory-ops.ts";
-import { AtomicLockCoordinator, type AtomicLockLease } from "../store/atomic-lock-coordinator.ts";
 import { runAbortable } from "../effect/boundary.ts";
+import { acquireConsolidationLease } from "../store/consolidation-lock.ts";
+import { readAutomaticConsolidationProgress } from "../store/consolidation-state.ts";
 
 type MemoryTarget = "memory" | "user" | "failure";
 type ToolMemoryTarget = MemoryTarget | "project";
@@ -49,114 +45,8 @@ type ConsolidationLlmConfig = Pick<
   | "consolidationChunking" | "consolidationChunkChars" | "consolidationUsageSignals"
 >;
 
-// staleMs is deliberately decoupled from the consolidation timeout. The holder
-// beats every CONSOLIDATION_LOCK_HEARTBEAT_MS while its child runs, so a
-// legitimately slow consolidation (up to 2x timeoutMs once retryWithoutOverrides
-// fires) never loses its lease, while a holder that stops making progress is
-// reclaimable after seconds instead of after its worst-case runtime (#144).
-const CONSOLIDATION_LOCK_STALE_MS = 45_000;
-const CONSOLIDATION_LOCK_HEARTBEAT_MS = 10_000;
-// Contention is usually transient. Poll for the lock the way
-// acquireMarkdownMutationLock does instead of hard-failing the memory write
-// that triggered auto-consolidation on the very first collision.
-const CONSOLIDATION_LOCK_WAIT_MS = 5_000;
-const CONSOLIDATION_LOCK_POLL_MS = 50;
-const CONSOLIDATION_LOCK_ENV = "PI_HERMES_CONSOLIDATION_LOCK_DIR";
-const CONSOLIDATION_LOCK_WAIT_ENV = "PI_HERMES_CONSOLIDATION_LOCK_WAIT_MS";
-
-interface ConsolidationLock {
-  release: () => Effect.Effect<void>;
-}
-
-interface ConsolidationLockAttempt {
-  lock: ConsolidationLock | null;
-  /** True when the lock was held by someone else on the first attempt. */
-  contended: boolean;
-  waitedMs: number;
-}
-
-function consolidationLockRoot(): string {
-  return process.env[CONSOLIDATION_LOCK_ENV]?.trim()
-    || path.join(AGENT_ROOT, "pi-hermes-memory", ".consolidation-locks");
-}
-
-function sanitizeLockPart(value: string): string {
-  return value.replace(/[^a-z0-9._-]+/gi, "_").slice(0, 80) || "unknown";
-}
-
-function consolidationLockKey(target: MemoryTarget, toolTarget: ToolMemoryTarget, storageIdentity: string): string {
-  const storageHash = createHash("sha256").update(storageIdentity).digest("hex");
-  return `${sanitizeLockPart(toolTarget)}:${sanitizeLockPart(target)}:${storageHash}`;
-}
-
-function consolidationLockWaitMs(): number {
-  const configured = Number(process.env[CONSOLIDATION_LOCK_WAIT_ENV]);
-  return Number.isFinite(configured) && configured >= 0 ? configured : CONSOLIDATION_LOCK_WAIT_MS;
-}
-
-const heartbeat = Effect.fn("consolidation.heartbeat")(function* (held: AtomicLockLease) {
-  while (true) {
-    yield* Effect.sleep(CONSOLIDATION_LOCK_HEARTBEAT_MS);
-    try {
-      held.renew();
-    } catch {
-      // A missed beat only moves the lease closer to staleMs; the next beat
-      // recovers, and a permanently broken lock DB should not crash the run.
-    }
-  }
-});
-
-const acquireConsolidationLock = Effect.fn("consolidation.acquireLock")(function* (
-  store: MemoryStore,
-  target: MemoryTarget,
-  toolTarget: ToolMemoryTarget,
-): Effect.fn.Return<ConsolidationLockAttempt, unknown> {
-  const storageIdentity = yield* Effect.tryPromise({
-    try: () => store.getStorageIdentity(target),
-    catch: error => error,
-  });
-  const root = consolidationLockRoot();
-  yield* Effect.tryPromise({
-    try: () => fs.mkdir(root, { recursive: true }),
-    catch: error => error,
-  });
-  const coordinator = AtomicLockCoordinator.shared(path.join(root, "locks.sqlite"));
-  const key = consolidationLockKey(target, toolTarget, storageIdentity);
-  const lockOptions = { staleMs: CONSOLIDATION_LOCK_STALE_MS };
-
-  const startedAt = yield* Clock.currentTimeMillis;
-  let lease = coordinator.tryAcquire(key, lockOptions);
-  const contended = !lease;
-  if (contended) {
-    const deadline = startedAt + consolidationLockWaitMs();
-    while (!lease && (yield* Clock.currentTimeMillis) < deadline) {
-      yield* Effect.sleep(CONSOLIDATION_LOCK_POLL_MS);
-      lease = coordinator.tryAcquire(key, lockOptions);
-    }
-  }
-
-  const waitedMs = (yield* Clock.currentTimeMillis) - startedAt;
-  if (!lease) return { lock: null, contended, waitedMs };
-
-  const held = lease;
-  const heartbeatFiber = yield* Effect.forkChild(heartbeat(held));
-  return {
-    lock: {
-      release: () => Effect.gen(function* () {
-        yield* Fiber.interrupt(heartbeatFiber);
-        yield* Effect.sync(() => {
-          try {
-            held.release();
-          } catch {
-            // best-effort cleanup
-          }
-        });
-      }),
-    },
-    contended,
-    waitedMs,
-  };
-});
+// Contention is usually transient. The shared lease module owns the polling
+// window and heartbeat; cap-enforced/manual callers keep the short wait.
 
 function entriesForTarget(store: MemoryStore, target: MemoryTarget): string[] {
   if (target === "user") return store.getUserEntries();
@@ -164,7 +54,7 @@ function entriesForTarget(store: MemoryStore, target: MemoryTarget): string[] {
   return store.getMemoryEntries();
 }
 
-function labelForTarget(target: MemoryTarget, toolTarget: ToolMemoryTarget): string {
+export function labelForTarget(target: MemoryTarget, toolTarget: ToolMemoryTarget): string {
   if (toolTarget === "project") return "Project Memory";
   if (target === "user") return "User Profile";
   if (target === "failure") return "Failure Memory";
@@ -242,9 +132,9 @@ function usageSignalExcerpt(entry: string): string {
  * one presented entry has actually been recalled, so stores without tracking
  * history keep byte-identical prompts.
  */
-function usageSignalsSectionText(
-  usageSignals: Map<string, MemoryUsageSignal> | null,
-  entries: string[],
+export function usageSignalsSectionText(
+  usageSignals: Map<string, MemoryUsageSignal> | null | undefined,
+  entries: readonly string[],
 ): string | null {
   if (!usageSignals || usageSignals.size === 0 || entries.length === 0) return null;
 
@@ -252,11 +142,10 @@ function usageSignalsSectionText(
   const neverRecalledLines: string[] = [];
   for (const entry of entries) {
     const signal = usageSignals.get(entry.trim());
-    const excerpt = usageSignalExcerpt(entry);
     if (signal) {
       tracked.push({ entry, signal });
-    } else {
-      neverRecalledLines.push(`- never recalled: "${excerpt}"`);
+    } else if (neverRecalledLines.length < USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES) {
+      neverRecalledLines.push(`- never recalled: "${usageSignalExcerpt(entry)}"`);
     }
   }
   if (tracked.length === 0) return null;
@@ -277,9 +166,10 @@ function usageSignalsSectionText(
   if (tracked.length > USAGE_SIGNAL_TRACKED_MAX_LINES) {
     lines.push(`- (+${tracked.length - USAGE_SIGNAL_TRACKED_MAX_LINES} more recalled entries omitted — showing the top ${USAGE_SIGNAL_TRACKED_MAX_LINES} by recall count)`);
   }
-  lines.push(...neverRecalledLines.slice(0, USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES));
-  if (neverRecalledLines.length > USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES) {
-    lines.push(`- (+${neverRecalledLines.length - USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES} more listed entries have no recorded recalls)`);
+  lines.push(...neverRecalledLines);
+  const omitted = entries.length - tracked.length - neverRecalledLines.length;
+  if (omitted > 0) {
+    lines.push(`- (+${omitted} more listed entries have no recorded recalls)`);
   }
   lines.push(
     "Treat these as tie-breakers, not removal orders: well-recalled entries are load-bearing (prefer keeping or merging them); never-recalled entries are weaker keep candidates.",
@@ -291,7 +181,7 @@ function usageSignalsSectionText(
  * Scoped recall stats for the store being consolidated, or null when tracking
  * is off, no database is available, or the lookup fails (fail-open).
  */
-function loadUsageSignals(
+export function loadUsageSignals(
   dbManager: DatabaseManager | null,
   llmConfig: ConsolidationLlmConfig,
   target: MemoryTarget,
@@ -309,7 +199,7 @@ function loadUsageSignals(
   }
 }
 
-function chunkCharsFor(config: ConsolidationLlmConfig): number {
+export function chunkCharsFor(config: ConsolidationLlmConfig): number {
   const value = config.consolidationChunkChars;
   return typeof value === "number" && Number.isFinite(value) && value >= CONSOLIDATION_CHUNK_CHARS_MIN
     ? value
@@ -352,6 +242,21 @@ export async function triggerConsolidation(
   const currentContent = entries.join(ENTRY_DELIMITER);
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
   const usageSignals = loadUsageSignals(dbManager, llmConfig, target, toolTarget, projectName);
+
+  // Explicit consolidation must observe an active automatic sweep rather than
+  // duplicate its model work. Check before the direct path too, which does not
+  // acquire the consolidation lease (empty_response must still acquire none).
+  if (directCtx && usesDirectTransport(llmConfig) && dbManager) {
+    const active = await readAutomaticConsolidationProgress(dbManager, store, toolTarget);
+    if (active) {
+      const counts = `${active.done}${active.total !== undefined ? `/${active.total}` : ""}`;
+      return {
+        consolidated: false,
+        deferred: true,
+        error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly. Progress: ${active.phase} (${counts}).`,
+      };
+    }
+  }
 
   if (directCtx && usesDirectTransport(llmConfig)) {
     try {
@@ -413,17 +318,24 @@ export async function triggerConsolidation(
     const goal = typeof store.capacityGoal === "function" ? store.capacityGoal(target) : chunkChars;
 
     const program = Effect.acquireUseRelease(
-      acquireConsolidationLock(store, target, toolTarget),
+      acquireConsolidationLease(store, target, toolTarget),
       (attempt) => Effect.gen(function* () {
-        const lock = attempt.lock;
-        if (!lock) {
+        const lease = attempt.lease;
+        if (!lease) {
           // Not a failure: the work is already running in another session. Say so
           // plainly so the memory-write path can ask for a retry instead of
           // reporting a broken consolidation mid-task (#144).
+          const progress = yield* Effect.tryPromise({
+            try: () => readAutomaticConsolidationProgress(dbManager, store, toolTarget),
+            catch: error => error,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          const progressNote = progress
+            ? ` Progress: ${progress.phase} (${progress.done}${progress.total !== undefined ? `/${progress.total}` : ""}).`
+            : "";
           return {
             consolidated: false,
             deferred: true,
-            error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly.`,
+            error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly.${progressNote}`,
           };
         }
 
@@ -629,7 +541,7 @@ export async function triggerConsolidation(
           error: notes.join("; "),
         };
       }),
-      (attempt) => attempt.lock ? attempt.lock.release() : Effect.void,
+      (attempt) => attempt.lease ? attempt.lease.release() : Effect.void,
     );
 
     try {
@@ -708,6 +620,13 @@ export function registerConsolidateCommand(
 
         if (entries.length === 0) {
           results.push(`${item.label}: (empty, nothing to consolidate)`);
+          continue;
+        }
+
+        const active = await readAutomaticConsolidationProgress(dbManager, item.store, item.toolTarget);
+        if (active) {
+          const counts = active.total === undefined ? active.done : `${active.done}/${active.total}`;
+          results.push(`${item.label}: automatic consolidation in progress — ${active.phase} (${counts})`);
           continue;
         }
 

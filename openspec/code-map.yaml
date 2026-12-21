@@ -46,6 +46,10 @@ background-review:
   - src/handlers/child-process-watchdog.mjs
 consolidation:
   - src/handlers/auto-consolidate.ts
+  - src/handlers/consolidation-proposal.ts
+  - src/handlers/consolidation-sweep.ts
+  - src/store/consolidation-state.ts
+  - src/store/consolidation-lock.ts
   - src/auto-consolidation-warning.ts
 correction-detection:
   - src/handlers/correction-detector.ts
