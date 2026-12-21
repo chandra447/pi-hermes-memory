@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `/memory-maintenance` shows background progress. `pause` and `resume` affect automatic work in the current session only.
 
+### Fixed
+- An automatic consolidation sweep resumes at the first unreviewed entry after a commit, even when duplicate rows remain on disk. Previously the cursor could point past the end of the reviewed list.
+
 ## [0.14.1] - 2026-12-20
 
 ### Added
