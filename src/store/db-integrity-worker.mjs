@@ -13,9 +13,37 @@ function closeQuietly(handle) {
   }
 }
 
+function isSqliteExperimentalWarning(warning, type) {
+  const name = typeof warning === 'string' ? type : warning.name;
+  const message = typeof warning === 'string' ? warning : warning.message;
+  return name === 'ExperimentalWarning' && /sqlite/i.test(message);
+}
+
+/**
+ * Run `load` with the SQLite ExperimentalWarning dropped. Node 22 prints that
+ * warning to stderr on the first `node:sqlite` load, and the worker thread owns
+ * its own process object, so the suppressions in the main thread (Pi's and the
+ * SQLite driver's `loadNodeSqlite`) do not cover this load. Only that warning
+ * is dropped, and only while the module loads; every other warning passes
+ * through and the emitter is restored afterwards. Exported for tests.
+ */
+export function withSuppressedSqliteWarning(load) {
+  const emitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...rest) {
+    const type = typeof rest[0] === 'object' && rest[0] !== null ? rest[0].type : rest[0];
+    if (isSqliteExperimentalWarning(warning, type)) return;
+    return emitWarning.call(this, warning, ...rest);
+  };
+  try {
+    return load();
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+}
+
 function openReadOnly(file) {
   if (isBuiltin('node:sqlite')) {
-    const { DatabaseSync } = require('node:sqlite');
+    const { DatabaseSync } = withSuppressedSqliteWarning(() => require('node:sqlite'));
     const db = new DatabaseSync(file, { readOnly: true, timeout: 0 });
     return {
       all(sql) {

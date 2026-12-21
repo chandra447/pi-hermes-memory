@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Interactive `memory_patch(target, old_text, new_text)` edits one unique fragment without resending the rest of the entry. It preserves creation date and scope and stops on conflicting edits ([#314](https://github.com/chandra447/pi-hermes-memory/issues/314)).
 
+### Fixed
+- The startup integrity scan worker no longer prints Node's `ExperimentalWarning: SQLite is an experimental feature and might change at any time` to the terminal on every start. The worker thread has its own warning emitter, so the main-thread suppression did not cover its SQLite driver load; the worker now drops exactly that warning while loading the driver, leaving every other warning and the scan result unchanged.
+
 ## [0.15.0] - 2026-12-29
 
 ### Changed
