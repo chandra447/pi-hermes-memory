@@ -119,11 +119,34 @@ export class AtomicLockCoordinator {
       ?? null;
   }
 
+  // Concurrent first opens can collide while switching the lock database to WAL.
+  // SQLite may return BUSY immediately on this upgrade despite busy_timeout.
+  // Let the caller's existing cancellable acquisition loop handle contention.
+  private openForElection(): DatabaseLike | null {
+    try {
+      return this.open();
+    } catch (error) {
+      if (error instanceof Error && 'code' in error &&
+          (error.code === 'SQLITE_BUSY' || error.code === 'SQLITE_LOCKED')) return null;
+      throw error;
+    }
+  }
+
+  /** Read-only scheduling hint. Only tryAcquire can grant ownership or reclaim a lease. */
+  hasFreshOwner(key: string, staleMs: number): boolean {
+    const db = this.openForElection();
+    if (!db) return false;
+    const row = db.prepare('SELECT pid, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { pid: number; acquired_at: number } | undefined;
+    return !!row && (staleMs <= 0 || Date.now() - row.acquired_at < staleMs) && processIsAlive(row.pid);
+  }
+
   tryAcquire(key: string, options: AtomicLockOptions): AtomicLockLease | null {
     this.retryPendingReleases(key);
+    const db = this.openForElection();
+    if (!db) return null;
     const token = randomUUID();
     const now = Date.now();
-    const db = this.open();
     this.sweepDeadLocks(db, now);
     let acquired = false;
 

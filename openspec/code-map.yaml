@@ -27,6 +27,8 @@ session-indexing:
   - src/store/session-index-retry.ts
   - src/handlers/index-sessions.ts
   - src/handlers/session-backfill.ts
+  - src/store/session-history-owner.ts
+  - src/store/session-discovery.ts
   - src/handlers/session-live-index.ts
 session-search:
   - src/store/session-search.ts
@@ -71,6 +73,7 @@ extension-lifecycle:
   - src/effect/*.ts
   - src/index.ts
   - src/memory-initialization.ts
+  - src/maintenance.ts
   - src/lifecycle-timing.ts
   # Shared types, constants and helpers have no capability of their own. Lifecycle owns them.
   - src/types.ts

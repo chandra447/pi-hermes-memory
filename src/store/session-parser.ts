@@ -273,9 +273,10 @@ export function classifySessionFile(filePath: string): SessionFileClassification
 }
 
 /** Match a first-level directory name against exact names or `*` globs. */
-function matchesExcludePattern(name: string, patterns: string[]): boolean {
+export function matchesSessionExcludeDir(name: string, patterns: string[]): boolean {
   return patterns.some((pattern) => {
     const normalized = pattern.trim();
+    if (normalized.length === 0) return false;
     if (!normalized.includes('*')) return normalized === name;
     const escaped = normalized.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
     return new RegExp(`^${escaped}$`).test(name);
@@ -295,7 +296,7 @@ export function getSessionFiles(
       const entryPath = path.join(dir, entry);
       const stat = fs.statSync(entryPath);
       if (stat.isDirectory()) {
-        if (recursive && matchesExcludePattern(entry, excludeDirs)) {
+        if (recursive && matchesSessionExcludeDir(entry, excludeDirs)) {
           // User-configured exclusion (sessionIndexExclude): skip the whole dir.
           continue;
         }

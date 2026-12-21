@@ -17,6 +17,20 @@ function cachedDb(coordinator: AtomicLockCoordinator): unknown {
 }
 
 describe("markdown mutation lock", () => {
+  it("waits out a concurrent lock-database bootstrap without losing the mutation", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "markdown-bootstrap-"));
+    t.after(() => rmTestDirSync(root));
+    // Inject the transient first-open failure before the coordinator has a handle.
+    const prototype = AtomicLockCoordinator.prototype as unknown as { open(): unknown };
+    t.mock.method(prototype, "open", () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    }, { times: 1 });
+    const target = path.join(root, "memory", "MEMORY.md");
+    let writes = 0;
+    await withMarkdownMutationLock(target, () => { writes++; });
+    assert.equal(writes, 1);
+  });
+
   it("preserves a committed result and recovers release before the next acquire", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "markdown-lock-test-"));
     const filePath = path.join(tmpDir, "memory", "MEMORY.md");

@@ -10,6 +10,31 @@ import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe('AtomicLockCoordinator', () => {
   const testRuntimeExecutable = process.versions.bun ? 'node' : process.execPath;
+  it('checks fresh, expired and released leases without a synchronous process probe', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-peek-'));
+    const file = path.join(dir, 'locks.sqlite');
+    const coordinator = new AtomicLockCoordinator(file, {
+      incarnation: 'self',
+      probeIncarnation() { throw new Error('poll must not launch a subprocess'); },
+    });
+    try {
+      assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+      const lease = coordinator.tryAcquire('import', { staleMs: 10000 });
+      assert.ok(lease);
+      assert.equal(coordinator.hasFreshOwner('import', 10000), true);
+      const db = openSqliteDatabase(file);
+      try {
+        db.prepare('UPDATE locks SET acquired_at = 0 WHERE lock_key = ?').run('import');
+        assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+      } finally { db.close(); }
+      lease.release();
+      assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+    } finally {
+      AtomicLockCoordinator.closeHandles();
+      rmTestDirSync(dir);
+    }
+  });
+
   it('cannot release a successor with a stale ownership token', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-lock-test-'));
     const dbPath = path.join(tmpDir, 'locks.sqlite');

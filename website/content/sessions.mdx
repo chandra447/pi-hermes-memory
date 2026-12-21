@@ -11,7 +11,11 @@ Indexing happens automatically:
 
 - **During the active session**: after messages finish, the extension schedules a non-blocking live index pass that adds any missing messages from the current session.
 - **On shutdown**: the active session file is indexed once more within a bounded shutdown window so the final turns are searchable.
-- **At startup**: a bounded incremental backfill checks stored file metadata and parses only session files that do not have matching metadata, capped at 50 files per pass. Non-session JSONL files are sniffed out and skipped rather than treated as parse errors.
+- **At startup**: session history discovery runs asynchronously after startup returns control, yields to foreground work while walking directories even on skipped files, and parses only session files that do not have matching metadata. Changed files are collected once in newest-first order (the active project first on equal modification times) and imported in continuous batches of up to 50 files, with a yield between batches and a fresh metadata check before each import. Non-session JSONL files are sniffed out and skipped rather than treated as parse errors. No-work and follower completions stay quiet; notifications appear only when this session actually processes work.
+
+History discovery and import are coordinated across Pi processes sharing the same database. One session owns the history lease at a time, publishes bounded progress at file/batch boundaries, and holds a renewable lease; other sessions follow progress remotely, can still search committed history and index live messages, and reuse a matching completed run silently. If the owner exits or pauses, an eligible session can take over from the published per-file checkpoints. An interrupted import never advances the completion timestamp until a clean drain; committed files are skipped on restart and unfinished files are imported without duplicates. Different session roots or scopes do not share completion and run behind the current writer.
+
+Because the first legacy `session_search` no longer waits for history discovery, it can return partial results while indexing is still in progress or paused. Its result and text include an incomplete-coverage indicator, and an empty index under construction carries that indicator alongside the existing `/memory-index-sessions` guidance. Repeat the search after completion to see full coverage; the indicator disappears after a successful drain. Progress and local pause/resume are available through `/memory-maintenance`.
 
 To bulk-import existing sessions manually, run:
 
@@ -19,7 +23,7 @@ To bulk-import existing sessions manually, run:
 /memory-index-sessions
 ```
 
-The command scans the configured sessions directory, indexes session files that are not already up to date, and reports sessions processed, indexed, skipped, non-session files skipped, messages indexed, project totals, and any errors. It also honors the configured retention window and session exclusions, so a manual reindex does not re-add sessions that retention has expired.
+The command scans the configured sessions directory asynchronously, indexes session files that are not already up to date, and reports sessions processed, indexed, skipped, non-session files skipped, messages indexed, project totals, and any errors. It shares compatible discovery/publication coordination with the startup owner (so manual and automatic imports do not race) and retains full-import semantics: every eligible file is reparsed, including damaged candidates that are retried, while honoring the configured retention window and session exclusions. Sessions with a different sessions directory serialize behind the current writer rather than racing it.
 
 Two search tools use SQLite for different purposes:
 
@@ -64,7 +68,7 @@ Search behavior:
 - Natural-language terms are searched narrowly first and broadened when no narrow match is found, with a literal substring fallback for terms that tokenized search cannot match.
 - FTS5 uses the trigram tokenizer, so CJK substrings are searchable.
 
-When no sessions have been indexed yet, the tool returns a message directing you to `/memory-index-sessions`.
+When no sessions have been indexed yet, the tool returns a message directing you to `/memory-index-sessions`. While startup discovery or indexing is pending, paused, or incomplete due to errors, search results carry an incomplete-coverage notice; it clears after a clean backfill drain.
 
 ## Anchor search mode
 
@@ -143,9 +147,9 @@ Anchor mode is intentionally bounded and strict:
 
 ## Retention, exclusions, and indexing scope
 
-By default, `sessionRetentionDays` is `0`, which disables session pruning. Existing searchable history is never silently deleted unless you opt in by setting `sessionRetentionDays` to a positive number. When enabled, sessions older than the window are pruned at startup, and the backfill and manual index command skip expired files so they are not re-indexed.
+By default, `sessionRetentionDays` is `0`, which disables session pruning. Existing searchable history is never silently deleted unless you opt in by setting `sessionRetentionDays` to a positive number. When enabled, sessions older than the window are pruned at startup, and the backfill and manual index command skip expired files so they are not re-indexed. Retention policy, sessions root, projection and exclusions form the coordination scope, so processes with different scopes do not treat each other's completion as coverage for their own history.
 
-`sessionIndexExclude` accepts first-level directory names under the sessions root (exact names or `*` globs) to skip while indexing. Entries with path separators, empty values, or `..` segments are rejected with a warning because they would not match any first-level directory.
+`sessionIndexExclude` accepts first-level directory names under the sessions root (exact names or `*` globs) to skip while indexing. Entries with path separators, empty values, or `..` segments are rejected with a warning because they would not match any first-level directory. Exclusions are applied by the asynchronous discovery walk too, and are part of the coordination scope shared across processes.
 
 `userMessageCustomTypes` adds custom Pi user message types to include when parsing sessions. See [Configuration](./configuration.mdx) for the full setting list and defaults.
 
