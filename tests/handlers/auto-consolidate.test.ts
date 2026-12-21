@@ -2245,11 +2245,16 @@ async function memoryEpisode(state: SweepHarness) {
   return (await readOverflowEpisodes(state.memoryDir))[identity];
 }
 
+// Short waits (retry backoff, observer polls) complete at once. Timers at or past
+// the lease heartbeat never fire, as with a truly frozen clock; firing them would
+// spin the heartbeat's renew() write loop, which stalls on slow Windows SQLite I/O.
+const FROZEN_TIMER_MS = 10_000;
+
 function fixedClock(now: () => number) {
   return {
     now,
-    setTimeoutFn: (callback: () => void) => {
-      callback();
+    setTimeoutFn: (callback: () => void, ms: number) => {
+      if (ms < FROZEN_TIMER_MS) callback();
       return 0;
     },
     clearTimeoutFn: () => {},
