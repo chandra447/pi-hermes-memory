@@ -193,19 +193,29 @@ function nextCursorAfterNoOp(cursor: number, batchLength: number, entryCount: nu
   return (cursor + batchLength) % entryCount;
 }
 
-function nextCursorAfterCommit(
+/**
+ * The cursor indexes the deduplicated entry list the sweep presents, while a
+ * commit reports raw on-disk rows. A replace can collapse duplicate copies
+ * outside the batch, so counting edits drifts. Point at the first entry after
+ * the batch that survived instead; with none left, review the appended adds.
+ */
+export function nextCursorAfterCommit(
   cursor: number,
   batchLength: number,
-  removedFromBatch: number,
-  entriesAfterCount: number,
+  addedCount: number,
+  info: { entriesBefore: readonly string[]; entriesAfter: readonly string[] },
   scoped: boolean,
 ): number {
   if (!scoped) return 0;
-  // Additions append outside the reviewed region; replacements preserve one
-  // slot and removals shrink it. Advancing by the in-place region avoids
-  // skipping unreviewed suffix entries when the model adds an entry.
-  const regionLength = Math.max(0, batchLength - removedFromBatch);
-  return entriesAfterCount === 0 ? 0 : Math.min(entriesAfterCount, cursor + regionLength);
+  const before = [...new Set(info.entriesBefore)];
+  const after = [...new Set(info.entriesAfter)];
+  if (after.length === 0) return 0;
+  const positions = new Map(after.map((entry, index) => [entry, index]));
+  for (let index = cursor + batchLength; index < before.length; index++) {
+    const position = positions.get(before[index]!);
+    if (position !== undefined) return position;
+  }
+  return Math.max(0, after.length - addedCount) % after.length;
 }
 
 const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(function* (
@@ -1078,7 +1088,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
 
       let finalState: ConsolidationCheckpoint | null = null;
       const nextDone = nextProgressDone(state!, batch.length);
-      const removedInBatch = outcome.edits.filter((edit) => edit.action === "remove").length;
+      const addedInBatch = outcome.edits.filter((edit) => edit.action === "add").length;
       const commitNow = yield* Clock.currentTimeMillis;
       const commitResult = yield* Effect.tryPromise({
         try: () => store.commitConsolidationEdits(target, outcome.edits as ConsolidationEditInput[], {
@@ -1087,14 +1097,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           cursor,
           signal,
           validateOwnership: () => ownedLease.isOwner(),
-          nextCursor: ({ cursor: currentCursor, entriesAfter }) =>
-            nextCursorAfterCommit(
-              currentCursor,
-              batch.length,
-              removedInBatch,
-              entriesAfter.length,
-              scoped,
-            ),
+          nextCursor: ({ cursor: currentCursor, entriesBefore, entriesAfter }) =>
+            nextCursorAfterCommit(currentCursor, batch.length, addedInBatch, { entriesBefore, entriesAfter }, scoped),
           nextBatchChars: adaptive.chars,
           nextFastSuccesses: adaptive.fastSuccesses,
           onBeforePublish: (pending) => {

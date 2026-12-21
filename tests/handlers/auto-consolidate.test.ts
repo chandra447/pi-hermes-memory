@@ -9,7 +9,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import { registerConsolidateCommand, triggerConsolidation } from "../../src/handlers/auto-consolidate.js";
-import { runAutomaticSweep } from "../../src/handlers/consolidation-sweep.js";
+import { nextCursorAfterCommit, runAutomaticSweep } from "../../src/handlers/consolidation-sweep.js";
 import type { ConsolidationProposalRequest, ProposalOutcome } from "../../src/handlers/consolidation-proposal.js";
 import { resolveWatchedChildPiInvocation } from "../../src/handlers/pi-child-process.js";
 import { MemoryStore } from "../../src/store/memory-store.js";
@@ -3080,6 +3080,28 @@ describe("automatic overflow sweep", { concurrency: 1 }, () => {
     assert.deepEqual(result.warnings, []);
     assert.deepEqual(await readMemoryEntriesFor(h.memoryDir), []);
     assert.equal((await memoryEpisode(h))?.openAt, null);
+  });
+
+  it("keeps the cursor inside the deduplicated list when duplicate rows remain on disk", () => {
+    // The sweep reviews [a, b, e, c]; disk still holds two copies of e. The
+    // final batch [e, c] drops c, so the next lap starts again at entry 0.
+    const entriesBefore = ["a", "b", "e", "e", "c"];
+    const entriesAfter = ["a", "b", "e", "e"];
+    assert.equal(nextCursorAfterCommit(2, 2, 0, { entriesBefore, entriesAfter }, true), 0);
+  });
+
+  it("resumes at the first entry after the batch that survived the commit", () => {
+    const entriesBefore = ["p", "d", "x", "d", "s1", "s2"];
+    assert.equal(nextCursorAfterCommit(1, 2, 0, { entriesBefore, entriesAfter: ["p", "d2", "x", "s1", "s2"] }, true), 3);
+    assert.equal(nextCursorAfterCommit(1, 2, 1, { entriesBefore, entriesAfter: ["p", "x", "s1", "s2", "n"] }, true), 2);
+  });
+
+  it("reviews appended additions when the batch reached the end", () => {
+    const entriesBefore = ["a", "b", "c"];
+    const entriesAfter = ["a", "bc", "new"];
+    assert.equal(nextCursorAfterCommit(1, 2, 1, { entriesBefore, entriesAfter }, true), 2);
+    assert.equal(nextCursorAfterCommit(1, 2, 0, { entriesBefore, entriesAfter: ["a", "bc"] }, true), 0);
+    assert.equal(nextCursorAfterCommit(1, 2, 0, { entriesBefore, entriesAfter }, false), 0);
   });
 
   it("reconciles a persisted terminal checkpoint without another model request", async (t) => {
