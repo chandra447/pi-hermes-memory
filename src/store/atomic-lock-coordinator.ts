@@ -72,6 +72,27 @@ function selfIncarnation(): string | null {
   }
   return currentProcessIncarnation;
 }
+
+// A live process keeps its start time, so contended polls can reuse a recent
+// probe instead of spawning ps/powershell inside every lock transaction. A PID
+// reused within the window is still reclaimed once the cached value expires.
+export const INCARNATION_PROBE_CACHE_MS = 5_000;
+export function cacheIncarnationProbe(
+  probe: (pid: number) => string | null,
+  now: () => number = Date.now,
+): (pid: number) => string | null {
+  const cache = new Map<number, { value: string | null; at: number }>();
+  return (pid) => {
+    const time = now();
+    const hit = cache.get(pid);
+    if (hit && time - hit.at < INCARNATION_PROBE_CACHE_MS) return hit.value;
+    const value = probe(pid);
+    if (cache.size >= 256) cache.clear();
+    cache.set(pid, { value, at: time });
+    return value;
+  };
+}
+const probeOtherIncarnation = cacheIncarnationProbe(probeProcessIncarnation);
 const RELEASE_ATTEMPTS = 3;
 // Opportunistic dead-row GC: a row must be older than the grace period before
 // a dead pid makes it collectable (guards against a pid we cannot observe, and
@@ -113,7 +134,7 @@ export class AtomicLockCoordinator {
   constructor(private readonly dbPath: string, options: AtomicLockCoordinatorOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.probeIncarnation = options.probeIncarnation
-      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeProcessIncarnation(pid));
+      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeOtherIncarnation(pid));
     this.incarnation = options.incarnation
       ?? this.probeIncarnation(this.pid)
       ?? null;

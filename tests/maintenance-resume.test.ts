@@ -35,7 +35,7 @@ async function resumePane(root: string) {
   await start;
   try {
     for (const handler of handlers.get('session_start') ?? []) await handler({ reason: 'resume' }, ctx);
-    const deadline = performance.now() + 10000;
+    const deadline = performance.now() + 30000;
     for (;;) {
       const result = await search.execute('search', { query: 'resumeneedle' }, undefined, undefined, ctx);
       if (!result.details.partialCoverage) {
@@ -54,7 +54,7 @@ async function resumePane(root: string) {
 if (process.send && process.argv[2] === 'resume-pane') {
   await resumePane(process.env.PI_CODING_AGENT_DIR!);
 } else {
-  it('shares one changed file among simultaneous resumes with 396 unchanged sessions', { timeout: 30000 }, async t => {
+  it('shares one changed file among simultaneous resumes with 396 unchanged sessions', { timeout: 90000 }, async t => {
     const root = mkdtempSync(join(tmpdir(), 'pi-resume-'));
     t.after(() => rmTestDir(root));
     const dir = join(root, 'sessions', 'workspace');
@@ -81,7 +81,7 @@ if (process.send && process.argv[2] === 'resume-pane') {
     session('pending', 'resumeneedle');
     const panes = Array.from({ length: 4 }, () => {
       const child = fork(import.meta.filename, ['resume-pane'], {
-        execArgv: process.versions.bun ? [] : ['--import', 'tsx'], silent: true, timeout: 20000,
+        execArgv: process.versions.bun ? [] : ['--import', 'tsx'], silent: true, timeout: 60000,
         env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_CODING_AGENT_SESSION_DIR: join(root, 'sessions') },
       });
       let log = '';

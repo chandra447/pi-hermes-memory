@@ -45,7 +45,8 @@ async function sleep(ms: number): Promise<void> {
   await promise;
 }
 
-async function waitForFile(filePath: string, timeoutMs = 10_000): Promise<void> {
+// Windows runners start several tsx workers slowly; these bound hangs, not speed.
+async function waitForFile(filePath: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -103,7 +104,7 @@ function spawnWorker(
     pid: child.pid,
     events,
     stderr: () => stderrText,
-    async waitFor(predicate, timeoutMs = 10_000) {
+    async waitFor(predicate, timeoutMs = 30_000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         const found = events.find(predicate);
@@ -117,7 +118,7 @@ function spawnWorker(
       }
       throw new Error(`timed out waiting for worker event; stderr: ${stderrText}`);
     },
-    async waitForExit(timeoutMs = 15_000) {
+    async waitForExit(timeoutMs = 45_000) {
       const timeout = sleep(timeoutMs).then(() => {
         throw new Error(`worker did not exit in ${timeoutMs}ms; stderr: ${stderrText}`);
       });
