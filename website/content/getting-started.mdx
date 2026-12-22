@@ -94,6 +94,22 @@ To learn the memory tools interactively:
 /learn-memory-tool
 ```
 
+## Free up context in long sessions
+
+Memory carries facts from one session to the next. To make room within a long session, try [pi-shake](https://chandra447.github.io/pi-shake/), a separate extension by the same author. Its `/shake` command replaces old tool output with short pointers that the model can follow to read the original back. It needs Pi 0.87 or later. If you use omp, `/shake` is already built in.
+
+```bash
+pi install npm:@chandra447/pi-shake
+```
+
+A shake can also replace old `memory_search` results. To keep them in the context, add the tool to `~/.pi/agent/pi-shake.json`:
+
+```json title="~/.pi/agent/pi-shake.json"
+{
+  "protectedTools": ["memory_search"]
+}
+```
+
 ## Upgrades
 
 Update the extension with Pi's package commands:

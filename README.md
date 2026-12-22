@@ -44,6 +44,16 @@ Ask the agent to remember something, start a new session and ask for it back. Re
 
 All commands and settings are in the [command reference](https://chandra447.github.io/pi-hermes-memory/commands/) and [configuration reference](https://chandra447.github.io/pi-hermes-memory/configuration/).
 
+## Pairs well with pi-shake
+
+This extension remembers things between sessions. [pi-shake](https://github.com/chandra447/pi-shake), from the same author, makes room within one: `/shake` replaces old tool output with short pointers and keeps your conversation. The model can read any original back.
+
+```bash
+pi install npm:@chandra447/pi-shake
+```
+
+[Try the interactive demo](https://chandra447.github.io/pi-shake/). If you use omp, `/shake` is already built in.
+
 ## Reliability
 
 <a href="https://effect.website/"><picture>
