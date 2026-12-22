@@ -520,8 +520,6 @@ export class MemoryStore {
         if (plannedRaw.some((entry) => this.stripMetadata(entry) !== oldText && this.stripMetadata(entry) === content)) {
           return { ok: false, reason: "unsafe", message: "replacement would duplicate an existing entry" };
         }
-        const replacementError = this.validateWholeEntryReplacement(matches, oldText, content);
-        if (replacementError) return { ok: false, reason: "unsafe", message: replacementError };
         const firstIndex = plannedRaw.findIndex((entry) => this.stripMetadata(entry) === oldText);
         const decoded = this.decodeEntry(matches[0]!);
         const encoded = this.encodeEntry(content, decoded.created, today, decoded.project ?? undefined);
@@ -1200,10 +1198,11 @@ export class MemoryStore {
   }
 
   /**
-   * A replacement always swaps an entire entry. Keep that contract safe for
-   * both individual mutations and atomic plans by refusing a fragment that
-   * omits sibling facts from a multi-fact entry: sibling lines, or sibling
-   * sentences when the whole entry is one line.
+   * A manual replacement swaps an entire entry. Keep that contract safe for
+   * individual mutations and atomic plans by refusing a fragment that omits
+   * sibling facts from a multi-fact entry: sibling lines, or sibling sentences
+   * when the whole entry is one line. Automatic consolidation is exempt: it
+   * replaces exact full presented entries under a mandatory net shrink.
    */
   private validateWholeEntryReplacement(entries: string[], oldText: string, newContent: string): string | undefined {
     for (const entry of entries) {
