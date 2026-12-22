@@ -691,6 +691,43 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.deepEqual(store.getMemoryEntries(), [rewrittenSentence, rewrittenLine]);
     });
 
+    it("preserves each project scope when consolidation shortens identical failure entries", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const shared = `${TEST_MARKER} Prefer pnpm over npm. Run tests before pushing.`;
+      const oldText = `[correction] ${shared}`;
+      const rewritten = `[correction] ${TEST_MARKER} Prefer pnpm; test before push.`;
+      assert.equal((await store.addFailure(shared, { category: "correction", project: "alpha" })).success, true);
+      assert.equal((await store.addFailure(shared, { category: "correction", project: "beta" })).success, true);
+      const snapshot = await store.readTargetForConsolidation("failure");
+      assert.deepEqual(snapshot.entries, [oldText], "identical scoped copies are presented once");
+      assert.equal(snapshot.rawEntries.length, 2);
+
+      const result = await store.commitConsolidationEdits("failure", [
+        { action: "replace", oldText, content: rewritten },
+      ], {
+        expectedRevision: snapshot.revision,
+        presentedEntries: snapshot.entries,
+        cursor: 0,
+        nextCursor: () => 0,
+        nextBatchChars: 800,
+        nextFastSuccesses: 0,
+      });
+
+      assert.equal(result.ok, true, result.ok ? "" : `${result.reason}: ${result.message ?? ""}`);
+      assert.deepEqual(await store.readFailureEntriesForProject("alpha"), [rewritten]);
+      assert.deepEqual(await store.readFailureEntriesForProject("beta"), [rewritten]);
+      const raw = store.getRawEntriesForSync("failure");
+      assert.equal(raw.length, 2, "one rewritten copy per project");
+      assert.deepEqual(
+        raw.map((entry) => entry.match(/project64=([A-Za-z0-9_-]+)/)?.[1]).sort(),
+        [
+          Buffer.from("alpha", "utf-8").toString("base64url"),
+          Buffer.from("beta", "utf-8").toString("base64url"),
+        ],
+      );
+    });
+
     it("rejects consolidation edits with out-of-batch, duplicate, delimiter, unsafe and non-shrinking content", async () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();

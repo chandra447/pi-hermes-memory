@@ -521,11 +521,15 @@ export class MemoryStore {
           return { ok: false, reason: "unsafe", message: "replacement would duplicate an existing entry" };
         }
         const firstIndex = plannedRaw.findIndex((entry) => this.stripMetadata(entry) === oldText);
-        const decoded = this.decodeEntry(matches[0]!);
-        const encoded = this.encodeEntry(content, decoded.created, today, decoded.project ?? undefined);
+        const copies = new Map(matches.map((entry) => {
+          const decoded = this.decodeEntry(entry);
+          return [target === "failure" ? decoded.project : null, decoded] as const;
+        }));
+        const encoded = [...copies.values()].map((decoded) =>
+          this.encodeEntry(content, decoded.created, today, decoded.project ?? undefined));
         plannedRaw = plannedRaw.flatMap((entry, index) => {
           if (this.stripMetadata(entry) !== oldText) return [entry];
-          return index === firstIndex ? [encoded] : [];
+          return index === firstIndex ? encoded : [];
         });
       }
 
