@@ -164,6 +164,16 @@ function retryBackoffMs(retryNumber: number, random: () => number): number {
   return Math.max(0, Math.round(base * jitter));
 }
 
+const MAX_COMMIT_REJECTION_DETAIL_CHARS = 200;
+
+function sanitizeCommitRejectionDetail(message: string | undefined): string {
+  if (!message) return "";
+  const collapsed = message.replace(/\s+/g, " ").trim();
+  return collapsed.length <= MAX_COMMIT_REJECTION_DETAIL_CHARS
+    ? collapsed
+    : `${collapsed.slice(0, MAX_COMMIT_REJECTION_DETAIL_CHARS - 3)}...`;
+}
+
 function terminalWarning(toolTarget: ConsolidationToolTarget, reason: ConsolidationFailureCode): string {
   switch (reason) {
     case "deadline":
@@ -677,6 +687,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
       done: number,
       total: number | undefined,
       warningAllowed: boolean,
+      note?: string,
     ): Effect.fn.Return<TargetSweepOutcome> {
       const terminalNow = yield* Clock.currentTimeMillis;
       const terminalState: ConsolidationCheckpoint = {
@@ -710,7 +721,12 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
         deleteConsolidationCheckpoints(dbManager, identityHash, toolTarget);
       });
       if (isFenceDeferred(finalized)) {
-        return { disposition: "deferred" as const, progressMade, reload: progressMade };
+        return {
+          disposition: "deferred" as const,
+          progressMade,
+          reload: progressMade,
+          ...(note ? { note } : {}),
+        };
       }
       if (finalized === "storage") {
         const progress = report(progressOf("failed", done, total, "storage"));
@@ -720,6 +736,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           progressMade,
           reload: progressMade,
           progress,
+          ...(note ? { note } : {}),
           ...(config.autoConsolidationWarnOnFailure !== false
             ? { warning: terminalWarning(toolTarget, "storage") }
             : {}),
@@ -732,6 +749,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
         progressMade,
         reload: disposition === "consolidated" || progressMade,
         progress,
+        ...(note ? { note } : {}),
         ...(warningAllowed && reason !== undefined && reason !== "cancelled"
           && config.autoConsolidationWarnOnFailure !== false
           ? { warning: terminalWarning(toolTarget, reason) }
@@ -1242,6 +1260,9 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           return { disposition: "deferred" as const, progressMade, reload: progressMade, progress };
         }
         if (commit.reason === "storage") return yield* storageFailure(true);
+        const rejectionDetail = sanitizeCommitRejectionDetail(commit.message);
+        const rejectionNote = `Overflow consolidation for '${toolTarget}' rejected the proposed edits (${commit.reason})`
+          + (rejectionDetail ? `: ${rejectionDetail}` : ".");
         return yield* finishTerminal(
           "failed",
           "invalid",
@@ -1249,6 +1270,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           nextDone,
           state!.progress.total,
           true,
+          rejectionNote,
         );
       }
 
