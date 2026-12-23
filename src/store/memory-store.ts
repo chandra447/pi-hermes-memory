@@ -1215,12 +1215,14 @@ export class MemoryStore {
         (unit) => !unit.includes(oldText) && !newContent.includes(unit),
       );
       if (missingUnits.length > 0) {
+        const originalBody = this.stripMetadata(entry);
         return (
           `Refusing replace: the matched entry has ${units.length} ${unitName}, but 'content' ` +
           `does not include ${missingUnits.length} of them: ${JSON.stringify(missingUnits)}. ` +
           `replace() swaps the WHOLE entry, so 'content' must contain everything you want to ` +
           `keep from it (not just the changed part), or split the entry into separate ` +
-          `single-fact entries first.`
+          `single-fact entries first.\n\nOriginal entry (copy this verbatim into content, then edit):\n"""\n${originalBody}\n"""\n` +
+          `For a lossy rewrite/compression, use memory_remove(old_text) + memory_add(content) instead.`
         );
       }
     }

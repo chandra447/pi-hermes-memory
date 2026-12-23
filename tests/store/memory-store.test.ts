@@ -1069,6 +1069,33 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.deepEqual(store.getMemoryEntries(), [entry]);
     });
 
+    it("includes the full original entry in a fragment replacement refusal", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const entry = "Hub is reachable without a proxy. Prior-art tool: claude_cmr. The old router was removed in MR !7.";
+      await store.add("memory", entry);
+
+      const refused = await store.replace("memory", "Prior-art tool: claude_cmr", "Prior-art tool: claude_cmr (renamed).");
+
+      assert.equal(refused.success, false);
+      assert.ok(refused.error?.includes("Original entry (copy this verbatim into content, then edit):"), "refusal should label the echoed original");
+      assert.ok(refused.error?.includes(entry), "refusal should echo the full original entry");
+      assert.match(refused.error ?? "", /memory_remove\(old_text\) \+ memory_add\(content\)/);
+      assert.deepEqual(store.getMemoryEntries(), [entry]);
+    });
+
+    it("includes the original lines in a multi-line fragment replacement refusal", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.add("user", "Name: Cataldo\nOS: Arch Linux\nPreference: concise replies");
+
+      const refused = await store.replace("user", "Name: Cataldo", "Name: Aldo");
+
+      assert.equal(refused.success, false);
+      assert.ok(refused.error?.includes("Original entry (copy this verbatim into content, then edit):"));
+      assert.ok(refused.error?.includes("Name: Cataldo\nOS: Arch Linux\nPreference: concise replies"));
+    });
+
     it("accepts a one-line multi-sentence replacement that keeps every sibling sentence", async () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
