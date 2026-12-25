@@ -89,6 +89,7 @@ export function registerLearnMemoryCommand(pi: ExtensionAPI): void {
         lines.push("  /memory-index-sessions Import past sessions for search");
         lines.push("  /memory-maintenance   Check progress or pause/resume automatic work in this session");
         lines.push("  /memory-sync-markdown Backfill Markdown memories into SQLite");
+        lines.push("  /memory-reconcile     Report entries that survive only in snapshots");
         lines.push("  /memory-preview-context Show memory policy or legacy prompt blocks");
       }
 

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Memory entry ledger: a capacity eviction or an automatic consolidation drop is recorded as `evict` rather than `remove`, so the tool's own trimming no longer costs the recovery copy its absent-entry preference. Deliberate `remove` still means someone decided the entry goes.
+- The ledger's `at` stamp is now the maximum of the ledger's own highest record time and the clock, so a backwards clock step cannot make a later record lose to an earlier one.
+- Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
+
+### Fixed
+
+- A ledger append that is skipped or fails (blocked rotation, permissions, full disk) now writes `.memory-ledger.stale` naming the identities whose newest record did not land; their recorded removals stop counting until a later append for the identity lands, so a skipped revoke can no longer unlink a re-added entry's only snapshot.
+- An unusable ledger key is reported as a mutation warning and in `/memory-reconcile` instead of silently disabling classification, and the key is never silently replaced.
+- `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.
+
+### Added
+- **Acknowledged writes leave a durable, content-free trail** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): a successful mutation appends one line per entry it added or removed to `<memoryDir>/.memory-ledger.jsonl`, holding an HMAC-SHA-256 of the entry identity under a per-store random key rather than its text. Failed and no-op mutations record nothing, and the file rotates to `.memory-ledger.1.jsonl` at 2 MiB.
+- **`/memory-reconcile` reports entries that survive only in snapshots.** It classifies each snapshot-only entry as removed deliberately, unaccounted (acknowledged and never removed), or unknown, accepts extra archive paths to search for a recoverable copy, and never re-imports anything.
+
+### Changed
+- **Snapshot retention stops preferring reconciled removals** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): an artifact whose only absent entry the ledger recorded as removed no longer displaces a present-only artifact, so the absent-entry preference is spent on entries that were acknowledged and never removed.
+
 ### Fixed
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
 

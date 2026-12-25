@@ -54,6 +54,7 @@ import { registerIndexSessionsCommand } from "./handlers/index-sessions.ts";
 import { registerLearnMemoryCommand } from "./handlers/learn-memory.ts";
 import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } from "./handlers/sync-markdown-memories.ts";
 import { registerPreviewContextCommand } from "./handlers/preview-context.ts";
+import { registerReconcileMemoryCommand } from "./handlers/reconcile-memory.ts";
 import { registerStandingPinCommand } from "./handlers/standing-pin.ts";
 import { isMemoryChildProcess } from "./handlers/pi-child-process.ts";
 import { StandingInstructions } from "./store/standing-instructions.ts";
@@ -564,6 +565,7 @@ export default function (pi: ExtensionAPI) {
   registerSwitchProjectCommand(pi, config);
   registerLearnMemoryCommand(pi);
   registerSyncMarkdownMemoriesCommand(memoryPi, dbManager, globalDir, config.projectsMemoryDir, agentRoot);
+  registerReconcileMemoryCommand(memoryPi, config, globalDir);
   registerPreviewContextCommand(lazy ? pi : memoryPi, store, projectStoreRef, projectNameRef, config, standingStore);
   if (standingStore) registerStandingPinCommand(pi, standingStore);
 
