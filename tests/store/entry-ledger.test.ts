@@ -10,6 +10,8 @@ import {
   MEMORY_LEDGER_FILE,
   MEMORY_LEDGER_MAX_BYTES,
   MEMORY_LEDGER_ROTATED_FILE,
+  MEMORY_LEDGER_STALE_FILE,
+  MemoryLedgerAppendError,
   appendMemoryLedger,
   ensureMemoryLedgerKey,
   memoryLedgerRecord,
@@ -204,5 +206,36 @@ describe("entry ledger", { concurrency: 1 }, () => {
     const healed = await readMemoryLedger(globalDir);
     assert.equal(healed.staleIds.size, 0, "a landed record for the identity clears the marker");
     assert.equal(healed.removed.has(removed.id), false);
+  });
+
+  it("keeps an uninterpretable marker instead of clearing it on the next append", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "remove", "kept removals")]);
+    const markerPath = path.join(globalDir, MEMORY_LEDGER_STALE_FILE);
+    await fs.writeFile(markerPath, '{"at":123,"ids":["aaaa', "utf-8");
+    assert.equal((await readMemoryLedger(globalDir)).staleGlobal, true);
+
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "an unrelated entry")]);
+
+    // "unknown scope" is not "nothing to keep": clearing it would re-trust every
+    // removal the marker was suppressing.
+    await assert.rejects(fs.access(markerPath).then(() => Promise.reject(new Error("marker was cleared"))));
+    const after = await readMemoryLedger(globalDir);
+    assert.equal(after.staleGlobal, true);
+    assert.equal(after.removed.size, 0);
+  });
+
+  it("surfaces an append failure that is neither a key nor a rotation error", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await fs.rm(path.join(globalDir, MEMORY_LEDGER_FILE), { force: true });
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_FILE), { recursive: true });
+
+    await assert.rejects(
+      appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "unwritable ledger")]),
+      MemoryLedgerAppendError,
+    );
+    // The marker is the only durable signal, so it must exist too.
+    const marker = JSON.parse(await fs.readFile(path.join(globalDir, MEMORY_LEDGER_STALE_FILE), "utf-8")) as { ids: string[] };
+    assert.equal(marker.ids.length, 1);
   });
 });

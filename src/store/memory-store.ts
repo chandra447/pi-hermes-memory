@@ -52,6 +52,7 @@ import {
 import {
   MEMORY_LEDGER_FILE,
   MEMORY_LEDGER_STALE_FILE,
+  MemoryLedgerAppendError,
   MemoryLedgerKeyError,
   MemoryLedgerRotationError,
   appendMemoryLedger,
@@ -1527,7 +1528,8 @@ export class MemoryStore {
       this.ledgerStampValue = undefined;
       if (error instanceof MemoryLedgerKeyError) return `Entry ledger unavailable: ${error.message}`;
       if (error instanceof MemoryLedgerRotationError) return "Entry ledger rotation failed; this write was not recorded.";
-      return undefined;
+      if (error instanceof MemoryLedgerAppendError) return error.message;
+      return `Entry ledger append failed; this write was not recorded (${String(error).slice(0, 120)}).`;
     }
   }
 

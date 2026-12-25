@@ -53,6 +53,14 @@ export interface MemoryLedgerState {
 }
 
 /** A key file that exists but cannot be used, so writing records would be silent guesswork. */
+/** Any append that did not land, so the caller can warn instead of staying silent. */
+export class MemoryLedgerAppendError extends Error {
+  constructor(readonly cause: unknown) {
+    super("Entry ledger append failed; this write was not recorded.");
+    this.name = "MemoryLedgerAppendError";
+  }
+}
+
 export class MemoryLedgerKeyError extends Error {
   constructor(readonly status: MemoryLedgerKeyStatus, readonly keyPath: string) {
     super(status === "malformed"
@@ -244,7 +252,9 @@ export async function markMemoryLedgerStale(memoryDir: string, ids: string[], at
   const capped = [...merged].slice(0, STALE_ID_CAP);
   const marker: StaleMarker = { at, ids: capped, global: merged.size > STALE_ID_CAP };
   try {
-    await fs.writeFile(markerPath, JSON.stringify(marker), { mode: 0o600 });
+    const tempPath = `${markerPath}.${process.pid}.tmp`;
+    await fs.writeFile(tempPath, JSON.stringify(marker), { mode: 0o600 });
+    await fs.rename(tempPath, markerPath);
   } catch {
     // The same directory just failed to accept an append, so nothing durable can
     // record the gap; the store stays best-effort, as design.md now states.
@@ -256,7 +266,10 @@ async function clearStaleIds(memoryDir: string, ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   const markerPath = path.join(memoryDir, MEMORY_LEDGER_STALE_FILE);
   const marker = await readStaleMarker(memoryDir);
-  if (marker.ids.length === 0 && !marker.global) return;
+  // A global or unreadable marker means "unknown scope", not "nothing to keep":
+  // clearing it here would silently re-trust every removal it was suppressing.
+  if (marker.global) return;
+  if (marker.ids.length === 0) return;
   const remaining = marker.ids.filter((id) => !ids.includes(id));
   try {
     if (remaining.length === 0) await fs.unlink(markerPath);
@@ -312,7 +325,8 @@ export async function appendMemoryLedger(memoryDir: string, records: MemoryLedge
     // The newest intent is the record that did not land, so a removal already on
     // disk would otherwise outlive a re-add. Name the identities before rethrowing.
     await markMemoryLedgerStale(memoryDir, ids);
-    throw error;
+    if (error instanceof MemoryLedgerRotationError) throw error;
+    throw new MemoryLedgerAppendError(error);
   }
   await clearStaleIds(memoryDir, ids);
 }
