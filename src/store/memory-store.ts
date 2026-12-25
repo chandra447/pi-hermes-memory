@@ -677,12 +677,7 @@ export class MemoryStore {
         return { ok: true, info, pending, ...(warning ? { warning } : {}), finalized };
       });
     } finally {
-      let ledgerWarning: string | undefined;
-      try {
-        ledgerWarning = await this.flushLedgerMutation(buffer);
-      } catch {
-        ledgerWarning = "Entry ledger append failed; this write was not recorded.";
-      }
+      const ledgerWarning = await this.flushLedgerMutation(buffer);
       if (outcome?.ok && ledgerWarning) {
         outcome = { ...outcome, warning: outcome.warning ? `${outcome.warning} ${ledgerWarning}` : ledgerWarning };
       }
@@ -1514,6 +1509,18 @@ export class MemoryStore {
    */
   private async flushLedgerMutation(buffer: PendingLedgerEntry[]): Promise<string | undefined> {
     if (buffer.length === 0) return undefined;
+    try {
+      return await this.appendLedgerBuffer(buffer);
+    } catch {
+      // Total by contract: a ledger failure never changes the tool result, and a
+      // throw here would turn a landed write into a failed one.
+      this.ledgerState = null;
+      this.ledgerStampValue = undefined;
+      return "Entry ledger append failed; this write was not recorded.";
+    }
+  }
+
+  private async appendLedgerBuffer(buffer: PendingLedgerEntry[]): Promise<string | undefined> {
     const pending = buffer.splice(0, buffer.length);
     try {
       const key = await ensureMemoryLedgerKey(this.memoryDir);
@@ -1630,13 +1637,8 @@ export class MemoryStore {
       const result = await this.mutateUnderLock(target, storagePath, plan, signal, buffer);
       return this.withWarning(result, await this.flushLedgerMutation(buffer));
     } catch (error) {
-      // A flush that threw would replace the mutation's own error, so it is
-      // contained here rather than trusted to stay total.
-      try {
-        await this.flushLedgerMutation(buffer);
-      } catch {
-        // The mutation result is the one worth reporting.
-      }
+      // The flush is total by contract, so this cannot mask the mutation's error.
+      await this.flushLedgerMutation(buffer);
       throw error;
     }
   }

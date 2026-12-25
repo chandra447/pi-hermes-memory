@@ -305,4 +305,20 @@ describe("retention classification from the entry ledger", { concurrency: 1 }, (
     assert.equal(result.absentEntryArtifactsRetained, 1);
     assert.equal(await fs.readFile(artifact, "utf-8"), raw);
   });
+
+  it("still reports a landed add when the ledger append itself fails", async () => {
+    // The publish has already happened: a ledger failure must not turn it into a
+    // failed mutation, which is the one promise design.md makes about this path.
+    const store = new MemoryStore(makeConfig());
+    await fs.writeFile(path.join(globalDir, MEMORY_FILE), "", "utf-8");
+    await store.loadFromDisk();
+    await fs.rm(path.join(globalDir, MEMORY_LEDGER_FILE), { force: true });
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_FILE), { recursive: true });
+
+    const result = await store.add("memory", "landed write with a broken ledger");
+
+    assert.equal(result.success, true, "the mutation still resolves");
+    assert.match((result.warnings ?? []).join(" "), /Entry ledger/, "and says the record did not land");
+    assert.match(await fs.readFile(path.join(globalDir, MEMORY_FILE), "utf-8"), /landed write with a broken ledger/);
+  });
 });
