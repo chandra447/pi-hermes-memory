@@ -52,7 +52,6 @@ export interface MemoryLedgerState {
   staleGlobal: boolean;
 }
 
-/** A key file that exists but cannot be used, so writing records would be silent guesswork. */
 /** Any append that did not land, so the caller can warn instead of staying silent. */
 export class MemoryLedgerAppendError extends Error {
   constructor(readonly cause: unknown) {
@@ -61,6 +60,7 @@ export class MemoryLedgerAppendError extends Error {
   }
 }
 
+/** A key file that exists but cannot be used, so writing records would be guesswork. */
 export class MemoryLedgerKeyError extends Error {
   constructor(readonly status: MemoryLedgerKeyStatus, readonly keyPath: string) {
     super(status === "malformed"
@@ -250,7 +250,14 @@ export async function markMemoryLedgerStale(memoryDir: string, ids: string[], at
   const merged = new Set((await readStaleMarker(memoryDir)).ids);
   for (const id of ids) merged.add(id);
   const capped = [...merged].slice(0, STALE_ID_CAP);
-  const marker: StaleMarker = { at, ids: capped, global: merged.size > STALE_ID_CAP };
+  const previous = await readStaleMarker(memoryDir);
+  const marker: StaleMarker = {
+    at,
+    ids: capped,
+    // Naming a few ids cannot restore an unknown scope, so an existing global
+    // flag survives every rewrite.
+    global: previous.global || merged.size > STALE_ID_CAP,
+  };
   try {
     const tempPath = `${markerPath}.${process.pid}.tmp`;
     await fs.writeFile(tempPath, JSON.stringify(marker), { mode: 0o600 });

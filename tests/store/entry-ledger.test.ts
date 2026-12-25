@@ -238,4 +238,21 @@ describe("entry ledger", { concurrency: 1 }, () => {
     const marker = JSON.parse(await fs.readFile(path.join(globalDir, MEMORY_LEDGER_STALE_FILE), "utf-8")) as { ids: string[] };
     assert.equal(marker.ids.length, 1);
   });
+
+  it("never narrows a marker scope when it records another failure", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "remove", "still untrusted")]);
+    const markerPath = path.join(globalDir, MEMORY_LEDGER_STALE_FILE);
+    await fs.writeFile(markerPath, '{"at":123,"ids":["aaaa', "utf-8");
+
+    // A later failure rewrites the marker from the ids it can name; it must keep
+    // the unparsable marker's global scope instead of re-trusting removals.
+    await fs.rm(path.join(globalDir, MEMORY_LEDGER_FILE), { force: true });
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_FILE), { recursive: true });
+    await assert.rejects(appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "another entry")]));
+
+    const marker = JSON.parse(await fs.readFile(markerPath, "utf-8")) as { global: boolean };
+    assert.equal(marker.global, true);
+    assert.equal((await readMemoryLedger(globalDir)).staleGlobal, true);
+  });
 });
