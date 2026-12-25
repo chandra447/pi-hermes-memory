@@ -51,6 +51,9 @@ import {
 } from "./memory-artifacts.ts";
 import {
   MEMORY_LEDGER_FILE,
+  MEMORY_LEDGER_STALE_FILE,
+  MemoryLedgerKeyError,
+  MemoryLedgerRotationError,
   appendMemoryLedger,
   ensureMemoryLedgerKey,
   memoryLedgerRecord,
@@ -91,11 +94,22 @@ export class MemoryMaintenanceError extends Error {
   }
 }
 
-type PlannedMutation = MemoryResult & { nextEntries?: string[] };
+type PendingLedgerEntry = {
+  target: "memory" | "user" | "failure";
+  op: "ack" | "remove" | "evict";
+  raw: string;
+};
+type PlannedMutation = MemoryResult & {
+  nextEntries?: string[];
+  /** Entries this plan dropped to stay within the limit, kept raw so the ledger can hash them. */
+  evictedRaw?: string[];
+};
 type AttemptPin = { before: string[]; entries: string[]; expectedFingerprint: string; publishedFingerprint?: string };
 type PublicationCheck = {
   before: string[];
   after: string[];
+  /** Identities the plan dropped on its own, which are recorded as `evict`, never `remove`. */
+  evictions?: Set<string>;
   publishedFingerprint?: string;
   exactFingerprint?: boolean;
 };
@@ -200,12 +214,10 @@ export class MemoryStore {
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
   private ledgerState: MemoryLedgerState | null = null;
   private ledgerStampValue: string | undefined;
-  private pendingLedgerEntries: Array<{
-    target: "memory" | "user" | "failure";
-    op: "ack" | "remove";
-    raw: string;
-    at: number;
-  }> = [];
+  /** Records one mutation queued; each mutation drains only its own buffer. */
+  private ledgerBuffer(): PendingLedgerEntry[] {
+    return [];
+  }
 
   constructor(private config: MemoryConfig) {}
 
@@ -472,7 +484,10 @@ export class MemoryStore {
     options: ConsolidationCommitOptions,
   ): Promise<ConsolidationCommitOutcome> {
     const storagePath = await this.resolveStoragePath(target);
-    return withMarkdownMutationLock(storagePath, async () => {
+    const buffer = this.ledgerBuffer();
+    let outcome: ConsolidationCommitOutcome | undefined;
+    try {
+      outcome = await withMarkdownMutationLock(storagePath, async () => {
       if (options.signal?.aborted) return { ok: false, reason: "cancelled" };
       if (options.validateOwnership && !(await options.validateOwnership())) {
         return { ok: false, reason: "not-owner" };
@@ -612,6 +627,7 @@ export class MemoryStore {
       try {
         this.setEntries(target, [...plannedRaw]);
         await this.saveToDisk(target);
+        this.recordConsolidationLedger(target, rawEntriesBefore, plannedRaw, buffer);
       } catch (error) {
         delete this.fileFingerprints[storagePath];
         try {
@@ -657,8 +673,35 @@ export class MemoryStore {
           finalized = false;
         }
       }
-      return { ok: true, info, pending, ...(warning ? { warning } : {}), finalized };
-    });
+        return { ok: true, info, pending, ...(warning ? { warning } : {}), finalized };
+      });
+    } finally {
+      const ledgerWarning = await this.flushLedgerMutation(buffer);
+      if (outcome?.ok && ledgerWarning) {
+        outcome = { ...outcome, warning: outcome.warning ? `${outcome.warning} ${ledgerWarning}` : ledgerWarning };
+      }
+    }
+    return outcome ?? { ok: false, reason: "storage" };
+  }
+
+  /**
+   * Record what a consolidation changed. Its drops are the tool rewriting memory on
+   * its own, so they are `evict`; a replacement's new text is a fresh acknowledgement.
+   */
+  private recordConsolidationLedger(
+    target: "memory" | "user" | "failure",
+    beforeRaw: string[],
+    afterRaw: string[],
+    buffer: PendingLedgerEntry[],
+  ): void {
+    const before = new Set(beforeRaw.map((entry) => this.entryIdentity(entry)));
+    const after = new Set(afterRaw.map((entry) => this.entryIdentity(entry)));
+    for (const entry of afterRaw) {
+      if (!before.has(this.entryIdentity(entry))) buffer.push({ target, op: "ack", raw: entry });
+    }
+    for (const entry of beforeRaw) {
+      if (!after.has(this.entryIdentity(entry))) buffer.push({ target, op: "evict", raw: entry });
+    }
   }
 
   // ─── Load from disk ───
@@ -706,7 +749,7 @@ export class MemoryStore {
           stage = "read_failed";
           const liveState = await this.readFileState(filePath);
           stage = "prune_failed";
-          const counts = await this.pruneRecoveryFiles(filePath, 0, liveState.entries, true);
+          const counts = await this.pruneRecoveryFiles(filePath, 0, liveState.entries, true, target);
           totals.absentEntryArtifactsRetained += counts?.absentEntryArtifactsRetained ?? 0;
           totals.absentEntryArtifactsDropped += counts?.absentEntryArtifactsDropped ?? 0;
         });
@@ -887,9 +930,11 @@ export class MemoryStore {
 
     const remaining = [...entries];
     const evictedEntries: string[] = [];
+    const evictedRaw: string[] = [];
 
     while ([...remaining, encoded].join(ENTRY_DELIMITER).length > limit && remaining.length > 0) {
       const evicted = remaining.shift()!;
+      evictedRaw.push(evicted);
       evictedEntries.push(this.stripMetadata(evicted));
     }
 
@@ -900,6 +945,7 @@ export class MemoryStore {
       nextEntries: remaining,
       evicted_entries: evictedEntries,
       evicted_count: evictedEntries.length,
+      evictedRaw,
     };
   }
 
@@ -1399,7 +1445,16 @@ export class MemoryStore {
       try {
         this.ledgerState = await readMemoryLedger(this.memoryDir);
       } catch {
-        this.ledgerState = { acknowledged: new Set(), removed: new Set(), key: null };
+        this.ledgerState = {
+          acknowledged: new Set(),
+          removed: new Set(),
+          evicted: new Set(),
+          key: null,
+          keyStatus: "unreadable",
+          maxAt: 0,
+          staleIds: new Set(),
+          staleGlobal: true,
+        };
       }
       this.ledgerStampValue = stamp;
     }
@@ -1407,12 +1462,16 @@ export class MemoryStore {
   }
 
   private async ledgerStamp(): Promise<string> {
-    try {
-      const state = await fs.stat(path.join(this.memoryDir, MEMORY_LEDGER_FILE));
-      return `${state.size}:${state.mtimeMs}`;
-    } catch {
-      return "missing";
+    const parts: string[] = [];
+    for (const name of [MEMORY_LEDGER_FILE, MEMORY_LEDGER_STALE_FILE]) {
+      try {
+        const state = await fs.stat(path.join(this.memoryDir, name));
+        parts.push(`${state.size}:${state.mtimeMs}`);
+      } catch {
+        parts.push("missing");
+      }
     }
+    return parts.join("|");
   }
 
   /**
@@ -1423,45 +1482,59 @@ export class MemoryStore {
   private recordLedgerMutation(
     target: "memory" | "user" | "failure",
     check: PublicationCheck,
+    buffer: PendingLedgerEntry[],
   ): void {
     const beforeIdentities = new Set(check.before.map((entry) => this.entryIdentity(entry)));
     const afterIdentities = new Set(check.after.map((entry) => this.entryIdentity(entry)));
-    const at = Date.now();
     for (const entry of check.after) {
       if (!beforeIdentities.has(this.entryIdentity(entry))) {
-        this.pendingLedgerEntries.push({ target, op: "ack", raw: entry, at });
+        buffer.push({ target, op: "ack", raw: entry });
       }
     }
     for (const entry of check.before) {
-      if (!afterIdentities.has(this.entryIdentity(entry))) {
-        this.pendingLedgerEntries.push({ target, op: "remove", raw: entry, at });
-      }
+      const identity = this.entryIdentity(entry);
+      if (afterIdentities.has(identity)) continue;
+      // An eviction is the tool trimming for capacity, not a decision to drop the
+      // entry, so it must not cost the recovery copy its absent-entry preference.
+      const op: "remove" | "evict" = check.evictions?.has(identity) ? "evict" : "remove";
+      buffer.push({ target, op, raw: entry });
     }
   }
 
-  /** Best effort: a ledger failure leaves the write acknowledged and its entries unclassified. */
-  private async flushLedgerMutation(): Promise<void> {
-    if (this.pendingLedgerEntries.length === 0) return;
-    const pending = this.pendingLedgerEntries;
-    this.pendingLedgerEntries = [];
+  /**
+   * Best effort: a ledger failure never changes the tool result. A key that exists
+   * but cannot be used is the exception worth a warning, because it disables
+   * classification until someone fixes it.
+   */
+  private async flushLedgerMutation(buffer: PendingLedgerEntry[]): Promise<string | undefined> {
+    if (buffer.length === 0) return undefined;
+    const pending = buffer.splice(0, buffer.length);
     try {
       const key = await ensureMemoryLedgerKey(this.memoryDir);
-      const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw, entry.at));
+      // Stamp from a forced read, not the cache: a cached view can be another
+      // process's, and a later record must never lose to an earlier one.
+      const current = await readMemoryLedger(this.memoryDir);
+      let at = Math.max(Date.now(), current.maxAt + 1);
+      const records = pending.map((entry) => memoryLedgerRecord(key, entry.target, entry.op, entry.raw, at++));
       await appendMemoryLedger(this.memoryDir, records);
       // The reload already includes these lines and resolves them against every
       // other writer by time, so replaying our own ops here would overwrite a
       // newer ack with an older remove.
       await this.loadLedgerState();
-    } catch {
+      return undefined;
+    } catch (error) {
       this.ledgerState = null;
       this.ledgerStampValue = undefined;
+      if (error instanceof MemoryLedgerKeyError) return `Entry ledger unavailable: ${error.message}`;
+      if (error instanceof MemoryLedgerRotationError) return "Entry ledger rotation failed; this write was not recorded.";
+      return undefined;
     }
   }
 
   /** Ledger view for retention: the removed ids and the key that produced them. */
-  private async ledgerRemovals(): Promise<{ removed: Set<string>; key: Buffer | null }> {
+  private async ledgerRemovals(): Promise<{ removed: Set<string>; key: Buffer | null; stale: boolean }> {
     const state = await this.loadLedgerState();
-    return { removed: state.removed, key: state.key };
+    return { removed: state.removed, key: state.key, stale: state.staleGlobal };
   }
 
   private publishedChangesSurvive(before: string[], after: string[], current: string[]): boolean {
@@ -1510,14 +1583,15 @@ export class MemoryStore {
     target: "memory" | "user" | "failure",
     storagePath: string,
     result: MemoryResult,
-    verification?: PublicationCheck,
+    verification: PublicationCheck | undefined,
+    buffer: PendingLedgerEntry[],
   ): Promise<MemoryResult> {
     const state = await this.readFileState(storagePath);
     const verified = result.success && verification
       ? this.verifyPublication(target, result, state, verification)
       : result;
     if (verified.success && verification) {
-      this.recordLedgerMutation(target, verification);
+      this.recordLedgerMutation(target, verification, buffer);
     }
     this.setEntries(target, [...new Set(state.entries)]);
     this.fileFingerprints[storagePath] = state.fingerprint;
@@ -1544,18 +1618,32 @@ export class MemoryStore {
     signal?: AbortSignal,
   ): Promise<MemoryResult> {
     const storagePath = await this.resolveStoragePath(target);
+    const buffer = this.ledgerBuffer();
     try {
-      return await this.mutateUnderLock(target, storagePath, plan, signal);
-    } finally {
-      await this.flushLedgerMutation();
+      const result = await this.mutateUnderLock(target, storagePath, plan, signal, buffer);
+      return this.withWarning(result, await this.flushLedgerMutation(buffer));
+    } catch (error) {
+      await this.flushLedgerMutation(buffer);
+      throw error;
     }
+  }
+
+  private withWarning(result: MemoryResult, warning: string | undefined): MemoryResult {
+    if (!warning || !result.success) return result;
+    return {
+      ...result,
+      message: result.message ? `${result.message} Warning: ${warning}` : warning,
+      warning,
+      warnings: [...(result.warnings ?? []), warning],
+    };
   }
 
   private async mutateUnderLock(
     target: "memory" | "user" | "failure",
     storagePath: string,
     plan: (entries: string[]) => PlannedMutation,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    buffer: PendingLedgerEntry[],
   ): Promise<MemoryResult> {
     return withMarkdownMutationLock(storagePath, async () => {
       for (let attempt = 0; ; attempt++) {
@@ -1566,7 +1654,7 @@ export class MemoryStore {
           await this.syncTargetFromDiskIfChanged(target);
           const before = [...this.entriesFor(target)];
           const expectedFingerprint = this.fileFingerprints[storagePath] ?? "missing";
-          const { nextEntries, ...result } = plan(before);
+          const { nextEntries, evictedRaw, ...result } = plan(before);
           if (!nextEntries) {
             if (result.success) {
               return await this.finalizeTargetMutation(target, storagePath, result, {
@@ -1574,9 +1662,9 @@ export class MemoryStore {
                 after: before,
                 publishedFingerprint: expectedFingerprint,
                 exactFingerprint: true,
-              });
+              }, buffer);
             }
-            return await this.finalizeTargetMutation(target, storagePath, result);
+            return await this.finalizeTargetMutation(target, storagePath, result, undefined, buffer);
           }
 
           const pin: AttemptPin = {
@@ -1591,8 +1679,9 @@ export class MemoryStore {
           const finalized = await this.finalizeTargetMutation(target, storagePath, result, {
             before,
             after: nextEntries,
+            evictions: new Set((evictedRaw ?? []).map((entry) => this.entryIdentity(entry))),
             publishedFingerprint,
-          });
+          }, buffer);
 
           if (finalized.success) {
             if (this.capEnforced) {
@@ -1612,14 +1701,14 @@ export class MemoryStore {
                 success: false,
                 error: "Memory mutation cancelled.",
                 error_code: "cancelled",
-              });
+              }, undefined, buffer);
             }
             if (attempt >= MAX_EXTERNAL_WRITE_RETRIES) {
               return await this.finalizeTargetMutation(target, storagePath, {
                 success: false,
                 error: "Memory file changed repeatedly during this update. No external changes were overwritten. If you edited the file manually, re-run the memory tool or /memory-sync-markdown after the file is stable.",
                 error_code: "write_conflict",
-              });
+              }, undefined, buffer);
             }
             continue;
           }
@@ -1657,7 +1746,7 @@ export class MemoryStore {
       if (currentState.fingerprint !== expectedFingerprint) {
         throw new ExternalMemoryWriteConflict();
       }
-      await this.pruneRecoveryFiles(filePath, currentState.size, currentState.entries);
+      await this.pruneRecoveryFiles(filePath, currentState.size, currentState.entries, false, target);
 
       if (expectedFingerprint === "missing") {
         try {
@@ -1747,7 +1836,7 @@ export class MemoryStore {
       }
       // Enforce the cap again after publishing the displaced snapshot. An
       // individual source file can be larger than the entire recovery budget.
-      await this.pruneRecoveryFiles(filePath, 0, publishedState.entries);
+      await this.pruneRecoveryFiles(filePath, 0, publishedState.entries, false, target);
     } catch (err) {
       try { await fs.unlink(tmpPath); } catch { /* ignore */ }
       throw err;
@@ -1862,7 +1951,7 @@ export class MemoryStore {
     artifactPath: string,
     target: "memory" | "user" | "failure",
     liveKeys: Set<string>,
-    ledgerRemovals: () => Promise<{ removed: Set<string>; key: Buffer | null }>,
+    ledgerRemovals: () => Promise<{ removed: Set<string>; key: Buffer | null; stale: boolean }>,
     strict = false,
   ): Promise<boolean> {
     try {
@@ -1872,8 +1961,8 @@ export class MemoryStore {
       const entries = this.decodeArtifactEntries(raw);
       const absent = entries.filter((entry) => !liveKeys.has(this.entryIdentity(entry)));
       if (absent.length === 0) return false;
-      const { removed, key } = await ledgerRemovals();
-      if (!key) return true;
+      const { removed, key, stale } = await ledgerRemovals();
+      if (!key || stale) return true;
       return absent.some((entry) => !removed.has(memoryEntryId(key, target, entry)));
     } catch (error) {
       if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -1882,13 +1971,6 @@ export class MemoryStore {
   }
 
   /** Map a store file to its ledger target; the ledger id includes the target. */
-  private ledgerTargetFor(filePath: string): "memory" | "user" | "failure" {
-    const name = path.basename(filePath);
-    if (name === USER_FILE) return "user";
-    if (name === FAILURE_FILE) return "failure";
-    return "memory";
-  }
-
   private async pruneArtifactCandidates(
     candidates: Array<{ path: string; state: { mtimeMs: number; size: number } }>,
     target: "memory" | "user" | "failure",
@@ -1957,9 +2039,10 @@ export class MemoryStore {
 
   private async pruneRecoveryFiles(
     filePath: string,
-    upcomingBytes = 0,
-    liveEntries?: string[],
-    strict = false,
+    upcomingBytes: number,
+    liveEntries: string[] | undefined,
+    strict: boolean,
+    target: "memory" | "user" | "failure",
   ): Promise<RecoveryPruneCounts> {
     const counts: RecoveryPruneCounts = { absentEntryArtifactsRetained: 0, absentEntryArtifactsDropped: 0 };
     const directory = path.dirname(filePath);
@@ -2004,7 +2087,6 @@ export class MemoryStore {
         }
       }
 
-      const ledgerTarget = this.ledgerTargetFor(filePath);
       const liveKeys = new Set((liveEntries ?? []).map((entry) => this.entryIdentity(entry)));
       const retiredNames = (await fs.readdir(directory)).filter((name) => retiredPattern.test(name));
       const retired = await Promise.all(retiredNames.map(async (name) => {
@@ -2021,7 +2103,7 @@ export class MemoryStore {
       const candidates = retired
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort((left, right) => right.state.mtimeMs - left.state.mtimeMs);
-      const retiredCounts = await this.pruneArtifactCandidates(candidates, ledgerTarget, liveKeys, {
+      const retiredCounts = await this.pruneArtifactCandidates(candidates, target, liveKeys, {
         maxCount: RETIRED_RECOVERY_MAX_COUNT,
         maxBytes: RETIRED_RECOVERY_MAX_BYTES,
         ageCutoffMs: maxAgeCutoff,
@@ -2044,7 +2126,7 @@ export class MemoryStore {
       const conflictCandidates = conflicts
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort((left, right) => right.state.mtimeMs - left.state.mtimeMs);
-      const conflictCounts = await this.pruneArtifactCandidates(conflictCandidates, ledgerTarget, liveKeys, {
+      const conflictCounts = await this.pruneArtifactCandidates(conflictCandidates, target, liveKeys, {
         maxCount: CONFLICT_MAX_COUNT,
         maxBytes: CONFLICT_MAX_BYTES,
         ageCutoffMs: conflictMaxAgeCutoff,

@@ -4,6 +4,8 @@
  * `.conflict-*` snapshot is classified with the entry ledger:
  *
  * - removed: the tool recorded a deliberate removal of that entry
+ * - evicted: the tool dropped it on its own (capacity, consolidation), so the copy
+ *   was kept and the drop is recorded rather than assumed
  * - unaccounted: the tool acknowledged the entry and never removed it
  * - unknown: no ledger record, so provenance is genuinely unknown
  *
@@ -27,7 +29,7 @@ import {
   memoryEntryId,
   memoryEntryIdentity,
 } from "./memory-artifacts.ts";
-import { readMemoryLedger } from "./entry-ledger.ts";
+import { MEMORY_LEDGER_KEY_FILE, readMemoryLedger, type MemoryLedgerKeyStatus } from "./entry-ledger.ts";
 import { listMemoryStoreDirs } from "./recovery-maintenance.ts";
 
 const ARTIFACT_READ_MAX_BYTES = 8 * 1024 * 1024;
@@ -41,7 +43,7 @@ const TARGET_FILES: Record<MemoryTarget, string> = {
   failure: FAILURE_FILE,
 };
 
-export type ReconcileClassification = "removed" | "unaccounted" | "unknown";
+export type ReconcileClassification = "removed" | "evicted" | "unaccounted" | "unknown";
 
 export interface ReconcileFailure {
   path: string;
@@ -62,12 +64,15 @@ export interface ReconcileStoreReport {
   liveEntries: number;
   findings: ReconcileFinding[];
   failures: ReconcileFailure[];
+  /** State of the store's ledger, so a disabled or lagging feature is visible here. */
+  ledgerKey: { status: MemoryLedgerKeyStatus; path: string; stale: { global: boolean; ids: number } };
 }
 
 export interface ReconcileTotals {
   stores: number;
   snapshotOnly: number;
   removed: number;
+  evicted: number;
   unaccounted: number;
   unknown: number;
   archived: number;
@@ -149,8 +154,19 @@ async function reconcileStore(
   label: string,
   archiveIdentities: Set<string>,
 ): Promise<ReconcileStoreReport> {
-  const report: ReconcileStoreReport = { dir, label, liveEntries: 0, findings: [], failures: [] };
   const ledger = await readMemoryLedger(dir);
+  const report: ReconcileStoreReport = {
+    dir,
+    label,
+    liveEntries: 0,
+    findings: [],
+    failures: [],
+    ledgerKey: {
+      status: ledger.keyStatus,
+      path: path.join(dir, MEMORY_LEDGER_KEY_FILE),
+      stale: { global: ledger.staleGlobal, ids: ledger.staleIds.size },
+    },
+  };
   let names: string[] = [];
   try {
     names = await fs.readdir(dir);
@@ -198,9 +214,11 @@ async function reconcileStore(
           preview: preview(entry),
           classification: id !== null && ledger.removed.has(id)
             ? "removed"
-            : id !== null && ledger.acknowledged.has(id)
-              ? "unaccounted"
-              : "unknown",
+            : id !== null && ledger.evicted.has(id)
+              ? "evicted"
+              : id !== null && ledger.acknowledged.has(id)
+                ? "unaccounted"
+                : "unknown",
           artifacts: [name],
           archives: archiveIdentities.has(identity) ? ["archive"] : [],
         });
@@ -226,6 +244,7 @@ export async function reconcileMemoryArtifacts(options: ReconcileOptions): Promi
     stores: stores.length,
     snapshotOnly: 0,
     removed: 0,
+    evicted: 0,
     unaccounted: 0,
     unknown: 0,
     archived: 0,

@@ -27,7 +27,21 @@ A successful mutation SHALL append one line per entry identity it added or remov
 
 #### Scenario: Failed rotation skips the append
 - **WHEN** the rotation rename fails twice, for example because a held-open handle blocks it
-- **THEN** the record is not appended and the ledger does not grow past its bound
+- **THEN** the record is not appended, the ledger does not grow past its bound, and the identities that record named are marked stale in `<memoryDir>/.memory-ledger.stale`
+- **AND** a removal already on disk for a stale identity stops counting until a later append for that identity lands
+
+#### Scenario: A tool-initiated drop is recorded as evict
+- **WHEN** a capacity eviction or a consolidation rewrite drops an entry without a per-entry instruction
+- **THEN** the ledger records `op: evict` for that identity, a consolidation's replacement text also records `ack`, and an evicted identity keeps the absent-entry preference
+- **AND** the record keeps `v: 1`, because a reader that predates `evict` skips one line instead of skipping every line
+
+#### Scenario: A record time never goes backwards
+- **WHEN** the wall clock steps backwards between two records for one identity, or they share a millisecond
+- **THEN** the later append still carries the higher `at`, stamped as the maximum of the ledger's own highest `at` and the clock
+
+#### Scenario: An unusable key is reported, not replaced
+- **WHEN** `.memory-ledger.key` exists but is not 64 hex characters or cannot be read
+- **THEN** the mutation still succeeds and carries a warning naming the key, the key is left untouched, and `/memory-reconcile` reports that the ledger is disabled for that store
 
 ## MODIFIED Requirements
 
@@ -49,6 +63,14 @@ Before retention unlinks a retired or conflict artifact, the store SHALL compare
 #### Scenario: Classification follows the live file's target
 - **WHEN** a USER.md or failures.md snapshot holds an entry absent from that live file
 - **THEN** the entry is compared under `user` or `failure`, not `memory`, so an unrecorded removal stays absent and a recorded one is reconciled
+
+#### Scenario: A linked store file keeps its own target
+- **WHEN** USER.md is a symlink whose target has a different basename
+- **THEN** retention still compares that file's entries under `user`, because the target is passed down from the caller rather than derived from the resolved path
+
+#### Scenario: A stale marker keeps copies
+- **WHEN** the ledger marker names an identity whose newest record may not have landed
+- **THEN** retention treats that identity's absence as unexplained and keeps the artifact, and the report shows the stale scope
 
 #### Scenario: Hard age limit still removes absent-entry artifact
 - **WHEN** a retired or conflict artifact older than 30 days contains an entry absent from the live file

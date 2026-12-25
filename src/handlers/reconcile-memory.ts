@@ -16,6 +16,7 @@ export function formatReconcileReport(report: ReconcileReport): string {
   output += `├─ Stores scanned: ${totals.stores}\n`;
   output += `├─ Snapshot-only entries: ${totals.snapshotOnly}\n`;
   output += `├─ Removed deliberately (recorded): ${totals.removed}\n`;
+  output += `├─ Evicted by the tool (recorded, copy kept): ${totals.evicted}\n`;
   output += `├─ Unaccounted (acknowledged, no recorded removal): ${totals.unaccounted}\n`;
   output += `├─ Unknown provenance: ${totals.unknown}\n`;
   output += `└─ Recoverable from an archive: ${totals.archived}\n`;
@@ -35,6 +36,26 @@ export function formatReconcileReport(report: ReconcileReport): string {
     }
     if (unaccounted.length > MAX_LISTED_ENTRIES) {
       output += `└─ ... and ${unaccounted.length - MAX_LISTED_ENTRIES} more\n`;
+    }
+  }
+
+  const staleStores = report.stores.filter((store) => store.ledgerKey.stale.global || store.ledgerKey.stale.ids > 0);
+  if (staleStores.length > 0) {
+    output += `\n⚠️ Entry ledger is behind in ${staleStores.length} store(s): a record did not land, so the removals it names are not trusted.\n`;
+    for (const store of staleStores) {
+      const scope = store.ledgerKey.stale.global
+        ? "every removal"
+        : `${store.ledgerKey.stale.ids} identities`;
+      output += `└─ [${store.label}] ${scope} classified unknown until an append for those identities lands\n`;
+    }
+  }
+
+  const brokenKeys = report.stores.filter((store) =>
+    store.ledgerKey.status === "malformed" || store.ledgerKey.status === "unreadable");
+  if (brokenKeys.length > 0) {
+    output += `\n⚠️ Entry ledger disabled in ${brokenKeys.length} store(s), so every classification above is unknown:\n`;
+    for (const store of brokenKeys) {
+      output += `└─ [${store.label}] ${store.ledgerKey.path} is ${store.ledgerKey.status === "malformed" ? "not 64 hex characters" : "unreadable"}\n`;
     }
   }
 

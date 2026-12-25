@@ -184,4 +184,25 @@ describe("entry ledger", { concurrency: 1 }, () => {
     );
     assert.equal((await fs.stat(path.join(globalDir, MEMORY_LEDGER_FILE))).size, growing.length);
   });
+
+  it("names the identities of a skipped append, and heals them on a later one", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    const removed = memoryLedgerRecord(key, "memory", "remove", "re-added after removal");
+    await appendMemoryLedger(globalDir, [removed]);
+
+    const filler = `${JSON.stringify({ v: 1, at: 1, op: "ack", target: "memory", id: "a".repeat(64) })}\n`;
+    await fs.writeFile(path.join(globalDir, MEMORY_LEDGER_FILE), filler.repeat(Math.ceil(MEMORY_LEDGER_MAX_BYTES / filler.length)), "utf-8");
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_ROTATED_FILE), { recursive: true });
+    await assert.rejects(appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "re-added after removal")]));
+
+    const stale = await readMemoryLedger(globalDir);
+    assert.equal(stale.staleIds.has(removed.id), true, "the identity whose newest record did not land is named");
+    assert.equal(stale.removed.has(removed.id), false, "its removal stops counting while the ledger is behind");
+
+    await fs.rm(path.join(globalDir, MEMORY_LEDGER_ROTATED_FILE), { recursive: true, force: true });
+    await appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "re-added after removal", Date.now() + 1000)]);
+    const healed = await readMemoryLedger(globalDir);
+    assert.equal(healed.staleIds.size, 0, "a landed record for the identity clears the marker");
+    assert.equal(healed.removed.has(removed.id), false);
+  });
 });

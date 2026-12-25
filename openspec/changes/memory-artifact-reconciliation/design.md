@@ -52,3 +52,13 @@ file, which is exactly the case being diagnosed.
 No migration. Existing stores have no ledger; their snapshot entries report as unknown and retention
 keeps its current behavior until the first recorded removal. Rollback is deleting the sidecar and the
 command registration.
+
+## Review-round amendments (2026-12-24)
+
+- **`evict` is a third op, not a version bump.** Capacity eviction and consolidation drops are tool-initiated, so recording them as `remove` would treat a size policy as a decision and let retention prune the last copy of an evicted entry. `evict` keeps the absent-entry preference and gets its own informational total in the report; the record stays `v: 1`, so a reader that predates the op skips one line instead of every line.
+- **A skipped append is a lost revoke.** "A ledger failure never changes the tool result" holds, but "a failed append degrades to unknown" holds only for identities with no prior `remove`. A re-add whose `ack` is skipped leaves the older `remove` in force, so a failed append now writes `.memory-ledger.stale` naming those identities; readers stop trusting their removal until a later append for the identity lands.
+  - Residual, stated rather than implied: if the marker write also fails (the same directory just refused the append), nothing durable says the ledger is behind and the store stays best-effort exactly as before.
+  - A marker that never clears is a permanent partial disable, so it is surfaced as a mutation warning and as a `/memory-reconcile` warning with its scope.
+- **Ordering is the ledger's own clock, not the wall clock.** New records are stamped `max(Date.now(), highest_at_in_ledger + 1)` from a forced read, so a backwards clock step and a same-millisecond tie cannot invert an append order.
+- **The target is passed down, not derived.** `resolveStoragePath` canonicalises, so a symlinked `USER.md` reached retention with the target file's basename and fell through to `memory`; a memory-side removal of the same text could then suppress retention for the user file. Callers know the logical target, so they pass it to `pruneRecoveryFiles` and `artifactHasAbsentEntry`.
+- **Ledger reads are stamped.** A rotation between the rotated and current reads can skip a whole generation, leaving an older removal over a newer acknowledgement, so both generations' identity is compared before and after the read and the read is retried once; a still-moving read keeps nothing, which classifies as unknown.
