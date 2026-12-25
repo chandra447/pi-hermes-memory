@@ -255,4 +255,20 @@ describe("entry ledger", { concurrency: 1 }, () => {
     assert.equal(marker.global, true);
     assert.equal((await readMemoryLedger(globalDir)).staleGlobal, true);
   });
+
+  it("keeps one marker read per failure so a concurrent write cannot be split", async () => {
+    const key = await ensureMemoryLedgerKey(globalDir);
+    const markerPath = path.join(globalDir, MEMORY_LEDGER_STALE_FILE);
+    // A global marker with one named id: both survive the rewrite, which is only
+    // true if the merge and the scope come from the same read.
+    await fs.writeFile(markerPath, JSON.stringify({ at: 5, ids: ["keep-me"], global: true }), "utf-8");
+    await fs.rm(path.join(globalDir, MEMORY_LEDGER_FILE), { force: true });
+    await fs.mkdir(path.join(globalDir, MEMORY_LEDGER_FILE), { recursive: true });
+
+    await assert.rejects(appendMemoryLedger(globalDir, [memoryLedgerRecord(key, "memory", "ack", "new failure")]));
+
+    const marker = JSON.parse(await fs.readFile(markerPath, "utf-8")) as { ids: string[]; global: boolean };
+    assert.equal(marker.global, true);
+    assert.equal(marker.ids.includes("keep-me"), true, "the earlier id is not dropped by a second read");
+  });
 });

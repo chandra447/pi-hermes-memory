@@ -247,10 +247,10 @@ async function readStaleMarker(memoryDir: string): Promise<StaleMarker> {
  */
 export async function markMemoryLedgerStale(memoryDir: string, ids: string[], at = Date.now()): Promise<void> {
   const markerPath = path.join(memoryDir, MEMORY_LEDGER_STALE_FILE);
-  const merged = new Set((await readStaleMarker(memoryDir)).ids);
+  const previous = await readStaleMarker(memoryDir);
+  const merged = new Set(previous.ids);
   for (const id of ids) merged.add(id);
   const capped = [...merged].slice(0, STALE_ID_CAP);
-  const previous = await readStaleMarker(memoryDir);
   const marker: StaleMarker = {
     at,
     ids: capped,

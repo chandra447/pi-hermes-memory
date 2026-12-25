@@ -677,7 +677,12 @@ export class MemoryStore {
         return { ok: true, info, pending, ...(warning ? { warning } : {}), finalized };
       });
     } finally {
-      const ledgerWarning = await this.flushLedgerMutation(buffer);
+      let ledgerWarning: string | undefined;
+      try {
+        ledgerWarning = await this.flushLedgerMutation(buffer);
+      } catch {
+        ledgerWarning = "Entry ledger append failed; this write was not recorded.";
+      }
       if (outcome?.ok && ledgerWarning) {
         outcome = { ...outcome, warning: outcome.warning ? `${outcome.warning} ${ledgerWarning}` : ledgerWarning };
       }
@@ -1529,7 +1534,7 @@ export class MemoryStore {
       if (error instanceof MemoryLedgerKeyError) return `Entry ledger unavailable: ${error.message}`;
       if (error instanceof MemoryLedgerRotationError) return "Entry ledger rotation failed; this write was not recorded.";
       if (error instanceof MemoryLedgerAppendError) return error.message;
-      return `Entry ledger append failed; this write was not recorded (${String(error).slice(0, 120)}).`;
+      return "Entry ledger append failed; this write was not recorded.";
     }
   }
 
@@ -1625,7 +1630,13 @@ export class MemoryStore {
       const result = await this.mutateUnderLock(target, storagePath, plan, signal, buffer);
       return this.withWarning(result, await this.flushLedgerMutation(buffer));
     } catch (error) {
-      await this.flushLedgerMutation(buffer);
+      // A flush that threw would replace the mutation's own error, so it is
+      // contained here rather than trusted to stay total.
+      try {
+        await this.flushLedgerMutation(buffer);
+      } catch {
+        // The mutation result is the one worth reporting.
+      }
       throw error;
     }
   }
