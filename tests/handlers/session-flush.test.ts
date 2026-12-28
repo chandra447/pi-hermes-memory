@@ -1235,5 +1235,31 @@ describe("shutdown flush budget", () => {
     assert.ok(projectSection.includes("prj-9:"));
     assert.ok(!projectSection.includes("prj-0:"));
   });
-});
 
+  it("leaves tool output out of the flush conversation without using window slots", async () => {
+    const message = (role: string, text: string) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+    const branch = [
+      message("user", "please drop that rule"),
+      message("assistant", "dropping it"),
+      message("toolResult", "DELETED_ENTRY first"),
+      message("toolResult", "DELETED_ENTRY second"),
+    ];
+    setupSessionFlush(
+      mockPi.pi,
+      mockStore,
+      null,
+      defaultConfig({ reviewTransport: "direct", flushRecentMessages: 2 }),
+      null,
+      null,
+      makeDirectDeps({ ok: true, appliedCount: 0 }),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, { sessionManager: { getBranch: () => branch } });
+
+    assert.equal(directCalls.length, 1);
+    const { userPrompt } = directCalls[0][3] as { userPrompt: string };
+    assert.match(userPrompt, /\[USER\]: please drop that rule\n\n\[ASSISTANT\]: dropping it/);
+    assert.doesNotMatch(userPrompt, /DELETED_ENTRY/);
+  });
+});

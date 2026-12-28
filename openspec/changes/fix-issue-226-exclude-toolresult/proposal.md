@@ -2,7 +2,7 @@
 
 Deleted memory entries echoed in tool output (such as `memory_search` or `memory_remove` results) are currently labeled `[ASSISTANT]` and fed into background review, session flush, and correction detection, allowing auto-capture to re-materialize deleted entries (#226).
 
-Tier: mini. Capabilities: `background-review`. Not breaking. (Uses a `MODIFIED` delta on `background-review/Conversation snapshot for review` because the existing requirement explicitly included tool-result messages; maintainer approval is noted for the delta.)
+Tier: full, because one shared collector changes three capabilities: `background-review`, `session-flush`, `correction-detection`. Not breaking. `background-review/Conversation snapshot for review` explicitly included tool-result messages, so its delta is `MODIFIED`; the maintainer approved it on 2026-12-28.
 
 ## What Changes
 
@@ -18,11 +18,13 @@ None.
 ### Modified Capabilities
 
 - `background-review`: update "Conversation snapshot for review" so `toolResult` messages are excluded instead of prefixed with `[ASSISTANT]: `.
+- `session-flush`: exclude tool output from the flush conversation.
+- `correction-detection`: exclude tool output from the recent conversation.
 
 ## Impact
 
 - **Code**: `src/handlers/message-parts.ts`.
-- **Tests**: `tests/handlers/message-parts.test.ts` (new), `tests/handlers/background-review.test.ts`.
+- **Tests**: `tests/handlers/message-parts.test.ts` (new), `tests/handlers/background-review.test.ts`, `tests/handlers/session-flush.test.ts`, `tests/handlers/correction-detector.test.ts`.
 
 ## Out of scope
 
