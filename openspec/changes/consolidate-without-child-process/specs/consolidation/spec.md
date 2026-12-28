@@ -8,8 +8,14 @@ Outside policy-only overflow sweeps, on a host that cannot start a memory child 
 - **THEN** consolidation runs in-process with the session's model and no child process is started
 
 #### Scenario: Unsuccessful completion reports its reason
-- **WHEN** the in-process completion fails or applies no operation on such a host
+- **WHEN** the in-process completion reports a failure or applies no operation on such a host
 - **THEN** consolidation returns `consolidated: false` with `In-process consolidation freed no space: <reason>`
+- **AND** no child process is started
+
+#### Scenario: Empty or thrown completion
+- **WHEN** the in-process completion is an empty response or throws on such a host
+- **THEN** an empty response returns `consolidated: false` with an error that the model returned an empty completion
+- **AND** a thrown error returns `consolidated: false` with `Consolidation failed: <message>`, or `deferred: true` when the session context is stale
 - **AND** no child process is started
 
 #### Scenario: Concurrent consolidations of one target

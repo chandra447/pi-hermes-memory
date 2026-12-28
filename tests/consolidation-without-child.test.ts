@@ -12,17 +12,35 @@ it("a full store on a compiled host consolidates with the session model and star
   const handlers: Record<string, Array<(event: any, ctx: any) => unknown>> = {};
   const tools: Record<string, { execute: (...args: any[]) => Promise<any> }> = {};
   const execCalls: unknown[] = [];
+  const requests: string[] = [];
   const ctx = {
     cwd: agentRoot,
-    model: undefined,
-    modelRegistry: { getAvailable: () => [], getAll: () => [] },
+    model: undefined as Record<string, unknown> | undefined,
+    modelRegistry: {
+      getAvailable: () => [],
+      getAll: () => [],
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key", headers: undefined }),
+      hasConfiguredAuth: () => true,
+      isUsingOAuth: () => false,
+      streamSimple(_model: unknown, request: { messages: unknown[] }) {
+        requests.push(JSON.stringify(request.messages));
+        const letter = requests.length === 1 ? "a" : "b";
+        const operations = [
+          { action: "remove", target: "memory", old_text: letter.repeat(20) },
+          { action: "add", target: "memory", content: `merged ${letter}` },
+        ];
+        return {
+          result: async () => ({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ operations }) }] }),
+        };
+      },
+    },
     sessionManager: { getBranch: () => [], getSessionFile: () => undefined },
     ui: { notify() {}, setStatus() {} },
   };
   try {
     await fs.writeFile(path.join(agentRoot, "hermes-memory-config.json"), JSON.stringify({
       memoryMode: "legacy-inject",
-      memoryCharLimit: 200,
+      memoryCharLimit: 300,
       overflowGraceMs: 0,
       reviewEnabled: false,
       flushOnCompact: false,
@@ -48,6 +66,18 @@ it("a full store on a compiled host consolidates with the session model and star
     assert.equal(refused.details.success, false);
     // The session has no model, which only the in-process path reports.
     assert.match(JSON.stringify(refused.details), /In-process consolidation freed no space: no_model/);
+
+    ctx.model = { id: "test-model", provider: "test", api: "openai-completions", baseUrl: "http://127.0.0.1:9", reasoning: false, contextWindow: 32_000, maxTokens: 1_000 };
+    const saved = await add("b".repeat(120));
+    assert.equal(saved.details.success, true, JSON.stringify(saved.details));
+    // A second overflow can only consolidate if the first released its lock.
+    const savedAgain = await add("c".repeat(120));
+    assert.equal(savedAgain.details.success, true, JSON.stringify(savedAgain.details));
+
+    const memory = await fs.readFile(path.join(agentRoot, "pi-hermes-memory", "MEMORY.md"), "utf8");
+    assert.deepEqual(memory.split("\n§\n").map((entry) => entry.replace(/ <!--.*/, "")), ["merged a", "merged b", "c".repeat(120)]);
+    assert.equal(requests.length, 2);
+    assert.match(requests[0], /a{120}/);
     assert.equal(execCalls.length, 0);
   } finally {
     process.argv[1] = previousEntry;

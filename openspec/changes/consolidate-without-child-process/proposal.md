@@ -11,7 +11,7 @@ Tier: mini. Capabilities: `consolidation`. Not breaking.
 - Failures report why no space was freed, without attempting a child process.
 - Hosts that can start a child process behave as before.
 
-The existing requirement said automatic consolidation never uses direct transport, so the delta modifies it. The maintainer chose the in-process direction on #211.
+The existing requirement said automatic consolidation never uses direct transport, so the delta modifies it. The maintainer chose the in-process direction on #211 and approved the delta on 2026-12-28.
 
 ## Capabilities
 
