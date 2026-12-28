@@ -25,6 +25,8 @@ interface WorkerConfig {
   freezeTimeoutMs?: number;
 }
 
+import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.ts';
+if ((globalThis as { __OLD_RENEW?: boolean }).__OLD_RENEW) AtomicLockCoordinator.prototype.isCurrentOwner = () => false;
 const config = JSON.parse(process.argv[2] ?? '{}') as WorkerConfig;
 const dbManager = new DatabaseManager(config.memoryDir, {
   recoveryLockWaitMs: 2_000,
