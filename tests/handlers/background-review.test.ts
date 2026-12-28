@@ -1490,4 +1490,52 @@ describe("setupBackgroundReview", () => {
     // Should not throw — we got here = test passed
     assert.ok(true, "no crash when getBranch throws");
   });
+
+  it("bounds memory, user, and project store excerpts to whole newest-first entries within 5000 chars", () => {
+    const makeStoreEntries = (prefix: string) => {
+      const entries = Array.from({ length: 10 }, (_, idx) => `${prefix}-${idx}: ` + "x".repeat(790));
+      return entries;
+    };
+    const memoryEntries = makeStoreEntries("mem");
+    const userEntries = makeStoreEntries("usr");
+    const projectEntries = makeStoreEntries("prj");
+    const oversized = "oversized: " + "z".repeat(5_500);
+
+    const input = {
+      parts: ["[USER] hello", "[ASSISTANT] hi"],
+      currentMemory: [...memoryEntries, oversized].join("\n§\n"),
+      currentUser: userEntries.join("\n§\n"),
+      currentProject: projectEntries.join("\n§\n"),
+    };
+
+    const extractSection = (prompt: string, header: string, nextHeader: string) => {
+      const start = prompt.indexOf(header);
+      assert.ok(start !== -1, `missing header ${header}`);
+      const contentStart = start + header.length + 1;
+      const end = prompt.indexOf(`\n\n${nextHeader}`, contentStart);
+      assert.ok(end !== -1, `missing next header ${nextHeader}`);
+      return prompt.slice(contentStart, end);
+    };
+
+    for (const [label, prompt] of [
+      ["direct", buildDirectReviewUserPrompt(input)],
+      ["subprocess", buildSubprocessReviewPrompt(input)],
+    ] as const) {
+      const memSection = extractSection(prompt, "--- Current Memory ---", "--- Current User Profile ---");
+      const userSection = extractSection(prompt, "--- Current User Profile ---", "--- Current Project Memory ---");
+      const projectSection = extractSection(prompt, "--- Current Project Memory ---", "--- Conversation to Review ---");
+
+      assert.ok(memSection.length <= 5_000, `${label} memory section exceeded 5000 chars: ${memSection.length}`);
+      assert.ok(userSection.length <= 5_000, `${label} user section exceeded 5000 chars: ${userSection.length}`);
+      assert.ok(projectSection.length <= 5_000, `${label} project section exceeded 5000 chars: ${projectSection.length}`);
+
+      assert.ok(!memSection.includes("oversized:"), `${label} memory section should omit oversized entry`);
+      assert.ok(memSection.includes("mem-9:"), `${label} memory section should keep newest fitting entry`);
+      assert.ok(!memSection.includes("mem-0:"), `${label} memory section should omit oldest entry`);
+      assert.ok(userSection.includes("usr-9:"), `${label} user section should keep newest fitting entry`);
+      assert.ok(!userSection.includes("usr-0:"), `${label} user section should omit oldest entry`);
+      assert.ok(projectSection.includes("prj-9:"), `${label} project section should keep newest fitting entry`);
+      assert.ok(!projectSection.includes("prj-0:"), `${label} project section should omit oldest entry`);
+    }
+  });
 });
