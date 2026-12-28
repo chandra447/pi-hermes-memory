@@ -23,6 +23,7 @@ import {
 } from '../../src/store/session-indexer.js';
 import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../../src/constants.js';
 import { parseSessionFile, type ParsedSession } from '../../src/store/session-parser.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 describe('session-indexer', () => {
   let tmpDir: string;
@@ -35,7 +36,7 @@ describe('session-indexer', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   function createTestSession(overrides: Partial<ParsedSession> = {}): ParsedSession {

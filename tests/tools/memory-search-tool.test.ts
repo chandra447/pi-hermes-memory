@@ -7,11 +7,12 @@ import { DatabaseManager } from '../../src/store/db.js';
 import { addMemory, getMemoryUsageSignals } from '../../src/store/sqlite-memory-store.js';
 import { normalizeMemoryLookupText } from '../../src/store/memory-lookup.js';
 import { registerMemorySearchTool } from '../../src/tools/memory-search-tool.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 let ROOT_DIR = '';
 
 afterEach(() => {
-  if (ROOT_DIR) fs.rmSync(ROOT_DIR, { recursive: true, force: true });
+  if (ROOT_DIR) rmTestDirSync(ROOT_DIR);
   ROOT_DIR = '';
 });
 
