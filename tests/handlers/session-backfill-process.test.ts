@@ -13,6 +13,8 @@ import { SESSION_HISTORY_RUN_KEY, readSessionHistoryProgress } from '../../src/s
 import { rmTestDirSync } from '../helpers/cleanup.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+// Windows CI disks can stall for seconds; a full import took up to 28 s there. A real hang still fails.
+const IMPORT_TIMEOUT_MS = 60_000;
 const WORKER = path.join(REPO_ROOT, 'tests', 'helpers', 'session-backfill-worker.ts');
 
 interface ProgressEvent {
@@ -201,7 +203,7 @@ describe('session backfill across processes', () => {
     return worker;
   }
 
-  it('five concurrent cold starts elect one owner and stay quiet on followers', { timeout: 30_000 }, async () => {
+  it('five concurrent cold starts elect one owner and stay quiet on followers', { timeout: 90_000 }, async () => {
     for (let index = 0; index < 200; index++) {
       writeJsonlSession(sessionsDir, 'project-a', `session-${index}`, `history-${index}`);
     }
@@ -209,7 +211,7 @@ describe('session backfill across processes', () => {
     const starts = Array.from({ length: 5 }, () => spawnWorker(configs));
     await Promise.all(starts.map((worker) => worker.waitFor((event) => event.type === 'ready')));
     await Promise.all(starts.map((worker) => worker.start()));
-    const done = await Promise.all(starts.map((worker) => worker.waitFor((event) => event.type === 'done', 25_000)));
+    const done = await Promise.all(starts.map((worker) => worker.waitFor((event) => event.type === 'done', IMPORT_TIMEOUT_MS)));
 
     for (const result of done) {
       assert.equal(result.status, 'settled', JSON.stringify(result));
@@ -238,7 +240,7 @@ describe('session backfill across processes', () => {
     }
   });
 
-  it('recovers after owner death, elects one successor, and keeps live writes during discovery', { timeout: 30_000 }, async () => {
+  it('recovers after owner death, elects one successor, and keeps live writes during discovery', { timeout: 90_000 }, async () => {
     for (let index = 0; index < 150; index++) {
       writeJsonlSession(sessionsDir, 'project-a', `session-${index}`, `history-${index}`);
     }
@@ -282,7 +284,7 @@ describe('session backfill across processes', () => {
     }
     await actualOwner.kill('SIGKILL');
 
-    const survivorDone = await Promise.all(survivors.map((worker) => worker.waitFor((event) => event.type === 'done', 25_000)));
+    const survivorDone = await Promise.all(survivors.map((worker) => worker.waitFor((event) => event.type === 'done', IMPORT_TIMEOUT_MS)));
     for (const result of survivorDone) {
       assert.equal(result.status, 'settled', JSON.stringify(result));
     }
