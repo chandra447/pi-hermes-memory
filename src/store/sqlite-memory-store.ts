@@ -291,7 +291,7 @@ function isShortCjkLiteralQuery(query: string): boolean {
 }
 
 function parseMetadataComment(raw: string): { text: string; created: string; lastReferenced: string; project: string | null } {
-  const match = raw.match(/^(.*?)\s*<!--\s*created=([^,\r\n>]+),\s*last=([^,\r\n>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
+  const match = raw.match(/^(.*?)\s*<!--\s*created=([^,\r\n<>]+),\s*last=([^,\r\n<>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
   if (match) {
     let project: string | null = null;
     if (match[4]) {
@@ -476,6 +476,8 @@ export function syncMemoryEntry(
   } | undefined;
 
   if (!existing) {
+    const insertCreated = isValidIsoDate(created) ? created : today();
+    const insertLastReferenced = isValidIsoDate(lastReferenced) ? lastReferenced : insertCreated;
     return {
       action: 'inserted',
       entry: addMemory(
@@ -487,8 +489,8 @@ export function syncMemoryEntry(
         failureReason,
         toolState,
         correctedTo,
-        created,
-        lastReferenced,
+        insertCreated,
+        insertLastReferenced,
       ),
     };
   }

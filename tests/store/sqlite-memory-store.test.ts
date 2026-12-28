@@ -21,6 +21,7 @@ import {
   reconcileMarkdownFailureScopes,
 } from '../../src/store/sqlite-memory-store.js';
 import { MemoryStore } from '../../src/store/memory-store.js';
+import { decodeMemoryEntry } from '../../src/store/memory-artifacts.js';
 import { MDSYNC_METADATA_KEY_PREFIX } from '../../src/constants.js';
 
 function mdsyncKey(target: string, project: string | null): string {
@@ -227,6 +228,50 @@ describe('sqlite-memory-store', () => {
       assert.strictEqual(parsed.content, body);
       assert.strictEqual(parsed.created, '2026-12-14');
       assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+    });
+
+    it('handles same-line unclosed metadata comment markers in both parsers (#364)', () => {
+      const body = 'body <!-- created=foo';
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23 -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+
+      const decoded = decodeMemoryEntry(raw);
+      assert.strictEqual(decoded.text, body);
+      assert.strictEqual(decoded.created, '2026-12-14');
+      assert.strictEqual(decoded.lastReferenced, '2026-12-23');
+
+      const literalBody = "[example] Don't write a literal `<!-- created=... -->` in the body.";
+      const literalRaw = `${literalBody} <!-- created=2026-12-14, last=2026-12-23 -->`;
+      const decodedLiteral = decodeMemoryEntry(literalRaw);
+      assert.strictEqual(decodedLiteral.text, literalBody);
+      assert.strictEqual(decodedLiteral.created, '2026-12-14');
+      assert.strictEqual(decodedLiteral.lastReferenced, '2026-12-23');
+    });
+
+    it('sanitizes invalid dates on insert as well as update (#365)', () => {
+      const inserted = syncMemoryEntry(dbManager, {
+        content: 'fresh entry with invalid dates',
+        target: 'memory',
+        created: '... --> garbage',
+        lastReferenced: '2026-02-30',
+      });
+      assert.strictEqual(inserted.action, 'inserted');
+      assert.match(inserted.entry.created, /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(inserted.entry.lastReferenced, /^\d{4}-\d{2}-\d{2}$/);
+
+      const partialInvalid = syncMemoryEntry(dbManager, {
+        content: 'fresh entry with invalid last only',
+        target: 'memory',
+        created: '2026-12-14',
+        lastReferenced: 'not-a-date',
+      });
+      assert.strictEqual(partialInvalid.action, 'inserted');
+      assert.strictEqual(partialInvalid.entry.created, '2026-12-14');
+      assert.strictEqual(partialInvalid.entry.lastReferenced, '2026-12-14');
     });
 
     it('self-heals corrupted created/last_referenced dates and ignores invalid incoming dates (#365)', () => {
