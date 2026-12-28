@@ -35,6 +35,7 @@ import {
 } from "../../src/constants.js";
 import { takeChunk } from "../../src/handlers/auto-consolidate.js";
 import { settlesWithin } from "../helpers/deadline.js";
+import { rmTestDir, rmTestDirSync } from "../helpers/cleanup.js";
 
 // ─── Mock infrastructure ───
 
@@ -81,7 +82,7 @@ after(async () => {
   } else {
     process.env.PI_HERMES_CONSOLIDATION_LOCK_DIR = OLD_LOCK_DIR;
   }
-  try { await fs.rm(LOCK_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { await rmTestDir(LOCK_DIR); } catch { /* ignore */ }
 });
 
 function logicalChildArgs(call: any[]): string[] {
@@ -951,7 +952,7 @@ describe("MemoryStore auto-consolidation integration", () => {
   });
 
   after(async () => {
-    try { await fs.rm(MEMORY_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await rmTestDir(MEMORY_DIR); } catch { /* ignore */ }
   });
 
   it("add() triggers consolidation when over limit with consolidator", async () => {
@@ -1206,7 +1207,7 @@ describe("chunked subprocess consolidation", () => {
   });
 
   after(async () => {
-    try { await fs.rm(MEMORY_ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await rmTestDir(MEMORY_ROOT); } catch { /* ignore */ }
   });
 
   beforeEach(() => {
@@ -1598,7 +1599,7 @@ describe("chunked prompt scoping", () => {
   });
 
   after(async () => {
-    try { await fs.rm(MEMORY_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await rmTestDir(MEMORY_DIR); } catch { /* ignore */ }
   });
 
   beforeEach(() => {
@@ -1676,7 +1677,7 @@ describe("chunked consolidation in legacy-inject mode", () => {
   });
 
   after(async () => {
-    try { await fs.rm(MEMORY_ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await rmTestDir(MEMORY_ROOT); } catch { /* ignore */ }
   });
 
   beforeEach(() => {
@@ -1845,7 +1846,7 @@ describe("chunked consolidation edge behavior", () => {
   });
 
   after(async () => {
-    try { await fs.rm(MEMORY_ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await rmTestDir(MEMORY_ROOT); } catch { /* ignore */ }
   });
 
   beforeEach(() => {
@@ -2065,7 +2066,7 @@ describe("consolidation usage signals", () => {
 
   afterEach(() => {
     try { usageDb.close(); } catch { /* already closed by the test */ }
-    try { fs.rmSync(usageDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { rmTestDirSync(usageDir); } catch { /* best effort */ }
   });
 
   it("keeps the subprocess prompt byte-identical when the database has no tracking data", async () => {
@@ -2181,7 +2182,7 @@ describe("consolidation usage signals — large all-recalled store (review block
 
   afterEach(() => {
     try { usageDb.close(); } catch { /* already closed by the test */ }
-    try { fs.rmSync(usageDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { rmTestDirSync(usageDir); } catch { /* best effort */ }
   });
 
   it("caps the tracked half, ranks by hits, and folds the remainder into a summary line", async () => {

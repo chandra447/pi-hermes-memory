@@ -13,6 +13,7 @@ import { DatabaseManager } from "../../src/store/db.js";
 import { getMemories, searchMemories, syncMemoryEntry } from "../../src/store/sqlite-memory-store.js";
 import { ENTRY_DELIMITER, MEMORY_FILE, MEMORY_WRITE_TOOL_NAMES } from "../../src/constants.js";
 import { Value } from "typebox/value";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe("registerMemoryTool", () => {
   let tmpDir: string;
@@ -25,7 +26,7 @@ describe("registerMemoryTool", () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   it("registers action-specific memory tools with required parameters", () => {

@@ -23,6 +23,7 @@ import {
 import { MemoryStore } from '../../src/store/memory-store.js';
 import { decodeMemoryEntry } from '../../src/store/memory-artifacts.js';
 import { MDSYNC_METADATA_KEY_PREFIX } from '../../src/constants.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 function mdsyncKey(target: string, project: string | null): string {
   return MDSYNC_METADATA_KEY_PREFIX + JSON.stringify([target, project]);
@@ -69,7 +70,7 @@ describe('sqlite-memory-store', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   describe('addMemory', () => {

@@ -28,6 +28,7 @@ import {
 import { readOverflowEpisodes } from "../../src/store/overflow-episodes.js";
 import type { MemoryConfig } from "../../src/types.js";
 import { settlesWithin } from "../helpers/deadline.js";
+import { rmTestDir } from "../helpers/cleanup.js";
 
 // ─── Helpers (module-level) ───
 
@@ -104,7 +105,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
   after(async () => {
     // Clean up temp directory
     try {
-      await fs.rm(MEMORY_DIR, { recursive: true, force: true });
+      await rmTestDir(MEMORY_DIR);
     } catch { /* ignore */ }
   });
 

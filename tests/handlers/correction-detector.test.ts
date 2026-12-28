@@ -16,6 +16,7 @@ import { isCorrection, setupCorrectionDetector } from "../../src/handlers/correc
 import { resolveWatchedChildPiInvocation } from "../../src/handlers/pi-child-process.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { MemoryConfig } from "../../src/types.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 // ─── Pattern matching tests ───
 
@@ -353,7 +354,7 @@ describe("setupCorrectionDetector handler", () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   it("triggers pi.exec when correction detected", async () => {

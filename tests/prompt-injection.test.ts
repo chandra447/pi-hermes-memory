@@ -18,6 +18,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
+import { rmTestDir } from "./helpers/cleanup.js";
 
 // Bind the entry point to a disposable agent root, never the user's memory.
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-prompt-injection-"));
@@ -115,7 +116,7 @@ after(async () => {
   if (previousRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousRoot;
   try {
-    await fs.rm(root, { recursive: true, force: true });
+    await rmTestDir(root);
   } catch {
     // Windows may keep the directory busy briefly; the temp dir is disposable.
   }

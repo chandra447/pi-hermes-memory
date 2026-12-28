@@ -16,6 +16,7 @@ import {
   getMemoryUsageSignals,
   searchMemories,
 } from '../../src/store/sqlite-memory-store.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 let tmpDir = '';
 let dbManager: DatabaseManager;
@@ -27,7 +28,7 @@ beforeEach(() => {
 
 afterEach(() => {
   dbManager.close();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  rmTestDirSync(tmpDir);
   tmpDir = '';
 });
 

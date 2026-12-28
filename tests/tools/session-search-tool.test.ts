@@ -6,11 +6,12 @@ import * as path from "node:path";
 import { registerSessionSearchTool } from "../../src/tools/session-search-tool.js";
 import { DatabaseManager } from "../../src/store/db.js";
 import { indexSession } from "../../src/store/session-indexer.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 let ROOT_DIR = "";
 
 afterEach(() => {
-  if (ROOT_DIR) fs.rmSync(ROOT_DIR, { recursive: true, force: true });
+  if (ROOT_DIR) rmTestDirSync(ROOT_DIR);
   ROOT_DIR = "";
 });
 
