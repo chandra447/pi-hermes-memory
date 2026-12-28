@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memory entry ledger: a capacity eviction or an automatic consolidation drop is recorded as `evict` rather than `remove`, so the tool's own trimming no longer costs the recovery copy its absent-entry preference. Deliberate `remove` still means someone decided the entry goes.
 - The ledger's `at` stamp is now the maximum of the ledger's own highest record time and the clock, so a backwards clock step cannot make a later record lose to an earlier one.
 - Session history indexing writes to disk far less often, so importing many sessions is faster on slow disks, most noticeably on Windows.
+- Session imports and other database writes wait for the disk less often on Node, which makes importing many sessions faster, most noticeably on Windows. A crash of Pi loses no completed database write. A power cut or operating system crash can now drop recent database writes, back to the last time SQLite flushed them to disk. Pi repairs most of them at the next start; see [SQLite details](https://chandra447.github.io/pi-hermes-memory/storage/#sqlite-details).
 - Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
 
 ### Fixed

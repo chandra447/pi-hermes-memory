@@ -58,6 +58,19 @@ The `sessions.db` SQLite database stores session history and the extended memory
 
 The database runs in WAL mode with foreign keys enabled and checkpoints on shutdown. When `quickCheckOnOpen` is `true` (the default), a full `quick_check` runs asynchronously after opening; setting it to `false` skips that startup scan while operation-time recovery remains enabled. Corruption recovery can rebuild or back up database generations using the sidecar coordination files in the storage root.
 
+In WAL mode, `sessions.db` and the lock databases use SQLite's `synchronous = NORMAL` level on both Node and Bun. SQLite then waits for the disk at checkpoints instead of at every write. This affects what a crash can lose:
+
+- **Pi crashes or is killed**: no completed database write is lost.
+- **Power cut or operating system crash**: the most recent database writes may be missing. The database itself stays intact, as long as the disk really stores the data it reports as stored.
+
+After a power cut, the next start syncs your global memories and the current project's memories from Markdown again, and indexes missing sessions again from Pi's JSONL files. Some effects can remain:
+
+- Search can miss a new memory, or show a deleted one, from another project. Starting Pi in that project repairs it, and so does saving a memory there. Run `/memory-sync-markdown` to repair every project at once.
+- Recent recall counts are lost.
+- Sessions whose JSONL file no longer exists cannot be indexed again.
+
+Pi does not force Markdown files to disk either, so a power cut can also undo a very recent save or deletion there.
+
 In the default `policy-only` mode, SQLite is the query authority for memory search while Markdown remains the human-readable source of truth and export mirror. In `legacy-inject` mode, core Markdown limits remain hard write limits. The extended SQLite store does not silently accept a failed core-memory write.
 
 ### Retention and exclusions

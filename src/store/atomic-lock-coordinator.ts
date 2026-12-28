@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
+import { enableWriteAheadLog } from './sqlite/write-ahead-log.ts';
 
 export interface AtomicLockOptions {
   staleMs: number;
@@ -380,9 +381,9 @@ export class AtomicLockCoordinator {
     const existed = fs.existsSync(this.dbPath);
     const db = openSqliteDatabase(this.dbPath);
     try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      enableWriteAheadLog(db);
       db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS locks (
           lock_key TEXT PRIMARY KEY,
           token TEXT NOT NULL,

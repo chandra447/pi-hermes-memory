@@ -4,6 +4,7 @@ import { SCHEMA_SQL } from './schema.ts';
 import { AtomicLockCoordinator } from './atomic-lock-coordinator.ts';
 import { canonicalStoragePathSync } from './canonical-storage-path.ts';
 import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
+import { enableWriteAheadLog } from './sqlite/write-ahead-log.ts';
 import { measureLifecycle, measureLifecycleSync } from '../lifecycle-timing.ts';
 import { DATABASE_CLOSED_MESSAGE, MDSYNC_METADATA_KEY_PREFIX } from '../constants.ts';
 import type { Worker as WorkerThread } from 'node:worker_threads';
@@ -638,7 +639,7 @@ export class DatabaseManager {
     // Enable WAL mode + FK enforcement for each connection. Keep SQLite's
     // default WAL autocheckpoint size; a very aggressive checkpoint cadence
     // increases the chance that abrupt VM/host shutdown catches a checkpoint.
-    db.exec('PRAGMA journal_mode = WAL');
+    enableWriteAheadLog(db);
     db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`);
     db.exec('PRAGMA journal_size_limit = 5242880');
     db.exec('PRAGMA foreign_keys = ON');
