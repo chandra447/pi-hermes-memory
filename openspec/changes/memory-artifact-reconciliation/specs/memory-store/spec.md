@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Durable entry ledger
-A successful mutation SHALL append one line per entry identity it added or removed to `<memoryDir>/.memory-ledger.jsonl`. Each line SHALL carry `v`, `at`, `op` (`ack` or `remove`), `target`, and an HMAC-SHA-256 of the identity under a random 32-byte key in `<memoryDir>/.memory-ledger.key`, and SHALL carry no entry text. The ledger SHALL rotate to `.memory-ledger.1.jsonl` at 2 MiB keeping one generation.
+A successful mutation SHALL append one line per entry identity it added or removed to `<memoryDir>/.memory-ledger.jsonl`. Each line SHALL carry `v`, `at`, `op` (`ack`, `remove`, or `evict`), `target`, and an HMAC-SHA-256 of the identity under a random 32-byte key in `<memoryDir>/.memory-ledger.key`, and SHALL carry no entry text. The ledger SHALL rotate to `.memory-ledger.1.jsonl` at 2 MiB keeping one generation.
 
 #### Scenario: Acknowledged add and deliberate removal are recorded
 - **WHEN** an add and then a removal succeed for a memory entry
@@ -98,7 +98,7 @@ Publication and maintenance SHALL add no runtime dependency and no I/O at module
 #### Scenario: Lazy startup and successful mutation add no sidecar
 - **WHEN** lazy startup runs and then a successful mutation adds one entry
 - **THEN** startup reads no memory file, database, ledger, or artifact
-- **AND** the mutation creates no file beyond its recovery artifact and appended ledger lines
+- **AND** the mutation creates no file beyond its recovery artifact, ledger key/lines, and stale marker when an append fails
 
 #### Scenario: Artifact bytes are read only for retention decisions
 - **WHEN** artifacts are within age, count, and byte limits and a mutation succeeds

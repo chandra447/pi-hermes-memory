@@ -8,7 +8,7 @@
  * entry text.
  */
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { memoryEntryId } from "./memory-artifacts.ts";
@@ -259,7 +259,7 @@ export async function markMemoryLedgerStale(memoryDir: string, ids: string[], at
     global: previous.global || merged.size > STALE_ID_CAP,
   };
   try {
-    const tempPath = `${markerPath}.${process.pid}.tmp`;
+    const tempPath = `${markerPath}.${process.pid}.${randomUUID()}.tmp`;
     await fs.writeFile(tempPath, JSON.stringify(marker), { mode: 0o600 });
     await fs.rename(tempPath, markerPath);
   } catch {
@@ -279,8 +279,13 @@ async function clearStaleIds(memoryDir: string, ids: string[]): Promise<void> {
   if (marker.ids.length === 0) return;
   const remaining = marker.ids.filter((id) => !ids.includes(id));
   try {
-    if (remaining.length === 0) await fs.unlink(markerPath);
-    else await fs.writeFile(markerPath, JSON.stringify({ ...marker, ids: remaining }), { mode: 0o600 });
+    if (remaining.length === 0) {
+      await fs.unlink(markerPath);
+    } else {
+      const tempPath = `${markerPath}.${process.pid}.${randomUUID()}.tmp`;
+      await fs.writeFile(tempPath, JSON.stringify({ ...marker, ids: remaining }), { mode: 0o600 });
+      await fs.rename(tempPath, markerPath);
+    }
   } catch {
     // A marker that will not clear keeps removals untrusted, which keeps copies.
   }

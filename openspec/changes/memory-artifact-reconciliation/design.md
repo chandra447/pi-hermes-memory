@@ -20,9 +20,10 @@ file, which is exactly the case being diagnosed.
   of the entry identity (target plus decoded text plus project scope) under a random 32-byte key in
   `.memory-ledger.key`, owner-only. A plain hash of a short entry ("use pnpm") falls to a word list, so
   the key is what makes the ledger content-free in practice; the key lives with the store it describes.
-- **Append after the verified read, inside the mutation lock.** The diff is computed from the planned
-  before/after sets, so the record attributes what the tool did, not what an external editor did.
-  Append failures are swallowed and the acknowledged write stands; the entry degrades to unknown.
+- **Compute the diff after the verified read under the mutation lock; append after releasing the lock.**
+  The diff is computed from the planned before/after sets, so the record attributes what the tool did,
+  not what an external editor did. Append failures never fail the landed mutation; they mark the
+  affected identities in `.memory-ledger.stale` and return a warning.
 - **Bounded by rotation.** At 2 MiB the current generation becomes `.memory-ledger.1.jsonl` and the
   older one is dropped. Dropped history degrades classification to unknown, never to a false loss. A
   rename blocked by a held-open handle is retried once; if it still fails the append is skipped, so the
