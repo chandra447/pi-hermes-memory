@@ -20,7 +20,7 @@ export interface DecodedMemoryEntry {
 /** Decode an entry, falling back to today's date for legacy entries without metadata. */
 export function decodeMemoryEntry(raw: string): DecodedMemoryEntry {
   const match = raw.match(
-    /^(.*?)\s*<!--\s*created=([^,]+),\s*last=([^,>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s,
+    /^(.*?)\s*<!--\s*created=([^,\r\n<>]+),\s*last=([^,\r\n<>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s,
   );
   if (match) {
     let project: string | null = null;

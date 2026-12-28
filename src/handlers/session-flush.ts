@@ -28,12 +28,12 @@ import { projectUserMessage } from "../user-message.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MemoryStore } from "../store/memory-store.ts";
 import { DatabaseManager } from "../store/db.ts";
+import { formatStoreExcerpt } from "../prompt-context.ts";
 import {
   buildMemoryTargetRoutingGuidance,
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
   DEFAULT_FLUSH_SHUTDOWN_TIMEOUT_MS,
   DIRECT_FLUSH_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
   FLUSH_PROMPT,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
@@ -120,17 +120,17 @@ function buildDirectFlushUserPrompt(
 ): string {
   const sections = [
     "--- Current Memory ---",
-    store.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+    formatStoreExcerpt(store.getMemoryEntries()) || "(empty)",
     "",
     "--- Current User Profile ---",
-    store.getUserEntries().join(ENTRY_DELIMITER) || "(empty)",
+    formatStoreExcerpt(store.getUserEntries()) || "(empty)",
   ];
 
   if (projectStore) {
     sections.push(
       "",
       "--- Current Project Memory ---",
-      projectStore.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+      formatStoreExcerpt(projectStore.getMemoryEntries()) || "(empty)",
     );
   }
 

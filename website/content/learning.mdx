@@ -82,7 +82,11 @@ Triggers are activity-based, not just turn-based:
 
 Both counters reset after each review trigger. A review also waits until there have been at least three user turns in the session and does not start while another review is already active. If messages cannot be counted for tool calls, the turn threshold still applies.
 
+Review, session flush, and correction capture read what you and the agent wrote. They leave out raw tool output, so a deleted memory printed by a search or command is not mistaken for something the agent said. Its text can still come back if you or the agent repeat it, or if it is still in a memory file.
+
 A review collects conversation parts, current memory, the user profile, and active project memory, asks the configured LLM for memory operations, and applies them through the same memory tools and stores. When at least one entry is saved, Pi shows "Memory auto-reviewed and updated". If both transports fail, a warning names the direct failure and the subprocess failure and suggests checking the active model/provider or setting `llmModelOverride`.
+
+Review, session flush, and correction prompts include at most 5,000 characters each of memory, user profile, and project memory. A larger store contributes the whole entries nearest the end of its file that fit, plus a note saying how many were left out. This limits only what these prompts contain: the files keep every entry and `memory_search` still searches all of them.
 
 Related settings include `reviewRecentMessages` (number of recent conversation messages included; `0` means all) and `reviewTransport` (described below).
 

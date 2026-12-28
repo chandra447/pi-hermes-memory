@@ -1406,6 +1406,62 @@ describe("setupBackgroundReview", () => {
     );
   });
 
+  it("excludes toolResult messages containing deleted memory text from review prompts", async () => {
+    const pi = createMockPi();
+    setup(pi, defaultConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+
+    const branch = [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "Remove stale memory" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Removing now." }] } },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "memory_search",
+          content: [{ type: "text", text: "DELETED_ENTRY_SENTINEL: old rule removed during consolidation" }],
+        },
+      },
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "Confirm it is gone" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Confirmed removed." }] } },
+    ];
+
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(branch);
+    }
+    await reviewSettledSignal.promise;
+
+    const prompt = reviewPrompt();
+    assert.ok(!prompt.includes("DELETED_ENTRY_SENTINEL"), "toolResult content must not appear in review prompt");
+    assert.ok(prompt.includes("Confirm it is gone"), "user messages must still appear in review prompt");
+  });
+
+  it("does not count toolResult messages toward the 4-part short conversation guard", async () => {
+    const pi = createMockPi();
+    setup(pi, defaultConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+
+    const branch = [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "hello" }] } },
+      { type: "message", message: { role: "toolResult", content: [{ type: "text", text: "tool output 1" }] } },
+      { type: "message", message: { role: "toolResult", content: [{ type: "text", text: "tool output 2" }] } },
+    ];
+
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(branch);
+    }
+    await reviewSettledSignal.promise;
+
+    assert.strictEqual(execCalls.length, 0, "toolResult messages must not count toward the 4-part guard");
+  });
+
   it("falls back gracefully if getBranch throws", async () => {
     const config = { ...defaultConfig, nudgeToolCalls: 3 };
     const pi = createMockPi();
@@ -1433,5 +1489,53 @@ describe("setupBackgroundReview", () => {
 
     // Should not throw — we got here = test passed
     assert.ok(true, "no crash when getBranch throws");
+  });
+
+  it("bounds memory, user, and project store excerpts to whole newest-first entries within 5000 chars", () => {
+    const makeStoreEntries = (prefix: string) => {
+      const entries = Array.from({ length: 10 }, (_, idx) => `${prefix}-${idx}: ` + "x".repeat(790));
+      return entries;
+    };
+    const memoryEntries = makeStoreEntries("mem");
+    const userEntries = makeStoreEntries("usr");
+    const projectEntries = makeStoreEntries("prj");
+    const oversized = "oversized: " + "z".repeat(5_500);
+
+    const input = {
+      parts: ["[USER] hello", "[ASSISTANT] hi"],
+      currentMemory: [...memoryEntries, oversized].join("\n§\n"),
+      currentUser: userEntries.join("\n§\n"),
+      currentProject: projectEntries.join("\n§\n"),
+    };
+
+    const extractSection = (prompt: string, header: string, nextHeader: string) => {
+      const start = prompt.indexOf(header);
+      assert.ok(start !== -1, `missing header ${header}`);
+      const contentStart = start + header.length + 1;
+      const end = prompt.indexOf(`\n\n${nextHeader}`, contentStart);
+      assert.ok(end !== -1, `missing next header ${nextHeader}`);
+      return prompt.slice(contentStart, end);
+    };
+
+    for (const [label, prompt] of [
+      ["direct", buildDirectReviewUserPrompt(input)],
+      ["subprocess", buildSubprocessReviewPrompt(input)],
+    ] as const) {
+      const memSection = extractSection(prompt, "--- Current Memory ---", "--- Current User Profile ---");
+      const userSection = extractSection(prompt, "--- Current User Profile ---", "--- Current Project Memory ---");
+      const projectSection = extractSection(prompt, "--- Current Project Memory ---", "--- Conversation to Review ---");
+
+      assert.ok(memSection.length <= 5_000, `${label} memory section exceeded 5000 chars: ${memSection.length}`);
+      assert.ok(userSection.length <= 5_000, `${label} user section exceeded 5000 chars: ${userSection.length}`);
+      assert.ok(projectSection.length <= 5_000, `${label} project section exceeded 5000 chars: ${projectSection.length}`);
+
+      assert.ok(!memSection.includes("oversized:"), `${label} memory section should omit oversized entry`);
+      assert.ok(memSection.includes("mem-9:"), `${label} memory section should keep newest fitting entry`);
+      assert.ok(!memSection.includes("mem-0:"), `${label} memory section should omit oldest entry`);
+      assert.ok(userSection.includes("usr-9:"), `${label} user section should keep newest fitting entry`);
+      assert.ok(!userSection.includes("usr-0:"), `${label} user section should omit oldest entry`);
+      assert.ok(projectSection.includes("prj-9:"), `${label} project section should keep newest fitting entry`);
+      assert.ok(!projectSection.includes("prj-0:"), `${label} project section should omit oldest entry`);
+    }
   });
 });

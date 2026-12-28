@@ -15,6 +15,7 @@ import { projectUserMessage } from "../user-message.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MemoryStore } from "../store/memory-store.ts";
 import { DatabaseManager } from "../store/db.ts";
+import { formatStoreExcerpt } from "../prompt-context.ts";
 import {
   buildMemoryTargetRoutingGuidance,
   CORRECTION_SAVE_PROMPT,
@@ -23,7 +24,6 @@ import {
   CORRECTION_NEGATIVE_PATTERNS,
   CORRECTION_DIRECTIVE_WORDS,
   DIRECT_CORRECTION_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
@@ -170,9 +170,9 @@ export function setupCorrectionDetector(
 
     const activeProjectStore = resolveProjectStore(projectStore);
     const activeProjectName = resolveProjectName(projectName);
-    const currentMemory = store.getMemoryEntries().join(ENTRY_DELIMITER);
-    const currentUser = store.getUserEntries().join(ENTRY_DELIMITER);
-    const currentProject = activeProjectStore ? activeProjectStore.getMemoryEntries().join(ENTRY_DELIMITER) : null;
+    const currentMemory = formatStoreExcerpt(store.getMemoryEntries());
+    const currentUser = formatStoreExcerpt(store.getUserEntries());
+    const currentProject = activeProjectStore ? formatStoreExcerpt(activeProjectStore.getMemoryEntries()) : null;
 
     const promptBody = [
       "--- Current Memory ---",
