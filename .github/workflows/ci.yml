@@ -64,6 +64,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         node: ["24", "22"]
+        # Pull requests test Windows on the engine floor only; main tests both.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"windows-latest","node":"24"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:

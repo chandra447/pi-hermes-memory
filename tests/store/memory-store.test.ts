@@ -2,7 +2,7 @@
  * Unit tests for MemoryStore — core persistent memory with file-backed storage.
  *
  * Uses real file I/O via the hardcoded ~/.pi/agent/memory/ path.
- * Each test isolates via beforeEach/afterEach cleanup with aggressive settling.
+ * Each test isolates via beforeEach/afterEach cleanup. Store writes are awaited, so nothing needs time to settle.
  */
 
 import * as fs from "node:fs/promises";
@@ -109,12 +109,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
     } catch { /* ignore */ }
   });
 
-  /** Wait for fire-and-forget atomic write to settle. */
-  async function settle(): Promise<void> {
-    await new Promise((r) => setTimeout(r, 200));
-  }
-
-  /** Aggressively clean both memory files and wait for pending writes. */
+  /** Remove everything a previous test left in the memory directory. */
   async function cleanSlate(): Promise<void> {
     await removeFile(memoryPath);
     await removeFile(userPath);
@@ -123,15 +118,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
     // across tests, so they must go too (#284).
     await removeFile(path.join(MEMORY_DIR, OVERFLOW_EPISODE_FILE));
     await removeFile(path.join(MEMORY_DIR, "project", OVERFLOW_EPISODE_FILE));
-    await new Promise((r) => setTimeout(r, 250));
-    // Remove again in case a pending write sneaked in during the wait
-    await removeFile(memoryPath);
-    await removeFile(userPath);
-    await removeFile(failurePath);
     const artifactNames = (await fs.readdir(MEMORY_DIR))
       .filter((name) => name.includes(".recovery-") || name.includes(".retired-") || name.includes(".conflict-"));
     await Promise.all(artifactNames.map((name) => removeFile(path.join(MEMORY_DIR, name))));
-    await new Promise((r) => setTimeout(r, 50));
   }
 
   beforeEach(async () => {
@@ -150,7 +139,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await await store.add("memory", `${TEST_MARKER} project uses pnpm`);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.target, "memory");
@@ -174,7 +162,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.equal(r1.entry_count, 1);
 
       const r2 = await store.add("memory", entry);
-      await settle();
 
       assert.ok(r2.success);
       assert.equal(r2.entry_count, 1);
@@ -190,7 +177,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await await store.add("memory", `${TEST_MARKER} ${"x".repeat(60)}`);
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error);
@@ -254,7 +240,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const result = await store.add("memory", `${TEST_MARKER} policy-only over-cap ${"x".repeat(100)}`);
       const projectResult = await projectStore.add("memory", `${TEST_MARKER} policy-only project over-cap ${"x".repeat(100)}`);
-      await settle();
 
       assert.equal(result.success, true, result.error);
       assert.match(result.usage ?? "", /^\d+ chars$/);
@@ -269,7 +254,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await store.add("memory", `${TEST_MARKER} enforced`);
-      await settle();
 
       assert.equal(result.success, true, result.error);
       assert.match(result.usage ?? "", /^\d+% — \d+\/5000 chars$/);
@@ -333,7 +317,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await store.add("memory", `${TEST_MARKER} ${"x".repeat(60)}`);
-      await settle();
 
       assert.ok(!result.success);
       assert.equal(consolidatorCalled, false);
@@ -833,7 +816,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok((await store.add("memory", second)).success);
 
       const result = await store.add("memory", next);
-      await settle();
 
       assert.ok(result.success, result.error);
       assert.equal(consolidatorCalled, false);
@@ -860,7 +842,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok((await store.add("memory", existing)).success);
 
       const result = await store.add("memory", `${TEST_MARKER} ${"x".repeat(120)}`);
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error!.includes("exceed the limit"));
@@ -881,7 +862,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok((await store.add("memory", second)).success);
 
       const result = await store.add("memory", `${TEST_MARKER} ${"x".repeat(100)}`);
-      await settle();
 
       assert.ok(!result.success);
       assert.match(result.error ?? "", /see the entries list below/);
@@ -908,7 +888,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok((await store.add("memory", existing)).success);
 
       const result = await store.add("memory", `${TEST_MARKER} ${"x".repeat(120)}`);
-      await settle();
 
       assert.ok(!result.success);
       assert.match(result.error ?? "", /see the entries list below/);
@@ -942,7 +921,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await await store.add("user", `${TEST_MARKER} prefers dark mode`);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.target, "user");
@@ -959,7 +937,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       const result = await await store.add("memory", `${TEST_MARKER} uses node 22`);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.target, "memory");
@@ -974,7 +951,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const entry = `${TEST_MARKER} section divider${ENTRY_DELIMITER}continued`;
       const result = await store.add("memory", entry);
-      await settle();
 
       assert.equal(result.success, false);
       assert.match(result.error ?? "", /entry delimiter/);
@@ -988,7 +964,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const entry = `${TEST_MARKER} 日本語テスト 🧪`;
       const result = await await store.add("memory", entry);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.entry_count, 1);
@@ -1002,7 +977,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       // Account for metadata overhead (~45 chars for <!-- created=..., last=... -->)
       const entry = `${TEST_MARKER} ${"a".repeat(limit - 100)}`;
       const result = await await store.add("memory", entry);
-      await settle();
 
       assert.ok(result.success, `Expected success but got error: ${result.error}`);
     });
@@ -1013,11 +987,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       const r1 = await store.add("memory", `${TEST_MARKER} first entry`);
       assert.ok(r1.success, `First add failed: ${r1.error}`);
-      await settle();
 
       const r2 = await store.add("memory", `${TEST_MARKER} second entry`);
       assert.ok(r2.success, `Second add failed: ${r2.error}`);
-      await settle();
 
       assert.equal(r2.entry_count, 2);
 
@@ -1035,7 +1007,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const result = await store.addFailure(`${TEST_MARKER} ${"x".repeat(120)}`, {
         category: "failure",
       });
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error);
@@ -1054,7 +1025,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
         category: "correction",
         failureReason: "npm rewrote the lockfile",
       });
-      await settle();
 
       assert.ok(first.success);
       assert.equal(first.message, "Failure memory saved: correction");
@@ -1182,10 +1152,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       await store.add("memory", `${TEST_MARKER} uses vim`);
-      await settle();
 
       const result = await store.replace("memory", `${TEST_MARKER} uses vim`, `${TEST_MARKER} uses neovim`);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.message, "Entry replaced.");
@@ -1292,10 +1260,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       await store.add("memory", `${TEST_MARKER} some entry`);
-      await settle();
 
       const result = await store.replace("memory", "nonexistent substring", "new content");
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error!.includes("No entry matched"));
@@ -1307,10 +1273,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       await store.add("memory", `${TEST_MARKER} config: port=8080`);
       await store.add("memory", `${TEST_MARKER} config: port=9090`);
-      await settle();
 
       const result = await store.replace("memory", "config:", `${TEST_MARKER} unified config`);
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error!.includes("Multiple entries matched"));
@@ -1373,10 +1337,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       await store.add("memory", `${TEST_MARKER} to be removed`);
       await store.add("memory", `${TEST_MARKER} to keep`);
-      await settle();
 
       const result = await store.remove("memory", `${TEST_MARKER} to be removed`);
-      await settle();
 
       assert.ok(result.success);
       assert.equal(result.message, "Entry removed.");
@@ -1393,10 +1355,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       await store.add("memory", `${TEST_MARKER} prefers pnpm over npm`);
-      await settle();
 
       const result = await store.remove("memory", `🧠 scope=global [target=memory] ${TEST_MARKER} prefers pnpm over npm\n   Created: 2026-05-27 | Last used: 2026-05-27`);
-      await settle();
 
       assert.ok(result.success);
       const raw = await readRaw(memoryPath);
@@ -1411,13 +1371,11 @@ describe("MemoryStore", { concurrency: 1 }, () => {
         category: "correction",
         failureReason: "npm rewrote the lockfile",
       });
-      await settle();
 
       const result = await store.remove(
         "failure",
         `⚠️ [global] [correction] [correction] ${TEST_MARKER} use pnpm\n   Created: 2026-05-27 | Last used: 2026-05-27`,
       );
-      await settle();
 
       assert.ok(result.success);
       const raw = await readRaw(failurePath);
@@ -1429,10 +1387,8 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       await store.add("memory", `${TEST_MARKER} existing`);
-      await settle();
 
       const result = await store.remove("memory", "nonexistent");
-      await settle();
 
       assert.ok(!result.success);
       assert.ok(result.error!.includes("No entry matched"));
@@ -1640,9 +1596,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       ];
 
       await store.add("memory", entries[0]);
-      await settle();
       await store.add("memory", entries[1]);
-      await settle();
 
 
       const raw = await readRaw(memoryPath);
@@ -1658,13 +1612,11 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       await store.loadFromDisk();
 
       await store.add("memory", `${TEST_MARKER} temporary entry`);
-      await settle();
 
       let raw = await readRaw(memoryPath);
       assert.ok(raw.length > 0);
 
       await store.remove("memory", `${TEST_MARKER} temporary entry`);
-      await settle();
 
       raw = await readRaw(memoryPath);
       assert.equal(raw.trim(), "");
@@ -1753,7 +1705,6 @@ describe("MemoryStore", { concurrency: 1 }, () => {
 
       await store.add("user", `${TEST_MARKER} user fact`);
       await store.add("memory", `${TEST_MARKER} memory fact`);
-      await settle();
 
       const userRaw = await readRaw(userPath);
       const memRaw = await readRaw(memoryPath);
@@ -2033,11 +1984,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
       await store.add("memory", `${TEST_MARKER} stale-A`);
-      await settle();
 
       await replaceOnDiskSameSize("stale-A", "fresh-B");
       const result = await store.add("memory", `${TEST_MARKER} appended`);
-      await settle();
 
       assert.equal(result.success, true);
       const raw = await readRaw(memoryPath);
@@ -2050,11 +1999,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
       await store.add("memory", `${TEST_MARKER} stale-A`);
-      await settle();
 
       await replaceOnDiskSameSize("stale-A", "fresh-B");
       const result = await store.replace("memory", `${TEST_MARKER} fresh-B`, `${TEST_MARKER} replaced`);
-      await settle();
 
       assert.equal(result.success, true);
       const raw = await readRaw(memoryPath);
@@ -2066,11 +2013,9 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
       await store.add("memory", `${TEST_MARKER} stale-A`);
-      await settle();
 
       await replaceOnDiskSameSize("stale-A", "fresh-B");
       const result = await store.remove("memory", `${TEST_MARKER} fresh-B`);
-      await settle();
 
       assert.equal(result.success, true);
       const raw = await readRaw(memoryPath);

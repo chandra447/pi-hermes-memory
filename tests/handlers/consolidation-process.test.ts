@@ -119,10 +119,16 @@ function spawnWorker(
       throw new Error(`timed out waiting for worker event; stderr: ${stderrText}`);
     },
     async waitForExit(timeoutMs = 45_000) {
-      const timeout = sleep(timeoutMs).then(() => {
-        throw new Error(`worker did not exit in ${timeoutMs}ms; stderr: ${stderrText}`);
-      });
-      return Promise.race([exit.promise, timeout]);
+      const timeout = Promise.withResolvers<never>();
+      const timer = setTimeout(() => {
+        timeout.reject(new Error(`worker did not exit in ${timeoutMs}ms; stderr: ${stderrText}`));
+      }, timeoutMs);
+      try {
+        return await Promise.race([exit.promise, timeout.promise]);
+      } finally {
+        // A pending timer keeps the test process alive after its last test.
+        clearTimeout(timer);
+      }
     },
     async bringUpToDate() {
       await sleep(20);
