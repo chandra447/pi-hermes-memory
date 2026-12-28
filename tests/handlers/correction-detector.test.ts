@@ -748,4 +748,35 @@ describe("setupCorrectionDetector handler", () => {
     assert.ok(projectSection.includes("prj-9:"));
     assert.ok(!projectSection.includes("prj-0:"));
   });
+
+  it("leaves tool output out of the correction conversation without using window slots", async () => {
+    const message = (role: string, text: string) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+    const branch = [
+      ...correctionBranch(),
+      ...Array.from({ length: 6 }, (_, index) => message("toolResult", `DELETED_ENTRY ${index}`)),
+    ];
+    const userPrompts: string[] = [];
+    const store = { getMemoryEntries: () => [], getUserEntries: () => [], addFailure: async () => {} };
+    setupCorrectionDetector(
+      createMockPi(),
+      store as unknown as MemoryStore,
+      null,
+      { ...config, reviewTransport: "direct" },
+      null,
+      null,
+      {
+        runDirectMemoryCompletion: async (_ctx, _store, _projectStore, options) => {
+          userPrompts.push(options.userPrompt);
+          return { ok: true, appliedCount: 0 };
+        },
+      },
+    );
+
+    fireMessageEnd("user", "don't do that");
+    await fireTurnEnd(branch);
+
+    assert.strictEqual(userPrompts.length, 1);
+    assert.match(userPrompts[0], /--- Recent Conversation ---[\s\S]*\[ASSISTANT\]: I used npm/);
+    assert.doesNotMatch(userPrompts[0], /DELETED_ENTRY/);
+  });
 });

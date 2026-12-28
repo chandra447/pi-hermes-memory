@@ -1406,6 +1406,62 @@ describe("setupBackgroundReview", () => {
     );
   });
 
+  it("excludes toolResult messages containing deleted memory text from review prompts", async () => {
+    const pi = createMockPi();
+    setup(pi, defaultConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+
+    const branch = [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "Remove stale memory" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Removing now." }] } },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "memory_search",
+          content: [{ type: "text", text: "DELETED_ENTRY_SENTINEL: old rule removed during consolidation" }],
+        },
+      },
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "Confirm it is gone" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Confirmed removed." }] } },
+    ];
+
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(branch);
+    }
+    await reviewSettledSignal.promise;
+
+    const prompt = reviewPrompt();
+    assert.ok(!prompt.includes("DELETED_ENTRY_SENTINEL"), "toolResult content must not appear in review prompt");
+    assert.ok(prompt.includes("Confirm it is gone"), "user messages must still appear in review prompt");
+  });
+
+  it("does not count toolResult messages toward the 4-part short conversation guard", async () => {
+    const pi = createMockPi();
+    setup(pi, defaultConfig);
+
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+    fireMessageEnd("user");
+
+    const branch = [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "hello" }] } },
+      { type: "message", message: { role: "toolResult", content: [{ type: "text", text: "tool output 1" }] } },
+      { type: "message", message: { role: "toolResult", content: [{ type: "text", text: "tool output 2" }] } },
+    ];
+
+    for (let i = 0; i < 10; i++) {
+      fireTurnEnd(branch);
+    }
+    await reviewSettledSignal.promise;
+
+    assert.strictEqual(execCalls.length, 0, "toolResult messages must not count toward the 4-part guard");
+  });
+
   it("falls back gracefully if getBranch throws", async () => {
     const config = { ...defaultConfig, nudgeToolCalls: 3 };
     const pi = createMockPi();
