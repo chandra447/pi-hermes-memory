@@ -27,6 +27,7 @@ import {
 } from "../../src/constants.js";
 import { readOverflowEpisodes } from "../../src/store/overflow-episodes.js";
 import type { MemoryConfig } from "../../src/types.js";
+import { settlesWithin } from "../helpers/deadline.js";
 
 // ─── Helpers (module-level) ───
 
@@ -2742,10 +2743,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       const memoryWrite = store.add("memory", `${TEST_MARKER} blocked memory writer`);
       await memoryEnteredSave;
       const userWrite = store.add("user", `${TEST_MARKER} independent user writer`);
-      const outcome = await Promise.race([
-        userWrite.then(() => "completed" as const),
-        new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 250)),
-      ]);
+      const outcome = await settlesWithin(userWrite) ? "completed" : "blocked";
       releaseMemory();
       const [, userResult] = await Promise.all([memoryWrite, userWrite]);
 

@@ -34,6 +34,7 @@ import {
   ENTRY_DELIMITER,
 } from "../../src/constants.js";
 import { takeChunk } from "../../src/handlers/auto-consolidate.js";
+import { settlesWithin } from "../helpers/deadline.js";
 
 // ─── Mock infrastructure ───
 
@@ -240,18 +241,16 @@ describe("triggerConsolidation", () => {
       const first = triggerConsolidation(pi, mockStore, "memory", undefined, DEFAULT_CONSOLIDATION_TIMEOUT_MS, "memory", { consolidationChunking: true });
       await execStarted;
       const second = triggerConsolidation(pi, mockStore, "memory", undefined, DEFAULT_CONSOLIDATION_TIMEOUT_MS, "memory", { consolidationChunking: true });
-      const raced = await Promise.race([
-        second.then((result) => ({ result })),
-        settle(100).then(() => ({ timeout: true as const })),
-      ]);
+      const returned = await settlesWithin(second);
 
       releaseExecs.forEach((release) => release());
       await Promise.allSettled([first, second]);
 
-      assert.ok("result" in raced, "duplicate consolidation should return without spawning another child");
-      assert.strictEqual(raced.result.consolidated, false);
-      assert.strictEqual(raced.result.deferred, true, "contention is deferral, not failure");
-      assert.match(raced.result.error!, /already in progress/i);
+      assert.ok(returned, "duplicate consolidation should return without spawning another child");
+      const result = await second;
+      assert.strictEqual(result.consolidated, false);
+      assert.strictEqual(result.deferred, true, "contention is deferral, not failure");
+      assert.match(result.error!, /already in progress/i);
       assert.strictEqual(execCalls.length, 1, "only one child Pi process should be spawned");
     });
   });
@@ -374,10 +373,7 @@ describe("triggerConsolidation", () => {
       const first = triggerConsolidation(pi, stores[0], "memory", undefined, 60_000, "project");
       await firstStarted;
       const second = triggerConsolidation(pi, stores[1], "memory", undefined, 60_000, "project");
-      const raced = await Promise.race([
-        bothStarted.then(() => "both-started" as const),
-        settle(100).then(() => "timeout" as const),
-      ]);
+      const raced = await settlesWithin(bothStarted) ? "both-started" : "timeout";
 
       releases.forEach((release) => release());
       await Promise.allSettled([first, second]);
