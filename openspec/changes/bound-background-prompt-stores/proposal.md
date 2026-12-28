@@ -6,7 +6,7 @@ Under `policy-only` mode, the Markdown memory, user, and project stores can grow
 
 ## What Changes
 
-- Tier: **mini** (behavioral edge-case budget with no new config keys, tools, or storage changes).
+- Tier: **full** (touches three capabilities: `background-review`, `session-flush`, `correction-detection`; no new config keys, tools, or storage changes, and not BREAKING).
 - Capabilities touched: `background-review`, `session-flush`, `correction-detection`.
 - Cap each of the `Current Memory`, `Current User Profile`, and `Current Project Memory` sections in background review, direct session flush, and correction prompts at 5,000 characters.
 - Leave stores that fit within 5,000 characters unchanged in their existing order.
