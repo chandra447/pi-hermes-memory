@@ -716,6 +716,84 @@ it("returns { consolidated: false } when pi.exec throws", async () => {
   });
 });
 
+describe("consolidation on a host that cannot run a child process", () => {
+  let dir: string;
+  let store: MemoryStore;
+
+  beforeEach(async () => {
+    execCalls = [];
+    directCalls = [];
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-no-child-"));
+    store = new MemoryStore({ ...loadConfig(path.join(dir, "missing.json")), memoryDir: dir, memoryMode: "legacy-inject" });
+    await store.loadFromDisk();
+    await store.add("memory", "first fact about the build that can be merged");
+    await store.add("memory", "second fact about the build that can be merged");
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const run = (
+    deps: Parameters<typeof triggerConsolidation>[10],
+    { ctx = createDirectCtx() as any, transport = "direct" as "direct" | "subprocess" } = {},
+  ) => triggerConsolidation(
+    createMockPi(), store, "memory", undefined, 60_000, "memory",
+    { reviewTransport: transport }, ctx, null, null, { canRunChild: () => false, ...deps },
+  );
+
+  it("consolidates in-process", async () => {
+    const result = await run(makeDirectDeps({ ok: true, appliedCount: 2 }) as any);
+    assert.deepEqual(result, { consolidated: true });
+    assert.strictEqual(directCalls.length, 1);
+    assert.strictEqual(execCalls.length, 0);
+  });
+
+  for (const [name, outcome, expected] of [
+    ["fails", { ok: false, appliedCount: 0, fallbackReason: "no_auth" }, /^In-process consolidation freed no space: no_auth$/],
+    ["applies nothing", { ok: true, appliedCount: 0 }, /^In-process consolidation freed no space: the model proposed no usable changes$/],
+    ["is empty", { ok: true, appliedCount: 0, fallbackReason: "empty_response" }, /returned an empty completion/],
+    ["throws", "throw", /injected direct consolidation failure/],
+  ] as const) {
+    it(`reports the reason without starting a child when the completion ${name}`, async () => {
+      const result = await run(makeDirectDeps(outcome) as any);
+      assert.strictEqual(result.consolidated, false);
+      assert.match(result.error ?? "", expected);
+      assert.strictEqual(directCalls.length, 1);
+      assert.strictEqual(execCalls.length, 0);
+    });
+  }
+
+  it("makes one model request when two consolidations of a target overlap", async () => {
+    let requests = 0;
+    const deps = {
+      runDirectMemoryCompletion: async () => {
+        requests++;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await store.remove("memory", "second fact");
+        return { ok: true, appliedCount: 1 };
+      },
+    };
+    const results = await Promise.all([run(deps), run(deps)]);
+    assert.deepEqual(results.map((result) => result.consolidated), [true, true]);
+    assert.strictEqual(requests, 1);
+  });
+
+  it("explains the setting when subprocess transport is configured", async () => {
+    const result = await run(makeDirectDeps({ ok: true, appliedCount: 1 }) as any, { transport: "subprocess" });
+    assert.strictEqual(result.consolidated, false);
+    assert.match(result.error ?? "", /Set reviewTransport to "direct"/);
+    assert.strictEqual(directCalls.length + execCalls.length, 0);
+  });
+
+  it("reports a missing session without starting a child", async () => {
+    const result = await run(makeDirectDeps({ ok: true, appliedCount: 1 }) as any, { ctx: null });
+    assert.strictEqual(result.consolidated, false);
+    assert.match(result.error ?? "", /no session model is available yet/);
+    assert.strictEqual(directCalls.length + execCalls.length, 0);
+  });
+});
+
 describe("registerConsolidateCommand", () => {
   beforeEach(() => {
     execCalls = [];

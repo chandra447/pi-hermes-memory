@@ -16,6 +16,7 @@ import {
   inheritedExtensionArgs,
   isMemoryChildProcess,
   MEMORY_CHILD_ENV_VAR,
+  canRunMemoryChild,
   resolveChildPiInvocation,
   resolveWatchedChildPiInvocation,
 } from "../../src/handlers/pi-child-process.js";
@@ -453,146 +454,29 @@ describe("resolveChildPiInvocation", () => {
       await fs.rm(directory, { recursive: true, force: true });
     }
   });
+});
 
-  it("resolves standalone omp.exe from execPath on Windows when no Pi CLI is available", async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-windows-omp-exec-"));
-    const ompPath = path.join(directory, "omp.exe");
-    const args = ["-p", "--no-session", "hello"];
+describe("canRunMemoryChild", () => {
+  const cases: Array<[string, Parameters<typeof canRunMemoryChild>[0], boolean]> = [
+    ["a script host", { platform: "linux", argv: ["/usr/bin/node", "/usr/lib/pi/dist/cli.js"] }, true],
+    ["no entry path", { platform: "linux", argv: ["/usr/bin/node"] }, true],
+    ["a compiled host", { platform: "darwin", argv: ["bun", "/$bunfs/root/omp-darwin-arm64"] }, false],
+    ["a compiled Windows host", { platform: "win32", argv: ["bun", "B:\\~BUN\\root\\omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["a compiled Windows host with forward slashes", { platform: "win32", argv: ["bun", "B:/~BUN/root/omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["Windows with a Pi CLI", { platform: "win32", argv: ["node.exe", "C:\\pi\\cli.js"], piCliPath: "C:\\pi\\cli.js" }, true],
+  ];
+  for (const [name, options, expected] of cases) {
+    it(`is ${expected} for ${name}`, () => assert.strictEqual(canRunMemoryChild(options), expected));
+  }
+
+  it("is false on Windows when no Pi CLI can be resolved", () => {
     const originalPath = process.env.PATH;
-    const originalLocalAppData = process.env.LOCALAPPDATA;
-
-    await fs.writeFile(ompPath, "");
     process.env.PATH = "";
-    delete process.env.LOCALAPPDATA;
     try {
-      assert.deepStrictEqual(
-        resolveChildPiInvocation(args, {
-          platform: "win32",
-          execPath: ompPath,
-          piCliPath: null,
-        }),
-        { command: ompPath, args },
-      );
+      assert.strictEqual(canRunMemoryChild({ platform: "win32", argv: ["node.exe"], piCliPath: null }), false);
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
-      if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = originalLocalAppData;
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("resolves standalone omp.exe on PATH on Windows when no Pi CLI is available", async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-windows-omp-path-"));
-    const ompPath = path.join(directory, "omp.exe");
-    const args = ["-p", "--no-session", "hello"];
-    const originalPath = process.env.PATH;
-    const originalLocalAppData = process.env.LOCALAPPDATA;
-
-    await fs.writeFile(ompPath, "");
-    process.env.PATH = `${directory};C:\\Windows\\System32`;
-    delete process.env.LOCALAPPDATA;
-    try {
-      assert.deepStrictEqual(
-        resolveChildPiInvocation(args, {
-          platform: "win32",
-          execPath: "C:\\Program Files\\nodejs\\node.exe",
-          piCliPath: null,
-        }),
-        { command: ompPath, args },
-      );
-    } finally {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-      if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = originalLocalAppData;
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("resolves standalone omp.exe from LOCALAPPDATA on Windows when not on PATH", async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-windows-omp-local-"));
-    const ompPath = path.join(directory, "omp", "omp.exe");
-    const args = ["-p", "--no-session", "hello"];
-    const originalPath = process.env.PATH;
-    const originalLocalAppData = process.env.LOCALAPPDATA;
-
-    await fs.mkdir(path.dirname(ompPath), { recursive: true });
-    await fs.writeFile(ompPath, "");
-    process.env.PATH = "";
-    process.env.LOCALAPPDATA = directory;
-    try {
-      assert.deepStrictEqual(
-        resolveChildPiInvocation(args, {
-          platform: "win32",
-          execPath: "C:\\Program Files\\nodejs\\node.exe",
-          piCliPath: null,
-        }),
-        { command: ompPath, args },
-      );
-    } finally {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-      if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = originalLocalAppData;
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("prefers pi.exe on PATH over an earlier omp.exe on PATH on Windows", async () => {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-windows-prefer-pi-"));
-    const ompDir = path.join(directory, "omp");
-    const piDir = path.join(directory, "pi");
-    const piPath = path.join(piDir, "pi.exe");
-    const args = ["-p", "--no-session", "hello"];
-    const originalPath = process.env.PATH;
-    const originalLocalAppData = process.env.LOCALAPPDATA;
-
-    await fs.mkdir(ompDir, { recursive: true });
-    await fs.mkdir(piDir, { recursive: true });
-    await fs.writeFile(path.join(ompDir, "omp.exe"), "");
-    await fs.writeFile(piPath, "");
-    process.env.PATH = `${ompDir};${piDir}`;
-    delete process.env.LOCALAPPDATA;
-    try {
-      assert.deepStrictEqual(
-        resolveChildPiInvocation(args, {
-          platform: "win32",
-          execPath: path.join(ompDir, "omp.exe"),
-          piCliPath: null,
-        }),
-        { command: piPath, args },
-      );
-    } finally {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-      if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = originalLocalAppData;
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("throws on Windows when neither Pi nor standalone OMP can be resolved", () => {
-    const originalPath = process.env.PATH;
-    const originalLocalAppData = process.env.LOCALAPPDATA;
-
-    process.env.PATH = "";
-    delete process.env.LOCALAPPDATA;
-    try {
-      assert.throws(
-        () =>
-          resolveChildPiInvocation(["-p", "--no-session", "hello"], {
-            platform: "win32",
-            execPath: "C:\\Program Files\\nodejs\\node.exe",
-            piCliPath: null,
-          }),
-        /Unable to resolve a directly executable Pi CLI on Windows/,
-      );
-    } finally {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-      if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-      else process.env.LOCALAPPDATA = originalLocalAppData;
     }
   });
 });

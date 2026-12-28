@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
 
 ### Fixed
+- Automatic consolidation works on hosts that cannot start a child process, such as standalone OMP: it runs in-process with the session's model instead of failing with `Unable to resolve a directly executable Pi CLI on Windows` ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
 - A ledger append that is skipped or fails (blocked rotation, permissions, full disk) now writes `.memory-ledger.stale` naming the identities whose newest record did not land; their recorded removals stop counting until a later append for the identity lands, so a skipped revoke can no longer unlink a re-added entry's only snapshot.
 - An unusable ledger key is reported as a mutation warning and in `/memory-reconcile` instead of silently disabling classification, and the key is never silently replaced.
 - `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.

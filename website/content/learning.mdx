@@ -128,7 +128,7 @@ Run this at any time:
 /memory-consolidate
 ```
 
-The command consolidates all non-empty targets: global memory, user profile, failure memory, and active project memory when a project is bound. It reports per-target success or failure, including chunk rounds and any partial-progress warning, then reloads each store from disk. Manual consolidation uses the direct transport by default (with subprocess fallback), while the automatic over-capacity and overflow-sweep paths always use the subprocess transport because they run without extension-runtime model access.
+The command consolidates all non-empty targets: global memory, user profile, failure memory, and active project memory when a project is bound. It reports per-target success or failure, including chunk rounds and any partial-progress warning, then reloads each store from disk. Manual consolidation uses the direct transport by default (with subprocess fallback), while automatic over-capacity consolidation uses the subprocess transport on hosts that can start one.
 
 Optional consolidation settings:
 
@@ -166,7 +166,7 @@ Set `reviewTransport` only when you need to override the default:
 | `"direct"` (default) | Try in-process completion first and fall back to the subprocess path on failure |
 | `"subprocess"` | Always use `pi -p` for every LLM-driven memory operation (the pre-PR #92 behavior) |
 
-Automatic over-capacity consolidation triggered from the memory store and the policy-only overflow sweep always use the subprocess path, since they run without extension-runtime model access. The manual `/memory-consolidate` command has runtime access and uses direct mode by default.
+Automatic over-capacity consolidation uses the subprocess path. The manual `/memory-consolidate` command uses direct mode by default. Some hosts, such as standalone OMP, are single compiled programs that cannot start the subprocess. There, automatic and manual consolidation both run in-process with the session's model, and `reviewTransport: "subprocess"` makes consolidation report an error.
 
 ## Concrete learning workflows
 

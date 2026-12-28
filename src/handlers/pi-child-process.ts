@@ -389,11 +389,6 @@ function resolvedPiCliPath(options: ResolveChildPiInvocationOptions): string | u
   return resolvedInstalledPiCliPath();
 }
 
-function isStandaloneOmpExecutable(value: string): boolean {
-  const baseName = value.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
-  return baseName === "omp.exe" || baseName === "omp.com";
-}
-
 function resolvedWindowsPiInvocation(
   args: string[],
   execPath: string,
@@ -425,31 +420,6 @@ function resolvedWindowsPiInvocation(
     }
   }
 
-  // Standalone OMP host fallback (issue #211): only used when no Pi CLI,
-  // executable, or shim is available on Windows.
-  if (isStandaloneOmpExecutable(execPath) && existsSync(execPath)) {
-    return { command: execPath, args };
-  }
-
-  for (const directory of pathEntries) {
-    for (const executableName of ["omp.exe", "omp.com"]) {
-      const executablePath = join(directory, executableName);
-      if (existsSync(executablePath)) {
-        return { command: executablePath, args };
-      }
-    }
-  }
-
-  const localAppData = (process.env.LOCALAPPDATA ?? "").trim().replace(/^"|"$/g, "");
-  if (localAppData) {
-    for (const executableName of ["omp.exe", "omp.com"]) {
-      const executablePath = join(localAppData, "omp", executableName);
-      if (existsSync(executablePath)) {
-        return { command: executablePath, args };
-      }
-    }
-  }
-
   return undefined;
 }
 
@@ -474,6 +444,25 @@ export function resolveChildPiInvocation(
   if (fallback) return fallback;
 
   throw new Error("Unable to resolve a directly executable Pi CLI on Windows");
+}
+
+/**
+ * Whether this process can start a memory child at all.
+ *
+ * The watchdog is a script run with `process.execPath`. Inside a compiled host
+ * such as standalone OMP that path is the host binary, which reads the script
+ * path as a chat message instead of running it. Bun gives compiled programs a
+ * virtual entry path, which identifies them whatever the binary is called.
+ */
+export function canRunMemoryChild(options: ResolveChildPiInvocationOptions = {}): boolean {
+  const entryPath = ((options.argv ?? process.argv)[1] ?? "").replace(/\\/g, "/").toLowerCase();
+  if (entryPath.startsWith("/$bunfs/") || /^[a-z]:\/~bun\//.test(entryPath)) return false;
+  try {
+    resolveChildPiInvocation([], options);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function resolveWatchedChildPiInvocation(

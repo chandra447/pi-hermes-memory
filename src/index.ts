@@ -56,7 +56,7 @@ import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } 
 import { registerPreviewContextCommand } from "./handlers/preview-context.ts";
 import { registerReconcileMemoryCommand } from "./handlers/reconcile-memory.ts";
 import { registerStandingPinCommand } from "./handlers/standing-pin.ts";
-import { isMemoryChildProcess } from "./handlers/pi-child-process.ts";
+import { canRunMemoryChild, isMemoryChildProcess } from "./handlers/pi-child-process.ts";
 import { StandingInstructions } from "./store/standing-instructions.ts";
 import { STANDING_FILE } from "./constants.ts";
 import { loadConfig } from "./config.ts";
@@ -533,7 +533,8 @@ export default function (pi: ExtensionAPI) {
       config.consolidationTimeoutMs,
       toolTarget,
       config,
-      null,
+      // A child is the normal route. Hosts that cannot start one consolidate in-process.
+      canRunMemoryChild() ? null : sessionContext ?? null,
       dbManager,
       toolTarget === "project" ? projectNameRef() : null,
     );
