@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-29
+
+### Changed
+- Session history indexing writes to disk far less often, so importing many sessions is faster on slow disks, most noticeably on Windows.
+- Session imports and other database writes wait for the disk less often on Node, which makes importing many sessions faster, most noticeably on Windows. A crash of Pi loses no completed database write. A power cut or operating system crash can now drop recent database writes, back to the last time SQLite flushed them to disk. Pi repairs most of them at the next start; see [SQLite details](https://chandra447.github.io/pi-hermes-memory/storage/#sqlite-details).
+
+### Fixed
+- Background review, session flush, and correction prompts include at most 5,000 characters of each memory store, with a note saying how many entries were left out, instead of sending every store in full ([#264](https://github.com/chandra447/pi-hermes-memory/issues/264)). Stored memories and `memory_search` are unaffected.
+- Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
+- Entries whose text contains a literal `<!-- created=... -->` comment keep their full text and correct dates in search instead of being cut off at the comment ([#364](https://github.com/chandra447/pi-hermes-memory/issues/364)). **After upgrading, run `/memory-sync-markdown` once** to repair entries that were already cut off; startup sync skips Markdown files that have not changed.
+- Automatic consolidation works on hosts that cannot start a child process, such as standalone OMP: it runs in-process with the session's model instead of failing with `Unable to resolve a directly executable Pi CLI on Windows` ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
+
+## [0.14.3] - 2026-12-28
+
 ### Added
 - **Acknowledged writes leave a durable, content-free trail** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): a successful mutation appends one line per entry it added or removed to `<memoryDir>/.memory-ledger.jsonl`, holding an HMAC-SHA-256 of the entry identity under a per-store random key rather than its text. Failed and no-op mutations record nothing, and the file rotates to `.memory-ledger.1.jsonl` at 2 MiB.
 - **`/memory-reconcile` reports entries that survive only in snapshots.** It classifies each snapshot-only entry as removed deliberately, unaccounted (acknowledged and never removed), or unknown, accepts extra archive paths to search for a recoverable copy, and never re-imports anything.
@@ -15,19 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snapshot retention stops preferring reconciled removals** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): an artifact whose only absent entry the ledger recorded as removed no longer displaces a present-only artifact, so the absent-entry preference is spent on entries that were acknowledged and never removed.
 - Memory entry ledger: a capacity eviction or an automatic consolidation drop is recorded as `evict` rather than `remove`, so the tool's own trimming no longer costs the recovery copy its absent-entry preference. Deliberate `remove` still means someone decided the entry goes.
 - The ledger's `at` stamp is now the maximum of the ledger's own highest record time and the clock, so a backwards clock step cannot make a later record lose to an earlier one.
-- Session history indexing writes to disk far less often, so importing many sessions is faster on slow disks, most noticeably on Windows.
-- Session imports and other database writes wait for the disk less often on Node, which makes importing many sessions faster, most noticeably on Windows. A crash of Pi loses no completed database write. A power cut or operating system crash can now drop recent database writes, back to the last time SQLite flushed them to disk. Pi repairs most of them at the next start; see [SQLite details](https://chandra447.github.io/pi-hermes-memory/storage/#sqlite-details).
 - Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
 
 ### Fixed
-- Background review, session flush, and correction prompts include at most 5,000 characters of each memory store, with a note saying how many entries were left out, instead of sending every store in full ([#264](https://github.com/chandra447/pi-hermes-memory/issues/264)). Stored memories and `memory_search` are unaffected.
 - A ledger append that is skipped or fails (blocked rotation, permissions, full disk) now writes `.memory-ledger.stale` naming the identities whose newest record did not land; their recorded removals stop counting until a later append for the identity lands, so a skipped revoke can no longer unlink a re-added entry's only snapshot.
 - An unusable ledger key is reported as a mutation warning and in `/memory-reconcile` instead of silently disabling classification, and the key is never silently replaced.
 - `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.
-- Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
-- Entries whose text contains a literal `<!-- created=... -->` comment keep their full text and correct dates in search instead of being cut off at the comment ([#364](https://github.com/chandra447/pi-hermes-memory/issues/364)). **After upgrading, run `/memory-sync-markdown` once** to repair entries that were already cut off; startup sync skips Markdown files that have not changed.
-- Automatic consolidation works on hosts that cannot start a child process, such as standalone OMP: it runs in-process with the session's model instead of failing with `Unable to resolve a directly executable Pi CLI on Windows` ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
 
 ## [0.14.2] - 2026-12-21
 
