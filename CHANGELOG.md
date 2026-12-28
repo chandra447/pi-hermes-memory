@@ -18,10 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
 
 ### Fixed
-- Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
 - A ledger append that is skipped or fails (blocked rotation, permissions, full disk) now writes `.memory-ledger.stale` naming the identities whose newest record did not land; their recorded removals stop counting until a later append for the identity lands, so a skipped revoke can no longer unlink a re-added entry's only snapshot.
 - An unusable ledger key is reported as a mutation warning and in `/memory-reconcile` instead of silently disabling classification, and the key is never silently replaced.
 - `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.
+- Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
 
 ## [0.14.2] - 2026-12-21
