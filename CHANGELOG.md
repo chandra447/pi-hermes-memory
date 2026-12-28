@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.
 - Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
+- Automatic consolidation works on hosts that cannot start a child process, such as standalone OMP: it runs in-process with the session's model instead of failing with `Unable to resolve a directly executable Pi CLI on Windows` ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
 
 ## [0.14.2] - 2026-12-21
 

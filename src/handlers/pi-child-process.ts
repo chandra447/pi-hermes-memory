@@ -446,6 +446,25 @@ export function resolveChildPiInvocation(
   throw new Error("Unable to resolve a directly executable Pi CLI on Windows");
 }
 
+/**
+ * Whether this process can start a memory child at all.
+ *
+ * The watchdog is a script run with `process.execPath`. Inside a compiled host
+ * such as standalone OMP that path is the host binary, which reads the script
+ * path as a chat message instead of running it. Bun gives compiled programs a
+ * virtual entry path, which identifies them whatever the binary is called.
+ */
+export function canRunMemoryChild(options: ResolveChildPiInvocationOptions = {}): boolean {
+  const entryPath = ((options.argv ?? process.argv)[1] ?? "").replace(/\\/g, "/").toLowerCase();
+  if (entryPath.startsWith("/$bunfs/") || /^[a-z]:\/~bun\//.test(entryPath)) return false;
+  try {
+    resolveChildPiInvocation([], options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveWatchedChildPiInvocation(
   invocation: ChildPiInvocation,
   timeoutMs: number,

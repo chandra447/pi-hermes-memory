@@ -4,11 +4,12 @@
  *
  * Default transport: in-process direct completion (same mechanism as
  * background review — see review-memory-ops.ts), used only when a caller
- * supplies model/modelRegistry access (the manual `/memory-consolidate`
- * command has it; the automatic over-capacity consolidator registered on
- * MemoryStore does not, since MemoryStore itself has no extension-runtime
- * access, so that path stays subprocess-only). Falls back to a `pi -p`
- * subprocess when direct mode is unavailable, declines, or fails.
+ * supplies model/modelRegistry access: the manual `/memory-consolidate`
+ * command always does, the automatic over-capacity consolidator only on hosts
+ * that cannot run a child process. Falls back to a `pi -p` subprocess when
+ * direct mode is unavailable, declines, or fails. A host without child support
+ * has no fallback, so there the direct completion runs under the consolidation
+ * lock that otherwise serializes children.
  *
  * The subprocess child process modifies files on disk, so the parent MUST
  * reload from disk after a subprocess-based consolidation completes.
@@ -31,8 +32,8 @@ import {
   ENTRY_DELIMITER,
 } from "../constants.ts";
 import type { ConsolidationResult, MemoryConfig } from "../types.ts";
-import { cleanChildStderr, execChildPrompt } from "./pi-child-process.ts";
-import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext } from "./review-memory-ops.ts";
+import { canRunMemoryChild, cleanChildStderr, execChildPrompt } from "./pi-child-process.ts";
+import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext, type DirectReviewResult } from "./review-memory-ops.ts";
 import { runAbortable } from "../effect/boundary.ts";
 import { acquireConsolidationLease } from "../store/consolidation-lock.ts";
 import { readAutomaticConsolidationProgress } from "../store/consolidation-state.ts";
@@ -225,6 +226,19 @@ export function takeChunk(entries: string[], chunkChars: number): string[] {
   return batch;
 }
 
+interface ConsolidationDependencies {
+  runDirectMemoryCompletion?: typeof runDirectMemoryCompletion;
+  canRunChild?: () => boolean;
+}
+
+function emptyCompletionResult(ctx: DirectReviewContext): ConsolidationResult {
+  const modelRef = ctx.model?.provider ? `${ctx.model.provider}/${ctx.model.id}` : "model";
+  return {
+    consolidated: false,
+    error: `${modelRef} returned an empty completion; no consolidation attempted`,
+  };
+}
+
 export async function triggerConsolidation(
   pi: ExtensionAPI,
   store: MemoryStore,
@@ -236,17 +250,51 @@ export async function triggerConsolidation(
   directCtx: DirectReviewContext | null = null,
   dbManager: DatabaseManager | null = null,
   projectName?: string | null,
-  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  deps: ConsolidationDependencies = {},
 ): Promise<ConsolidationResult> {
   const entries = entriesForTarget(store, target);
   const currentContent = entries.join(ENTRY_DELIMITER);
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
   const usageSignals = loadUsageSignals(dbManager, llmConfig, target, toolTarget, projectName);
+  const childAvailable = (deps.canRunChild ?? canRunMemoryChild)();
+
+  const completeDirect = (ctx: DirectReviewContext, listed: string[]): Promise<DirectReviewResult> => {
+    const signalsSection = usageSignalsSectionText(usageSignals, listed);
+    return runDirect(
+      ctx,
+      store,
+      toolTarget === "project" ? store : null,
+      {
+        systemPrompt: DIRECT_CONSOLIDATION_SYSTEM_PROMPT,
+        userPrompt: [
+          `--- Current ${labelForTarget(target, toolTarget)} Entries (target: '${toolTarget}') ---`,
+          listed.join(ENTRY_DELIMITER) || "(empty)",
+          ...(signalsSection ? ["", signalsSection] : []),
+          "",
+          `Only emit operations with "target": "${toolTarget}".`,
+        ].join("\n"),
+        config: llmConfig,
+        timeoutMs,
+        signal,
+        requireAtomicShrink: true,
+        expectedTarget: toolTarget,
+      },
+      dbManager,
+      projectName,
+    );
+  };
+
+  if (!childAvailable && !usesDirectTransport(llmConfig)) {
+    return {
+      consolidated: false,
+      error: 'This host cannot run a consolidation subprocess. Set reviewTransport to "direct".',
+    };
+  }
 
   // Explicit consolidation must observe an active automatic sweep rather than
   // duplicate its model work. Check before the direct path too, which does not
   // acquire the consolidation lease (empty_response must still acquire none).
-  if (directCtx && usesDirectTransport(llmConfig) && dbManager) {
+  if (childAvailable && directCtx && usesDirectTransport(llmConfig) && dbManager) {
     const active = await readAutomaticConsolidationProgress(dbManager, store, toolTarget);
     if (active) {
       const counts = `${active.done}${active.total !== undefined ? `/${active.total}` : ""}`;
@@ -258,32 +306,9 @@ export async function triggerConsolidation(
     }
   }
 
-  if (directCtx && usesDirectTransport(llmConfig)) {
+  if (childAvailable && directCtx && usesDirectTransport(llmConfig)) {
     try {
-      const directEntriesHeader = `--- Current ${labelForTarget(target, toolTarget)} Entries (target: '${toolTarget}') ---`;
-      const directSignalsSection = usageSignalsSectionText(usageSignals, entries);
-      const directResult = await runDirect(
-        directCtx,
-        store,
-        toolTarget === "project" ? store : null,
-        {
-          systemPrompt: DIRECT_CONSOLIDATION_SYSTEM_PROMPT,
-          userPrompt: [
-            directEntriesHeader,
-            currentContent || "(empty)",
-            ...(directSignalsSection ? ["", directSignalsSection] : []),
-            "",
-            `Only emit operations with "target": "${toolTarget}".`,
-          ].join("\n"),
-          config: llmConfig,
-          timeoutMs,
-          signal,
-          requireAtomicShrink: true,
-          expectedTarget: toolTarget,
-        },
-        dbManager,
-        projectName,
-      );
+      const directResult = await completeDirect(directCtx, entries);
       // Consolidation only did its job if it actually freed space — unlike
       // review/flush/correction, an empty or fully-skipped result here is a
       // failure worth falling back to subprocess for, not a normal outcome.
@@ -297,13 +322,7 @@ export async function triggerConsolidation(
       // must actually shrink — but this case reports instead of acquiring
       // the consolidation lock and spawning the child.
       if (directResult.ok && directResult.fallbackReason === "empty_response") {
-        const modelRef = directCtx.model?.provider
-          ? `${directCtx.model.provider}/${directCtx.model.id}`
-          : "model";
-        return {
-          consolidated: false,
-          error: `${modelRef} returned an empty completion; no consolidation attempted`,
-        };
+        return emptyCompletionResult(directCtx);
       }
     } catch {
       // Fall through to subprocess below.
@@ -360,6 +379,26 @@ export async function triggerConsolidation(
             promptEntries = refreshed;
           }
           // Reload failure keeps the entries we already read.
+        }
+
+        if (!childAvailable) {
+          if (!directCtx) {
+            return {
+              consolidated: false,
+              error: "This host cannot run a consolidation subprocess, and no session model is available yet.",
+            };
+          }
+          if (promptEntries.length === 0) {
+            return { consolidated: false, error: "there are no entries to consolidate" };
+          }
+          const direct = yield* Effect.tryPromise({
+            try: () => completeDirect(directCtx, promptEntries),
+            catch: error => error,
+          });
+          if (direct.ok && direct.appliedCount > 0) return { consolidated: true };
+          if (direct.fallbackReason === "empty_response") return emptyCompletionResult(directCtx);
+          const reason = direct.error ?? direct.fallbackReason ?? "the model proposed no usable changes";
+          return { consolidated: false, error: `In-process consolidation freed no space: ${reason.slice(0, 200)}` };
         }
 
         if (!chunkingEnabled) {
@@ -577,7 +616,7 @@ export function registerConsolidateCommand(
   projectName: ProjectNameRef = null,
   llmConfig: ConsolidationLlmConfig = {},
   dbManager: DatabaseManager | null = null,
-  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  deps: ConsolidationDependencies = {},
 ): void {
   pi.registerCommand("memory-consolidate", {
     description: "Manually trigger memory consolidation to free up space",

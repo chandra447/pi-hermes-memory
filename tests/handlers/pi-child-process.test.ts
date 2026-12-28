@@ -16,6 +16,7 @@ import {
   inheritedExtensionArgs,
   isMemoryChildProcess,
   MEMORY_CHILD_ENV_VAR,
+  canRunMemoryChild,
   resolveChildPiInvocation,
   resolveWatchedChildPiInvocation,
 } from "../../src/handlers/pi-child-process.js";
@@ -451,6 +452,31 @@ describe("resolveChildPiInvocation", () => {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
       await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("canRunMemoryChild", () => {
+  const cases: Array<[string, Parameters<typeof canRunMemoryChild>[0], boolean]> = [
+    ["a script host", { platform: "linux", argv: ["/usr/bin/node", "/usr/lib/pi/dist/cli.js"] }, true],
+    ["no entry path", { platform: "linux", argv: ["/usr/bin/node"] }, true],
+    ["a compiled host", { platform: "darwin", argv: ["bun", "/$bunfs/root/omp-darwin-arm64"] }, false],
+    ["a compiled Windows host", { platform: "win32", argv: ["bun", "B:\\~BUN\\root\\omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["a compiled Windows host with forward slashes", { platform: "win32", argv: ["bun", "B:/~BUN/root/omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["Windows with a Pi CLI", { platform: "win32", argv: ["node.exe", "C:\\pi\\cli.js"], piCliPath: "C:\\pi\\cli.js" }, true],
+  ];
+  for (const [name, options, expected] of cases) {
+    it(`is ${expected} for ${name}`, () => assert.strictEqual(canRunMemoryChild(options), expected));
+  }
+
+  it("is false on Windows when no Pi CLI can be resolved", () => {
+    const originalPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      assert.strictEqual(canRunMemoryChild({ platform: "win32", argv: ["node.exe"], piCliPath: null }), false);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
     }
   });
 });
