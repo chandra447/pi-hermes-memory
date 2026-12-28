@@ -247,12 +247,30 @@ function getMemoryById(dbManager: DatabaseManager, id: number): SqliteMemoryEntr
   return row ? mapRow(row) : null;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(value: string): boolean {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 function minDate(a: string, b: string): string {
-  return a <= b ? a : b;
+  const aValid = isValidIsoDate(a);
+  const bValid = isValidIsoDate(b);
+  if (aValid && bValid) return a <= b ? a : b;
+  if (bValid) return b;
+  if (aValid) return a;
+  return today();
 }
 
 function maxDate(a: string, b: string): string {
-  return a >= b ? a : b;
+  const aValid = isValidIsoDate(a);
+  const bValid = isValidIsoDate(b);
+  if (aValid && bValid) return a >= b ? a : b;
+  if (bValid) return b;
+  if (aValid) return a;
+  return today();
 }
 
 function escapeLikePattern(text: string): string {
@@ -273,7 +291,7 @@ function isShortCjkLiteralQuery(query: string): boolean {
 }
 
 function parseMetadataComment(raw: string): { text: string; created: string; lastReferenced: string; project: string | null } {
-  const match = raw.match(/^(.*?)\s*<!--\s*created=([^,]+),\s*last=([^,>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
+  const match = raw.match(/^(.*?)\s*<!--\s*created=([^,\r\n>]+),\s*last=([^,\r\n>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
   if (match) {
     let project: string | null = null;
     if (match[4]) {

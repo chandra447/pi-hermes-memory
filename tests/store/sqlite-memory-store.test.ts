@@ -201,6 +201,92 @@ describe('sqlite-memory-store', () => {
       assert.strictEqual(entries[0].project, 'project-a');
       assert.doesNotMatch(entries[0].content, /Project: project-a/);
     });
+
+    it('does not truncate an entry containing a literal metadata comment in its body (#364)', () => {
+      const body = "[example] Don't write a literal `<!-- created=... -->` in the body.";
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23 -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+
+      reconcileMarkdownFailureScopes(dbManager, [raw]);
+      const entries = getMemories(dbManager, { target: 'failure', project: null });
+      assert.strictEqual(entries.length, 1);
+      assert.strictEqual(entries[0].content, body);
+      assert.strictEqual(entries[0].created, '2026-12-14');
+      assert.strictEqual(entries[0].lastReferenced, '2026-12-23');
+    });
+
+    it('anchors metadata parsing to the trailing comment when body contains a full comment example (#364)', () => {
+      const body = '[example] Literal `<!-- created=2026-01-01, last=2026-01-02 -->` example.';
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23, project64=cHJvamVjdC1h -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+    });
+
+    it('self-heals corrupted created/last_referenced dates and ignores invalid incoming dates (#365)', () => {
+      // Existing row has garbage created/last_referenced (e.g. from #364)
+      addMemory(
+        dbManager,
+        'healable entry',
+        'memory',
+        null,
+        null,
+        null,
+        null,
+        null,
+        '... --> garbage',
+        '~~~not-a-date',
+      );
+
+      const healed = syncMemoryEntry(dbManager, {
+        content: 'healable entry',
+        target: 'memory',
+        created: '2026-12-14',
+        lastReferenced: '2026-12-23',
+      });
+      assert.strictEqual(healed.action, 'existing');
+      assert.strictEqual(healed.entry.created, '2026-12-14');
+      assert.strictEqual(healed.entry.lastReferenced, '2026-12-23');
+
+      // Valid existing row must not be poisoned by invalid incoming dates
+      const guarded = syncMemoryEntry(dbManager, {
+        content: 'healable entry',
+        target: 'memory',
+        created: '... --> poisoned',
+        lastReferenced: '~~~poisoned',
+      });
+      assert.strictEqual(guarded.action, 'existing');
+      assert.strictEqual(guarded.entry.created, '2026-12-14');
+      assert.strictEqual(guarded.entry.lastReferenced, '2026-12-23');
+
+      // Both invalid falls back to a valid YYYY-MM-DD date (today)
+      addMemory(
+        dbManager,
+        'double-corrupt entry',
+        'memory',
+        null,
+        null,
+        null,
+        null,
+        null,
+        'bad-created',
+        'bad-last',
+      );
+      const fallback = syncMemoryEntry(dbManager, {
+        content: 'double-corrupt entry',
+        target: 'memory',
+        created: '2026-02-30',
+        lastReferenced: '2026-13-01',
+      });
+      assert.match(fallback.entry.created, /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(fallback.entry.lastReferenced, /^\d{4}-\d{2}-\d{2}$/);
+    });
   });
 
   describe('reconcileMarkdownMemoryScope', () => {
