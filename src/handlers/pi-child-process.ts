@@ -389,6 +389,11 @@ function resolvedPiCliPath(options: ResolveChildPiInvocationOptions): string | u
   return resolvedInstalledPiCliPath();
 }
 
+function isStandaloneOmpExecutable(value: string): boolean {
+  const baseName = value.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
+  return baseName === "omp.exe" || baseName === "omp.com";
+}
+
 function resolvedWindowsPiInvocation(
   args: string[],
   execPath: string,
@@ -416,6 +421,31 @@ function resolvedWindowsPiInvocation(
     ]) {
       if (existsSync(cliPath)) {
         return { command: execPath, args: [cliPath, ...args] };
+      }
+    }
+  }
+
+  // Standalone OMP host fallback (issue #211): only used when no Pi CLI,
+  // executable, or shim is available on Windows.
+  if (isStandaloneOmpExecutable(execPath) && existsSync(execPath)) {
+    return { command: execPath, args };
+  }
+
+  for (const directory of pathEntries) {
+    for (const executableName of ["omp.exe", "omp.com"]) {
+      const executablePath = join(directory, executableName);
+      if (existsSync(executablePath)) {
+        return { command: executablePath, args };
+      }
+    }
+  }
+
+  const localAppData = (process.env.LOCALAPPDATA ?? "").trim().replace(/^"|"$/g, "");
+  if (localAppData) {
+    for (const executableName of ["omp.exe", "omp.com"]) {
+      const executablePath = join(localAppData, "omp", executableName);
+      if (existsSync(executablePath)) {
+        return { command: executablePath, args };
       }
     }
   }
