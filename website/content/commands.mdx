@@ -222,6 +222,7 @@ Reports entries that exist only in recovery snapshots, and why: the entry ledger
 ├─ Stores scanned: 2
 ├─ Snapshot-only entries: 3
 ├─ Removed deliberately (recorded): 1
+├─ Evicted by the tool (recorded, copy kept): 0
 ├─ Unaccounted (acknowledged, no recorded removal): 1
 ├─ Unknown provenance: 1
 └─ Recoverable from an archive: 1
@@ -245,6 +246,7 @@ Quotes keep a path with spaces together. A directory is scanned one level deep; 
 ### What each class means
 
 - **Removed deliberately**: the tool recorded a removal, so the snapshot is reconciled history. Retention no longer prefers it.
+- **Evicted by the tool**: the tool dropped the entry automatically (capacity eviction or consolidation rewrite), not from a per-entry removal. Retention still prefers keeping the snapshot copy.
 - **Unaccounted**: the tool acknowledged the entry and recorded no removal. A manual edit that deletes an entry looks the same, which is why the label says "no recorded removal".
 - **Unknown provenance**: no ledger record, which is every entry saved before the ledger existed or by an editor outside the tool.
 
