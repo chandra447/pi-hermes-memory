@@ -688,4 +688,64 @@ describe("setupCorrectionDetector handler", () => {
 
     assert.strictEqual(Object.keys(handlers).length, 0, "no handlers should be registered when disabled");
   });
+
+  it("bounds memory, user, and project store excerpts in correction prompts to 5000 chars", async () => {
+    const makeEntries = (prefix: string) =>
+      Array.from({ length: 10 }, (_, idx) => `${prefix}-${idx}: ` + "x".repeat(790));
+    const oversizedStore = {
+      getMemoryEntries: () => [...makeEntries("mem"), "oversized: " + "z".repeat(5_500)],
+      getUserEntries: () => makeEntries("usr"),
+      addFailure: async () => {},
+    } as unknown as MemoryStore;
+    const oversizedProjectStore = {
+      getMemoryEntries: () => makeEntries("prj"),
+    } as unknown as Parameters<typeof setupCorrectionDetector>[2];
+
+    const pi = createMockPi();
+    const directPrompts: string[] = [];
+    setupCorrectionDetector(
+      pi,
+      oversizedStore,
+      oversizedProjectStore,
+      { ...config, reviewTransport: "direct" },
+      null,
+      "project-a",
+      {
+        runDirectMemoryCompletion: async (_ctx, _store, _projectStore, options) => {
+          directPrompts.push(options.userPrompt);
+          return { ok: true, appliedCount: 0 };
+        },
+      },
+    );
+
+    fireMessageEnd("user", "don't do that");
+    await fireTurnEnd(correctionBranch());
+
+    assert.strictEqual(directPrompts.length, 1);
+    const userPrompt = directPrompts[0];
+    const extractSection = (header: string, nextHeader: string) => {
+      const start = userPrompt.indexOf(header);
+      assert.ok(start !== -1, `missing header ${header}`);
+      const contentStart = start + header.length + 1;
+      const end = userPrompt.indexOf(`\n\n${nextHeader}`, contentStart);
+      assert.ok(end !== -1, `missing next header ${nextHeader}`);
+      return userPrompt.slice(contentStart, end);
+    };
+
+    const memSection = extractSection("--- Current Memory ---", "--- Current User Profile ---");
+    const userSection = extractSection("--- Current User Profile ---", "--- Current Project Memory ---");
+    const projectSection = extractSection("--- Current Project Memory ---", "--- User Correction to Save ---");
+
+    assert.ok(memSection.length <= 5_000, `memory section exceeded 5000 chars: ${memSection.length}`);
+    assert.ok(userSection.length <= 5_000, `user section exceeded 5000 chars: ${userSection.length}`);
+    assert.ok(projectSection.length <= 5_000, `project section exceeded 5000 chars: ${projectSection.length}`);
+
+    assert.ok(!memSection.includes("oversized:"));
+    assert.ok(memSection.includes("mem-9:"));
+    assert.ok(!memSection.includes("mem-0:"));
+    assert.ok(userSection.includes("usr-9:"));
+    assert.ok(!userSection.includes("usr-0:"));
+    assert.ok(projectSection.includes("prj-9:"));
+    assert.ok(!projectSection.includes("prj-0:"));
+  });
 });

@@ -1183,5 +1183,57 @@ describe("shutdown flush budget", () => {
     });
     assert.equal(notifications.length, 0);
   });
+
+  it("bounds memory, user, and project store excerpts in direct flush prompts to 5000 chars", async () => {
+    const makeEntries = (prefix: string) =>
+      Array.from({ length: 10 }, (_, idx) => `${prefix}-${idx}: ` + "x".repeat(790));
+    const oversizedStore = {
+      getMemoryEntries: () => [...makeEntries("mem"), "oversized: " + "z".repeat(5_500)],
+      getUserEntries: () => makeEntries("usr"),
+    } as unknown as MemoryStore;
+    const oversizedProjectStore = {
+      getMemoryEntries: () => makeEntries("prj"),
+    } as unknown as Parameters<typeof setupSessionFlush>[2];
+
+    setupSessionFlush(
+      mockPi.pi,
+      oversizedStore,
+      oversizedProjectStore,
+      defaultConfig({ reviewTransport: "direct" }),
+      null,
+      "project-a",
+      makeDirectDeps({ ok: true, appliedCount: 0 }),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, defaultFlushCtx());
+
+    assert.equal(directCalls.length, 1);
+    const { userPrompt } = directCalls[0][3] as { userPrompt: string };
+    const extractSection = (header: string, nextHeader: string) => {
+      const start = userPrompt.indexOf(header);
+      assert.ok(start !== -1, `missing header ${header}`);
+      const contentStart = start + header.length + 1;
+      const end = userPrompt.indexOf(`\n\n${nextHeader}`, contentStart);
+      assert.ok(end !== -1, `missing next header ${nextHeader}`);
+      return userPrompt.slice(contentStart, end);
+    };
+
+    const memSection = extractSection("--- Current Memory ---", "--- Current User Profile ---");
+    const userSection = extractSection("--- Current User Profile ---", "--- Current Project Memory ---");
+    const projectSection = extractSection("--- Current Project Memory ---", "--- Conversation ---");
+
+    assert.ok(memSection.length <= 5_000, `memory section exceeded 5000 chars: ${memSection.length}`);
+    assert.ok(userSection.length <= 5_000, `user section exceeded 5000 chars: ${userSection.length}`);
+    assert.ok(projectSection.length <= 5_000, `project section exceeded 5000 chars: ${projectSection.length}`);
+
+    assert.ok(!memSection.includes("oversized:"));
+    assert.ok(memSection.includes("mem-9:"));
+    assert.ok(!memSection.includes("mem-0:"));
+    assert.ok(userSection.includes("usr-9:"));
+    assert.ok(!userSection.includes("usr-0:"));
+    assert.ok(projectSection.includes("prj-9:"));
+    assert.ok(!projectSection.includes("prj-0:"));
+  });
 });
 

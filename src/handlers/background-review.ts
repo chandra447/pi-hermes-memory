@@ -18,7 +18,7 @@ import {
 } from "../constants.ts";
 import { MemoryStore } from "../store/memory-store.ts";
 import { scanContent } from "../store/content-scanner.ts";
-import { fenceMemoryContext } from "../prompt-context.ts";
+import { fenceMemoryContext, formatStoreExcerpt, formatStoreExcerptText } from "../prompt-context.ts";
 import { DatabaseManager } from "../store/db.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
@@ -85,17 +85,17 @@ export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
     buildMemoryTargetRoutingGuidance(input.currentProject !== null),
     "",
     "--- Current Memory ---",
-    input.currentMemory || "(empty)",
+    formatStoreExcerptText(input.currentMemory) || "(empty)",
     "",
     "--- Current User Profile ---",
-    input.currentUser || "(empty)",
+    formatStoreExcerptText(input.currentUser) || "(empty)",
   ];
 
   if (input.currentProject !== null) {
     reviewPrompt.push(
       "",
       "--- Current Project Memory ---",
-      input.currentProject || "(empty)",
+      formatStoreExcerptText(input.currentProject) || "(empty)",
     );
   }
 
@@ -112,17 +112,17 @@ export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
 export function buildDirectReviewUserPrompt(input: ReviewPromptInput): string {
   const sections = [
     "--- Current Memory ---",
-    input.currentMemory || "(empty)",
+    formatStoreExcerptText(input.currentMemory) || "(empty)",
     "",
     "--- Current User Profile ---",
-    input.currentUser || "(empty)",
+    formatStoreExcerptText(input.currentUser) || "(empty)",
   ];
 
   if (input.currentProject !== null) {
     sections.push(
       "",
       "--- Current Project Memory ---",
-      input.currentProject || "(empty)",
+      formatStoreExcerptText(input.currentProject) || "(empty)",
     );
   }
 
@@ -245,9 +245,9 @@ export function setupBackgroundReview(
       : diskFailures.success;
     const promptInput: ReviewPromptInput = {
       parts,
-      currentMemory: store.getMemoryEntries().join("\n§\n"),
-      currentUser: store.getUserEntries().join("\n§\n"),
-      currentProject: activeProjectStore ? activeProjectStore.getMemoryEntries().join("\n§\n") : null,
+      currentMemory: formatStoreExcerpt(store.getMemoryEntries()),
+      currentUser: formatStoreExcerpt(store.getUserEntries()),
+      currentProject: activeProjectStore ? formatStoreExcerpt(activeProjectStore.getMemoryEntries()) : null,
       currentFailures: formatExistingFailures(failureEntries),
     };
     const subprocessPrompt = buildSubprocessReviewPrompt(promptInput);
