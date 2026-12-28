@@ -238,20 +238,24 @@ describe('SQLite durability', () => {
       assertOtherProjectRepaired();
     });
 
-    it('keeps the older recall counts', async () => {
+    it('keeps the older recall counts and dates', async () => {
       writeMemories(memoryDir, ['countednote']);
       await sync([]);
       const id = searchMemories(manager, 'countednote')[0]!.id;
-      const hits = () => manager.getDb().prepare('SELECT hit_count FROM memories WHERE id = ?').get(id).hit_count;
-      recordSearchHits(manager, [id]);
+      const recall = () => manager.getDb().prepare('SELECT hit_count, last_hit_at FROM memories WHERE id = ?').get(id);
+      const older = { hit_count: 1, last_hit_at: '2026-05-01' };
+      manager.getDb().prepare('UPDATE memories SET hit_count = ?, last_hit_at = ? WHERE id = ?')
+        .run(older.hit_count, older.last_hit_at, id);
       await loseCommitsOf(() => {
         recordSearchHits(manager, [id]);
-        assert.equal(hits(), 2);
+        const newer = recall();
+        assert.equal(newer.hit_count, 2);
+        assert.notEqual(newer.last_hit_at, older.last_hit_at);
       });
 
       await sync([]);
 
-      assert.equal(hits(), 1);
+      assert.deepEqual(recall(), older);
     });
 
     it('indexes a session again when its import was lost', async () => {
