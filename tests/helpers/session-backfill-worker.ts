@@ -18,6 +18,8 @@ interface WorkerConfig {
   pollIntervalMs?: number;
   progressIntervalMs?: number;
   batchYieldMs?: number;
+  /** Pause between batches until this file exists. The lease heartbeat keeps running. */
+  holdUntilFile?: string;
   freezeAtDone?: number;
   freezeReleaseFile?: string;
   freezeTimeoutMs?: number;
@@ -45,9 +47,12 @@ async function finish(value: Record<string, unknown>, code = 0): Promise<void> {
   process.exit(code);
 }
 
-const batchYield = config.batchYieldMs && config.batchYieldMs > 0
+const { batchYieldMs = 0, holdUntilFile } = config;
+const batchYield = batchYieldMs > 0 || holdUntilFile
   ? async () => {
-      await new Promise<void>((resolve) => { setTimeout(resolve, config.batchYieldMs); });
+      do {
+        await new Promise<void>((resolve) => { setTimeout(resolve, batchYieldMs || 10); });
+      } while (holdUntilFile && !fs.existsSync(holdUntilFile));
     }
   : undefined;
 

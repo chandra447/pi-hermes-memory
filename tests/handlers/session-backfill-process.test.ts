@@ -381,10 +381,13 @@ describe('session backfill across processes', () => {
     const damaged = path.join(sessionsDir, 'project-a', 'damaged.jsonl');
     fs.writeFileSync(damaged, '{"type":"session"}\n');
 
+    // The owner waits mid-run until the manual caller has seen its progress.
+    const observedFile = path.join(tmpDir, 'observed');
     const owner = spawnWorker({
       batchYieldMs: 30,
       maxFilesPerBatch: 4,
       progressIntervalMs: 10,
+      holdUntilFile: observedFile,
     });
     const manual = spawnWorker({
       mode: 'manual',
@@ -398,6 +401,8 @@ describe('session backfill across processes', () => {
     await owner.start();
     await owner.waitFor((event) => event.type === 'progress' && event.progress?.remote !== true, 10_000);
     await manual.start();
+    await manual.waitFor((event) => event.type === 'progress' && event.progress?.remote === true, 10_000);
+    fs.writeFileSync(observedFile, '');
     const ownerDone = await owner.waitFor((event) => event.type === 'done', 20_000);
     const manualDone = await manual.waitFor((event) => event.type === 'done', 20_000);
 
