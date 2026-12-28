@@ -1,7 +1,47 @@
-import { MEMORY_POLICY_PROMPT, MEMORY_POLICY_PROMPT_COMPACT } from "./constants.ts";
+import { ENTRY_DELIMITER, MEMORY_POLICY_PROMPT, MEMORY_POLICY_PROMPT_COMPACT } from "./constants.ts";
 import type { MemoryConfig } from "./types.ts";
 import type { MemoryStore } from "./store/memory-store.ts";
 import type { StandingInstructions } from "./store/standing-instructions.ts";
+
+/** Per-store character budget for background review, flush, and correction prompts. */
+export const PROMPT_STORE_MAX_CHARS = 5_000;
+
+/**
+ * Format store entries for a background prompt within `maxChars`.
+ * Leaves stores that fit intact; when over budget, selects whole entries
+ * newest-first without truncating an entry mid-entry.
+ */
+export function formatStoreExcerpt(
+  entries: string[],
+  maxChars: number = PROMPT_STORE_MAX_CHARS,
+): string {
+  const nonEmpty = entries.filter(Boolean);
+  const full = nonEmpty.join(ENTRY_DELIMITER);
+  if (full.length <= maxChars) return full;
+
+  const selected: string[] = [];
+  let remaining = Math.max(0, maxChars);
+  for (let index = nonEmpty.length - 1; index >= 0; index--) {
+    const entry = nonEmpty[index];
+    const length = entry.length + (selected.length > 0 ? ENTRY_DELIMITER.length : 0);
+    if (length > remaining) continue;
+    selected.push(entry);
+    remaining -= length;
+  }
+  return selected.join(ENTRY_DELIMITER);
+}
+
+/**
+ * Bound an already-joined store string to `maxChars` on entry delimiter
+ * boundaries.
+ */
+export function formatStoreExcerptText(
+  text: string,
+  maxChars: number = PROMPT_STORE_MAX_CHARS,
+): string {
+  if (!text || text.length <= maxChars) return text;
+  return formatStoreExcerpt(text.split(ENTRY_DELIMITER), maxChars);
+}
 
 type MemoryPolicyConfig = Pick<MemoryConfig, "memoryPolicyStyle" | "memoryPolicyCustomText"> & { skillsEnabled?: boolean };
 
