@@ -245,7 +245,7 @@ MEMORY TARGETS:
 
 TOOLS:
 - memory_add requires target and content; category and failure_reason are optional for failure memories.
-- memory_replace requires target, old_text, and content.
+- memory_replace requires target, old_text, and content; content must include the WHOLE existing entry verbatim (every line/sentence) — read the entry first and copy it; for lossy rewrites use memory_remove + memory_add.
 - memory_remove requires target and old_text.
 - Use the action-specific tool that matches the requested mutation.`;
 // ─── Shared memory target routing guidance ───

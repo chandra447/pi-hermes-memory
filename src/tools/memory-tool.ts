@@ -463,11 +463,12 @@ Add one durable entry. The target and content fields are required.`,
     "Memory Replace",
     `${commonDescription}
 
-Replace one existing entry. The target, old_text, and content fields are required.`,
+Replace one existing entry. The target, old_text, and content fields are required.
+IMPORTANT: content MUST contain the ENTIRE existing entry verbatim (every line for multi-line entries, every sentence for single-line entries) plus your changes — partial fragments are refused. Read the entry first (memory_search / read the md file) and copy it, then edit. For a lossy rewrite/compression use memory_remove + memory_add instead.`,
     Type.Object({
       target,
       old_text: Type.String({ description: "Substring identifying the entry to replace." }),
-      content: Type.String({ description: "Replacement entry content." }),
+      content: Type.String({ description: "Replacement entry content — must include the entire existing entry verbatim (plus your edits)." }),
     }),
   );
   registerActionTool(

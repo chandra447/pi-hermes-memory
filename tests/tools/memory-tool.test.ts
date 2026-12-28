@@ -683,6 +683,22 @@ describe("registerMemoryTool", () => {
     );
   });
 
+  it("documents that memory_replace content must include the whole existing entry", () => {
+    const registeredTools: Record<string, any> = {};
+    const mockPi = {
+      registerTool: (definition: any) => {
+        registeredTools[definition.name] = definition;
+      },
+    } as unknown as ExtensionAPI;
+
+    registerMemoryTool(mockPi, {} as MemoryStore, null);
+
+    const replaceTool = registeredTools.memory_replace;
+    assert.match(replaceTool.description, /content MUST contain the ENTIRE existing entry verbatim/);
+    assert.match(replaceTool.description, /memory_remove \+ memory_add/);
+    assert.match(replaceTool.parameters.properties.content.description, /entire existing entry verbatim/);
+  });
+
   it("execute delegates remove to store.remove", async () => {
     let capturedResult: any;
     let removeArgs: any;
