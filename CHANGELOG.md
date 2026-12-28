@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snapshot retention stops preferring reconciled removals** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): an artifact whose only absent entry the ledger recorded as removed no longer displaces a present-only artifact, so the absent-entry preference is spent on entries that were acknowledged and never removed.
 - Memory entry ledger: a capacity eviction or an automatic consolidation drop is recorded as `evict` rather than `remove`, so the tool's own trimming no longer costs the recovery copy its absent-entry preference. Deliberate `remove` still means someone decided the entry goes.
 - The ledger's `at` stamp is now the maximum of the ledger's own highest record time and the clock, so a backwards clock step cannot make a later record lose to an earlier one.
+- Session history indexing writes to disk far less often, so importing many sessions is faster on slow disks, most noticeably on Windows.
 - Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
 
 ### Fixed
