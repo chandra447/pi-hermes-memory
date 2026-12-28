@@ -7,6 +7,9 @@ memory-store:
   - src/store/atomic-lock-coordinator.ts
   - src/store/canonical-storage-path.ts
   - src/store/recovery-maintenance.ts
+  - src/store/memory-artifacts.ts
+  - src/store/entry-ledger.ts
+  - src/store/memory-reconcile.ts
   - src/store/overflow-episodes.ts
   - src/store/sqlite-memory-store.ts
   - src/store/db.ts
@@ -92,3 +95,4 @@ memory-commands:
   - src/handlers/interview.ts
   - src/handlers/learn-memory.ts
   - src/handlers/maintenance-status.ts
+  - src/handlers/reconcile-memory.ts

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { describe, it, beforeEach, afterEach } from "node:test";
 
 import { MemoryStore } from "../../src/store/memory-store.js";
+import { MEMORY_LEDGER_FILE, MEMORY_LEDGER_KEY_FILE } from "../../src/store/entry-ledger.js";
 import { runRecoveryMaintenance } from "../../src/store/recovery-maintenance.js";
 import {
   ENTRY_DELIMITER,
@@ -75,7 +76,7 @@ describe("memory publication guardrails", { concurrency: 1 }, () => {
     await rmTestDir(TMP_DIR);
   });
 
-  it("constructs without I/O and successful mutations create no sidecar files", async () => {
+  it("constructs without I/O and a successful mutation writes only the entry ledger", async () => {
     const store = new MemoryStore(makeConfig());
     await assert.rejects(fs.stat(MEMORY_DIR), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
 
@@ -83,10 +84,11 @@ describe("memory publication guardrails", { concurrency: 1 }, () => {
     await store.loadFromDisk();
     const first = await store.add("memory", `${TEST_MARKER} first entry`);
     assert.equal(first.success, true, first.error);
-    assert.deepEqual(await fs.readdir(MEMORY_DIR), [MEMORY_FILE]);
+    const expected = [MEMORY_LEDGER_FILE, MEMORY_LEDGER_KEY_FILE, MEMORY_FILE].sort();
+    assert.deepEqual((await fs.readdir(MEMORY_DIR)).sort(), expected);
 
     await store.maintainRecoveryFiles();
-    assert.deepEqual(await fs.readdir(MEMORY_DIR), [MEMORY_FILE]);
+    assert.deepEqual((await fs.readdir(MEMORY_DIR)).sort(), expected);
   });
 
   it("does not read artifact contents while retention is within its limits", async () => {

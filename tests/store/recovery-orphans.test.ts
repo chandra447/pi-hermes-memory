@@ -183,7 +183,7 @@ describe("conservative absent-entry recovery retention", { concurrency: 1 }, () 
     assert.equal((result as any).absentEntryArtifactsRetained, 1);
   });
 
-  it("treats a deliberate removal like any other absent entry (known limitation)", async () => {
+  it("stops preferring an artifact whose only absent entry the ledger recorded as removed", async () => {
     const store = new MemoryStore(makeConfig());
     await store.loadFromDisk();
     const removedEntry = `${TEST_MARKER} deliberately removed`;
@@ -199,8 +199,8 @@ describe("conservative absent-entry recovery retention", { concurrency: 1 }, () 
 
     const result = await runRecoveryMaintenance({ config: makeConfig(), globalDir });
 
-    assert.equal((result as any).absentEntryArtifactsRetained, 1);
-    assert.equal(await fs.readFile(deliberateArtifact, "utf-8"), removedEntry);
+    assert.equal((result as any).absentEntryArtifactsRetained, 0);
+    await assert.rejects(fs.stat(deliberateArtifact), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
     assert.doesNotMatch(await fs.readFile(memoryPath(), "utf-8"), /deliberately removed/);
   });
 

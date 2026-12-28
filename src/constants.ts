@@ -111,6 +111,7 @@ export const MEMORY_FILE = "MEMORY.md";
  */
 export const OVERFLOW_EPISODE_FILE = ".overflow-episodes.json";
 export const USER_FILE = "USER.md";
+export const FAILURE_FILE = "failures.md";
 export const STANDING_FILE = "STANDING.md";
 
 // ─── Markdown→SQLite sync state ───
