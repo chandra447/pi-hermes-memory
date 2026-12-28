@@ -84,6 +84,8 @@ Both counters reset after each review trigger. A review also waits until there h
 
 A review collects conversation parts, current memory, the user profile, and active project memory, asks the configured LLM for memory operations, and applies them through the same memory tools and stores. When at least one entry is saved, Pi shows "Memory auto-reviewed and updated". If both transports fail, a warning names the direct failure and the subprocess failure and suggests checking the active model/provider or setting `llmModelOverride`.
 
+Review, session flush, and correction capture read what you and the agent wrote. They leave out raw tool output, so searching for or printing a deleted memory cannot save it again.
+
 Related settings include `reviewRecentMessages` (number of recent conversation messages included; `0` means all) and `reviewTransport` (described below).
 
 ## Consolidation
