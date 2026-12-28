@@ -26,8 +26,8 @@ None.
 
 ## Out of scope
 
-- Adding a deletion tombstone window for recently deleted entries echoed in user or assistant prose.
-- Removing the stored-memory sections from the review prompt, which is the other way deleted text can return. #226 stays open for this and for the tombstone.
+- Blocking a deleted entry that the user or the agent repeats. Saving what they say is what review is for, so this is not planned.
+- Removing the stored-memory sections from the review prompt. The model needs them to avoid saving duplicates. Markdown is the source of truth, so an entry deleted only from SQLite is still stored and can return.
 - Keeping tool errors in the review input. Lessons from failures now come from what the user and the agent wrote about them.
 - Changing `getMessageText` behavior for non-collector callers.
 - Changing session indexing or tool result rendering.
