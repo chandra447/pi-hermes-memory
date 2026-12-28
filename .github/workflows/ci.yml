@@ -69,6 +69,8 @@ jobs:
     env:
       # Node 24 comes from mise.toml; the Node 22 leg keeps the engine floor covered.
       MISE_NODE_VERSION: ${{ matrix.node }}
+      # Seconds allowed per test file. Windows runners need up to 113 s for memory-store.test.ts.
+      TEST_TIMEOUT: ${{ matrix.os == 'windows-latest' && '240' || '120' }}
     steps:
       - uses: actions/checkout@v7
 
