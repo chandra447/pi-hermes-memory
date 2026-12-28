@@ -91,7 +91,7 @@ class WorkerProcess {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.emitter.off('event', listener);
-        reject(new Error(`Timed out waiting for worker ${this.pid}. stderr=${this.stderr}`));
+        reject(new Error(`Timed out waiting for worker ${this.pid}. last event=${JSON.stringify(this.events.at(-1))} stderr=${this.stderr}`));
       }, timeoutMs);
       const listener = (event: WorkerEvent) => {
         if (!predicate(event)) return;

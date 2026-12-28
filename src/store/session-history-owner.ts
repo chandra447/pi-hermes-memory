@@ -422,11 +422,13 @@ interface OwnerHandle {
 function createOwnerHandle(
   dbManager: DatabaseManager,
   scope: SessionHistoryScope,
+  coordinator: AtomicLockCoordinator,
   lease: AtomicLockLease,
   options: { leaseStaleMs: number; leaseHeartbeatMs: number; now: () => number; timers: TaskOwner },
 ): OwnerHandle {
   const generation = randomUUID();
   const ownerTokenHash = createHash('sha256').update(lease.token).digest('hex');
+  const heartbeatMs = Math.max(10, options.leaseHeartbeatMs);
   const lostController = new AbortController();
   let lost = false;
   let released = false;
@@ -461,13 +463,9 @@ function createOwnerHandle(
   const assertOwned = (): void => {
     if (lost) throw new SessionPublicationFenceError();
     const db = dbManager.getDb();
-    let renewed = false;
-    try {
-      renewed = lease.renew();
-    } catch (error) {
-      throw error;
-    }
-    if (!renewed) {
+    // Runs several times per file, and each renewal is a disk commit. A lease
+    // renewed within one heartbeat only needs the ownership read.
+    if (!coordinator.isCurrentOwner(scope.lockKey, lease.token, heartbeatMs) && !lease.renew()) {
       markLost();
       throw new SessionPublicationFenceError();
     }
@@ -509,7 +507,6 @@ function createOwnerHandle(
     `).run(SESSION_HISTORY_RUN_KEY, JSON.stringify(initialRecord));
   });
 
-  const heartbeatMs = Math.max(10, options.leaseHeartbeatMs);
   options.timers.fork(Effect.gen(function* () {
     while (!lost && !released) {
       yield* Effect.sleep(heartbeatMs);
@@ -639,7 +636,7 @@ export async function runSessionHistory(
         if (lease) {
           let owner: OwnerHandle;
           try {
-            owner = createOwnerHandle(dbManager, scope, lease, { leaseStaleMs, leaseHeartbeatMs: heartbeatMs, now, timers });
+            owner = createOwnerHandle(dbManager, scope, coordinator, lease, { leaseStaleMs, leaseHeartbeatMs: heartbeatMs, now, timers });
           } catch (error) {
             try { lease.release(); } catch { /* best effort */ }
             throw error;

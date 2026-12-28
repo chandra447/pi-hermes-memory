@@ -190,6 +190,41 @@ describe('session history owner coordination', () => {
     }
   });
 
+  it('does not renew a fresh lease for every imported file', async (t) => {
+    const files = 20;
+    for (let index = 0; index < files; index++) writeJsonlSession(sessionsDir, `s${index}`);
+    const renew = t.mock.method(AtomicLockCoordinator.prototype, 'renew');
+
+    const outcome = await runSessionHistory(dbManager, { sessionsDir, mode: 'incremental', leaseStaleMs: 600_000 });
+
+    assert.equal(outcome.status, 'complete');
+    assert.equal(outcome.result?.sessionsIndexed, files);
+    assert.ok(renew.mock.callCount() < files, `renewed ${renew.mock.callCount()} times for ${files} files`);
+  });
+
+  it('stops before publishing when a peer takes a lease that still looks fresh', async () => {
+    for (let index = 0; index < 4; index++) writeJsonlSession(sessionsDir, `s${index}`);
+    const scope = createSessionHistoryScope(dbManager, sessionsDir);
+    const peer = new AtomicLockCoordinator(scope.lockDbPath, { pid: process.ppid, incarnation: 'peer' });
+    let taken = false;
+
+    const outcome = await runSessionHistory(dbManager, {
+      sessionsDir,
+      mode: 'incremental',
+      leaseStaleMs: 600_000,
+      maxFilesPerBatch: 2,
+      batchYield: async () => {
+        if (taken) return;
+        taken = true;
+        await new Promise((resolve) => { setTimeout(resolve, 5); });
+        assert.ok(peer.tryAcquire(scope.lockKey, { staleMs: 1 }), 'peer takes the lease');
+      },
+    });
+
+    assert.equal(outcome.status, 'ownership-lost');
+    assert.equal(dbManager.getStats().sessions, 2, 'nothing is published after the takeover');
+  });
+
   it('reports idle when custom index work loses ownership', async () => {
     const scope = createSessionHistoryScope(dbManager, sessionsDir);
     const progress: Array<{ phase: string; done: number }> = [];
