@@ -8,8 +8,10 @@ export const PROMPT_STORE_MAX_CHARS = 5_000;
 
 /**
  * Format store entries for a background prompt within `maxChars`.
- * Leaves stores that fit intact; when over budget, selects whole entries
- * newest-first without truncating an entry mid-entry.
+ * Leaves stores that fit intact. When over budget, keeps the whole entries
+ * nearest the end of the store that fit, in store order, after a note saying
+ * how many were left out: without it the model reads a partial list as the
+ * whole store and saves facts that already exist.
  */
 export function formatStoreExcerpt(
   entries: string[],
@@ -20,15 +22,21 @@ export function formatStoreExcerpt(
   if (full.length <= maxChars) return full;
 
   const selected: string[] = [];
-  let remaining = Math.max(0, maxChars);
+  // The note for every entry omitted is the longest one possible.
+  let remaining = maxChars - omittedEntriesNote(nonEmpty.length).length;
   for (let index = nonEmpty.length - 1; index >= 0; index--) {
     const entry = nonEmpty[index];
-    const length = entry.length + (selected.length > 0 ? ENTRY_DELIMITER.length : 0);
+    const length = entry.length + ENTRY_DELIMITER.length;
     if (length > remaining) continue;
     selected.push(entry);
     remaining -= length;
   }
-  return selected.join(ENTRY_DELIMITER);
+  selected.push(omittedEntriesNote(nonEmpty.length - selected.length));
+  return selected.reverse().join(ENTRY_DELIMITER);
+}
+
+function omittedEntriesNote(count: number): string {
+  return `[Partial list: ${count} saved ${count === 1 ? "entry is" : "entries are"} not shown here.]`;
 }
 
 /**

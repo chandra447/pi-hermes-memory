@@ -6,7 +6,8 @@ Add a shared prompt-excerpt helper in `src/prompt-context.ts` and call it from t
 
 - Constant budget: `PROMPT_STORE_MAX_CHARS = 5_000` per store section (`Current Memory`, `Current User Profile`, and `Current Project Memory`). This matches `DEFAULT_MEMORY_CHAR_LIMIT`, `DEFAULT_USER_CHAR_LIMIT`, and `DEFAULT_PROJECT_CHAR_LIMIT` while capping unbounded `policy-only` stores at 15,000 characters total across the three sections (plus the existing 2,000-character failure-memory budget in `background-review`).
 - In-budget fast path: when the non-empty entries joined with `ENTRY_DELIMITER` (`\n§\n`) fit within `maxChars`, return the joined string unchanged so existing prompts and entry ordering are preserved byte-for-byte.
-- Over-budget selection: iterate entries newest-first (mirroring `formatExistingFailures` from #354), keeping whole entries that fit within the remaining budget (accounting for `ENTRY_DELIMITER` length between selected entries) and skipping older or oversized entries without truncating mid-entry.
+- Over-budget selection: iterate from the end of the store, keeping whole entries that fit within the remaining budget (accounting for `ENTRY_DELIMITER`) and skipping entries that do not. Adds append, so the end of the store holds the latest additions; an entry replaced in place keeps its position. Selected entries are emitted in store order.
+- Omission note: an over-budget section starts with `[Partial list: N saved entries are not shown here.]`, counted inside the budget. Without it the model treats a partial list as complete and re-adds existing facts, and a store whose entries are all oversized would render as `(empty)`.
 - `formatStoreExcerptText`: accepts an already-joined string (used by exported `buildSubprocessReviewPrompt` and `buildDirectReviewUserPrompt` helpers) and delegates to `formatStoreExcerpt(text.split(ENTRY_DELIMITER), maxChars)` when over budget.
 
 ## Files and responsibilities
