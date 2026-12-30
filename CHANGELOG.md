@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Memory is no longer lost before compaction when the model answers a long conversation in prose instead of returning memory operations (`parse_error`). Direct flush, review, and correction prompts now end with a reminder to return only JSON.
+
 ## [0.15.0] - 2026-12-29
 
 ### Changed

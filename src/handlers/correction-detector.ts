@@ -24,6 +24,7 @@ import {
   CORRECTION_NEGATIVE_PATTERNS,
   CORRECTION_DIRECTIVE_WORDS,
   DIRECT_CORRECTION_SYSTEM_PROMPT,
+  DIRECT_OPERATIONS_REMINDER,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
@@ -215,7 +216,7 @@ export function setupCorrectionDetector(
                 "",
                 buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
               ].join("\n"),
-              userPrompt: promptBody.join("\n"),
+              userPrompt: [...promptBody, "", DIRECT_OPERATIONS_REMINDER].join("\n"),
               config,
               timeoutMs: 30000,
               signal: ctx.signal,

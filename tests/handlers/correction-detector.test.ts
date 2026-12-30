@@ -780,4 +780,28 @@ describe("setupCorrectionDetector handler", () => {
     assert.match(userPrompts[0], /--- Recent Conversation ---[\s\S]*\[ASSISTANT\]: I used npm/);
     assert.doesNotMatch(userPrompts[0], /DELETED_ENTRY/);
   });
+
+  it("ends the direct correction prompt with the JSON reminder after the conversation", async () => {
+    const userPrompts: string[] = [];
+    const store = { getMemoryEntries: () => [], getUserEntries: () => [], addFailure: async () => {} };
+    setupCorrectionDetector(
+      createMockPi(),
+      store as unknown as MemoryStore,
+      null,
+      { ...config, reviewTransport: "direct" },
+      null,
+      null,
+      {
+        runDirectMemoryCompletion: async (_ctx, _store, _projectStore, options) => {
+          userPrompts.push(options.userPrompt);
+          return { ok: true, appliedCount: 0 };
+        },
+      },
+    );
+
+    fireMessageEnd("user", "don't do that");
+    await fireTurnEnd(correctionBranch());
+
+    assert.match(userPrompts[0], /\[ASSISTANT\]: I used npm[\s\S]*--- End of Conversation ---[\s\S]*Return only the JSON object with the memory operations\.$/);
+  });
 });

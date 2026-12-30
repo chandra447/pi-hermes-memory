@@ -13,6 +13,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   buildMemoryTargetRoutingGuidance,
   COMBINED_REVIEW_PROMPT,
+  DIRECT_OPERATIONS_REMINDER,
   DIRECT_REVIEW_SYSTEM_PROMPT,
   ENTRY_DELIMITER,
 } from "../constants.ts";
@@ -131,6 +132,8 @@ export function buildDirectReviewUserPrompt(input: ReviewPromptInput): string {
     "",
     "--- Conversation to Review ---",
     input.parts.join("\n\n"),
+    "",
+    DIRECT_OPERATIONS_REMINDER,
   );
 
   return sections.join("\n");

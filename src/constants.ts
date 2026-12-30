@@ -309,6 +309,13 @@ Operation fields:
 
 Put the JSON in the assistant text, not only in thinking.`;
 
+/** Closes each direct user prompt that carries a conversation. When a long
+ * conversation is the last thing in the request, a model can answer it in
+ * prose instead of returning the operations, and the save is lost. */
+export const DIRECT_OPERATIONS_REMINDER = `--- End of Conversation ---
+
+Do not reply to the conversation above. Return only the JSON object with the memory operations.`;
+
 export const DIRECT_REVIEW_SYSTEM_PROMPT = `You review coding conversations and extract durable memories worth saving across sessions.
 
 Review these aspects:
