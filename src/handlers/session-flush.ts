@@ -34,6 +34,7 @@ import {
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
   DEFAULT_FLUSH_SHUTDOWN_TIMEOUT_MS,
   DIRECT_FLUSH_SYSTEM_PROMPT,
+  DIRECT_OPERATIONS_REMINDER,
   FLUSH_PROMPT,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
@@ -138,6 +139,8 @@ function buildDirectFlushUserPrompt(
     "",
     "--- Conversation ---",
     parts.join("\n\n"),
+    "",
+    DIRECT_OPERATIONS_REMINDER,
   );
 
   return sections.join("\n");

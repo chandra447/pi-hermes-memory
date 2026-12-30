@@ -647,6 +647,24 @@ describe("direct transport", () => {
     assert.match(options.userPrompt, /msg 0/);
   });
 
+  it("ends the direct flush prompt with the JSON reminder after the conversation", async () => {
+    setupSessionFlush(
+      mockPi.pi,
+      mockStore,
+      null,
+      defaultConfig({ reviewTransport: "direct" }),
+      null,
+      null,
+      makeDirectDeps({ ok: true, appliedCount: 1 }),
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, defaultFlushCtx());
+
+    const { userPrompt } = directCalls[0][3] as { userPrompt: string };
+    assert.match(userPrompt, /msg 0[\s\S]*--- End of Conversation ---\n\nDo not reply to the conversation above\. Return only the JSON object with the memory operations\.$/);
+  });
+
   it("routes project facts to project target when a project store is available", async () => {
     const config = defaultConfig({ reviewTransport: "direct" });
     const projectStore = { getMemoryEntries: () => ["existing project fact"] } as unknown as Parameters<typeof setupSessionFlush>[2];

@@ -1037,6 +1037,21 @@ describe("setupBackgroundReview", () => {
     assert.ok(directPrompt.includes("monorepo layout"));
   });
 
+  it("ends the direct review prompt with the JSON reminder after the conversation", () => {
+    const input = {
+      parts: ["[USER] hello", "[ASSISTANT] hi"],
+      currentMemory: "",
+      currentUser: "",
+      currentProject: null,
+    };
+
+    assert.match(
+      buildDirectReviewUserPrompt(input),
+      /\[ASSISTANT\] hi\n\n--- End of Conversation ---\n\nDo not reply to the conversation above\. Return only the JSON object with the memory operations\.$/,
+    );
+    assert.doesNotMatch(buildSubprocessReviewPrompt(input), /End of Conversation/);
+  });
+
   for (const transport of ["direct", "subprocess"] as const) {
     it(`includes existing failure memories in ${transport} review prompts`, async () => {
       let capturedProject: string | null | undefined;
