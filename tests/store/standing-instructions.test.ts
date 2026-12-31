@@ -136,6 +136,18 @@ describe("StandingInstructions writes", () => {
     assert.deepStrictEqual(store.list(), []);
   });
 
+  it("rejects #-prefixed instructions that would be dropped as comments on reload", async () => {
+    const store = await loadedStore();
+    const direct = await store.add("#1 priority: always run tests");
+    assert.strictEqual(direct.success, false);
+    assert.match(direct.error!, /#/);
+
+    const bulleted = await store.add("- #heading-like rule");
+    assert.strictEqual(bulleted.success, false);
+    assert.match(bulleted.error!, /#/);
+    assert.deepStrictEqual(store.list(), []);
+  });
+
   it("removes by position and rejects an out-of-range one", async () => {
     const store = await loadedStore();
     await store.add("first rule");
@@ -196,5 +208,36 @@ describe("StandingInstructions rendering", () => {
   it("renders nothing when no instructions are pinned", async () => {
     const store = await loadedStore("# only a comment\n");
     assert.deepStrictEqual(store.render(), { block: "", injectedCount: 0, omittedCount: 0 });
+  });
+
+  it("injects entries that fill the exact character budget accepted by add()", async () => {
+    const singleStore = new StandingInstructions(filePath, 10, 50);
+    assert.strictEqual((await singleStore.add("a".repeat(50))).success, true);
+    const singleRendered = singleStore.render();
+    assert.strictEqual(singleRendered.injectedCount, 1);
+    assert.strictEqual(singleRendered.omittedCount, 0);
+    assert.match(singleRendered.block, /1\. a{50}/);
+
+    const multiPath = path.join(root, "STANDING-MULTI.md");
+    const multiStore = new StandingInstructions(multiPath, 10, 21);
+    assert.strictEqual((await multiStore.add("a".repeat(10))).success, true);
+    assert.strictEqual((await multiStore.add("b".repeat(10))).success, true); // 10 + 1 + 10 === 21
+    const multiRendered = multiStore.render();
+    assert.strictEqual(multiRendered.injectedCount, 2);
+    assert.strictEqual(multiRendered.omittedCount, 0);
+    assert.match(multiRendered.block, /2\. b{10}/);
+  });
+
+  it("surfaces a loud warning when a hand-edited first entry alone exceeds the budget", async () => {
+    await fs.writeFile(filePath, `${"z".repeat(60)}\n`, "utf-8");
+    const store = new StandingInstructions(filePath, 10, 50);
+    await store.load();
+    const rendered = store.render();
+
+    assert.strictEqual(rendered.injectedCount, 0);
+    assert.strictEqual(rendered.omittedCount, 1);
+    assert.match(rendered.block, /<standing-instructions>/);
+    assert.match(rendered.block, /could not be shown/);
+    assert.match(rendered.block, /50-character injection budget/);
   });
 });

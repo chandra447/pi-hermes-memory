@@ -7,8 +7,8 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import { INTERVIEW_PROMPT } from "../constants.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { INTERVIEW_PROMPT } from "../constants.ts";
 
 export function registerInterviewCommand(
   pi: ExtensionAPI,

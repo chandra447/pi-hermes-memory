@@ -1,0 +1,49 @@
+schema: spec-driven
+
+context: |
+  pi-hermes-memory is a Pi extension. Pi loads the TypeScript source through jiti on every start, so there is no build step
+  and module load cost is paid on every launch.
+  Specs describe observable behavior only: tool names and parameters, command names, config keys and defaults, user-visible
+  messages, file formats, storage paths and lifecycle ordering. Do not name functions, classes or libraries in a spec.
+  Tool names, config keys, file formats and storage paths are public API. Changing one is BREAKING and needs a migration scenario.
+  The Pi extension API is Promise-based. Memory is read into a frozen prompt snapshot at session start and never changes
+  mid-session. Memory files are written atomically (temp file, then rename). The `§` delimiter separates entries on disk.
+  Behavior must hold on macOS, Linux and Windows, on Node and on Bun. The runtime floor is Node >=22.19. The OpenSpec CLI
+  itself needs Node >=22.20.
+  Text that is stored or injected into a prompt must state its content-scan and fencing behavior.
+  Specs are normative and the README explains. A behavior claim in the README needs a backing requirement.
+  Write SHALL or MUST. Put one behavior in each requirement and keep it at or under 500 characters, because `validate --strict`
+  fails longer ones. Put examples and edge cases in scenarios. A requirement name is its ID, so rename only with RENAMED.
+rules:
+  proposal:
+    - The first sentence of Why states the user-visible effect.
+    - Name the tier (mini or full) and list the capability IDs touched
+      (`openspec list --specs`). Mark BREAKING changes.
+    - State what is out of scope in an "Out of scope" section.
+  specs:
+    - Extend behavior with ADDED requirements. Use MODIFIED only to change
+      existing behavior, and include the full block.
+    - Never grow an existing requirement past 500 characters. Add a new
+      requirement instead.
+    - Suffix a requirement or scenario that records a known defect with "(known
+      limitation)".
+    - Every scenario maps to one test. Do not name test files or code in specs.
+  design:
+    - Required for new surface, a new dependency, storage or migration changes,
+      locks, timers and child processes.
+    - For every resource acquired, state how it is released on error,
+      interruption and shutdown.
+  tasks:
+    - Each task states its own verification command. The first task is the
+      failing test.
+    - Do not collect tests or docs into a final group.
+operations:
+  apply:
+    guidance:
+      - Read AGENTS.md first. Run `npm run check` and the single affected test
+        file, not the whole suite.
+      - A behavior-preserving change must not edit existing test assertions.
+  archive:
+    guidance:
+      - Contributors do not archive. Maintainers archive after merge.
+skillsScope: project

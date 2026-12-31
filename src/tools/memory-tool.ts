@@ -1,14 +1,13 @@
 /**
  * Memory write tools — registers the LLM-callable memory_add, memory_replace,
- * memory_remove, and memory_patch tools.
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
+ * memory_remove, and interactive memory_patch tools.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
 import {
   formatFailureMemoryContent,
   reconcileMarkdownFailureScopes,
@@ -18,13 +17,13 @@ import {
   replaceSyncedMemories,
   syncMemoryEntry,
   isFts5QueryError,
-} from "../store/sqlite-memory-store.js";
-import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
-import type { MemoryCategory, MemoryResult } from "../types.js";
-import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "../store/memory-lookup.js";
-import { createSharedToolResultRenderer } from "./shared-output-view.js";
-import { memoryResultView } from "./tool-result-views.js";
+} from "../store/sqlite-memory-store.ts";
+import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
+import type { MemoryCategory, MemoryResult } from "../types.ts";
+import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "../store/memory-lookup.ts";
+import { createSharedToolResultRenderer } from "./shared-output-view.ts";
+import { memoryResultView } from "./tool-result-views.ts";
 
 function appendSyncWarning(result: MemoryResult, warning: string): MemoryResult {
   const warnings = [...(((result as any).warnings ?? []) as string[]), warning];
@@ -389,7 +388,7 @@ export function registerMemoryTool(
         if (new_text === undefined) throw new Error("new_text is required for 'patch' action.");
         // No targeted sync function: the full-scope reconcile below (and the
         // mutation observer in the extension) re-mirrors the patched scope.
-        result = await store_.patch(target, old_text, new_text);
+        result = await store_.patch(rawTarget, old_text, new_text, signal);
         break;
     }
 
@@ -449,7 +448,7 @@ This action-specific tool accepts only the parameters listed in its schema.`;
     description: "Category for failure memories.",
   });
 
-  // Tool names come from MEMORY_WRITE_TOOL_NAMES — the same constant the
+  // Maintenance tool names come from MEMORY_WRITE_TOOL_NAMES — the same constant the
   // child argv's --tools allowlist is built from (#275), so a rename cannot
   // silently desynchronize registration from the child allowlist.
   registerActionTool(
@@ -472,11 +471,12 @@ Add one durable entry. The target and content fields are required.`,
     "Memory Replace",
     `${commonDescription}
 
-Replace one existing entry. The target, old_text, and content fields are required.`,
+Replace one existing entry. The target, old_text, and content fields are required.
+IMPORTANT: content MUST contain the ENTIRE existing entry verbatim (every line for multi-line entries, every sentence for single-line entries) plus your changes — partial fragments are refused. Read the entry first (memory_search / read the md file) and copy it, then edit. For a lossy rewrite/compression use memory_remove + memory_add instead.`,
     Type.Object({
       target,
       old_text: Type.String({ description: "Substring identifying the entry to replace." }),
-      content: Type.String({ description: "Replacement entry content." }),
+      content: Type.String({ description: "Replacement entry content — must include the entire existing entry verbatim (plus your edits)." }),
     }),
   );
   registerActionTool(
@@ -493,7 +493,7 @@ Remove one existing entry. The target and old_text fields are required.`,
   );
   registerActionTool(
     "patch",
-    MEMORY_WRITE_TOOL_NAMES[3],
+    "memory_patch",
     "Memory Patch",
     `${commonDescription}
 

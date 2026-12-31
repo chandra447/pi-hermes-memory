@@ -1,15 +1,19 @@
 {
   "name": "pi-hermes-memory",
-  "version": "0.12.0",
-  "description": "🧠 Persistent memory + 🔍 session search + 🛡️ secret scanning for Pi. Token-aware policy-only memory by default, SQLite FTS5 search, auto-consolidation, procedural skills. 732 tests. Ported from Hermes agent.",
+  "version": "0.15.0",
+  "description": "🧠 Persistent memory + 🔍 session search + 🛡️ secret scanning for Pi. Token-aware policy-only memory by default, SQLite FTS5 search, auto-consolidation, procedural skills. Ported from Hermes agent.",
   "type": "module",
   "main": "src/index.ts",
+  "imports": {
+    "#sqlite": "./src/store/sqlite/index.ts"
+  },
   "files": [
     "src",
-    "scripts",
+    "!src/**/.nfs*",
+    "scripts/ensure-dev.mjs",
+    "docs/images",
     "README.md",
-    "LICENSE",
-    "docs"
+    "LICENSE"
   ],
   "pi": {
     "extensions": [
@@ -17,10 +21,11 @@
     ]
   },
   "scripts": {
-    "check": "node scripts/ensure-dev.mjs check && tsc --noEmit",
+    "check": "node scripts/ensure-dev.mjs check && node scripts/check-effect-conventions.mjs && tsc --noEmit",
     "check:min-sdk": "node scripts/ensure-dev.mjs check && node scripts/check-min-sdk.mjs",
     "check:production": "node scripts/check-production-install.mjs",
-    "test": "node scripts/ensure-dev.mjs test && tests/run-all.sh"
+    "check:spec": "node scripts/check-openspec.mjs",
+    "test": "node scripts/ensure-dev.mjs test && node scripts/run-tests.mjs"
   },
   "keywords": [
     "pi-package",
@@ -47,22 +52,24 @@
     "type": "git",
     "url": "git+https://github.com/chandra447/pi-hermes-memory.git"
   },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.80.6",
-    "@earendil-works/pi-coding-agent": ">=0.80.6",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": ">=0.80.6"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "^0.80.2",
     "@earendil-works/pi-coding-agent": "^0.80.2",
     "@earendil-works/pi-tui": "^0.80.2",
-    "@types/better-sqlite3": "^7.6.13",
     "tsx": "^4.21.0",
     "typebox": "^1.1.33",
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "better-sqlite3": "^13.0.3",
+    "effect": "4.2.1",
+    "stream-json": "1.9.1",
     "strip-ansi": "7.2.0"
   }
 }

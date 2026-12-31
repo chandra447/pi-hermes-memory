@@ -7,6 +7,7 @@ import { DatabaseManager } from '../../src/store/db.js';
 import { indexSession } from '../../src/store/session-indexer.js';
 import { searchSessions, getIndexedMessageCount } from '../../src/store/session-search.js';
 import type { ParsedSession } from '../../src/store/session-parser.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 describe('session-search', () => {
   let tmpDir: string;
@@ -19,7 +20,7 @@ describe('session-search', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   function createTestSession(overrides: Partial<ParsedSession> = {}): ParsedSession {

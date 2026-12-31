@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { MemoryStore } from "../../src/store/memory-store.js";
 import { ENTRY_DELIMITER } from "../../src/constants.js";
 import type { MemoryConfig } from "../../src/types.js";
+import { rmTestDir } from "../helpers/cleanup.js";
 
 // ─── Test config ───
 
@@ -64,7 +65,7 @@ describe("system prompt injection", () => {
 
   after(async () => {
     try {
-      await fs.rm(TEST_MEMORY_DIR, { recursive: true, force: true });
+      await rmTestDir(TEST_MEMORY_DIR);
     } catch { /* ignore */ }
   });
 

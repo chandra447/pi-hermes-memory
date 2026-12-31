@@ -1,0 +1,77 @@
+---
+title: Performance and reliability
+description: Measured results, how to reproduce them and what the checks guarantee.
+---
+
+## How to read these numbers
+
+All results come from synthetic data in temporary directories. They show the scale of each operation and catch regressions. They are not a promise for every database or machine. Run the benchmark on your own hardware before you rely on a specific figure.
+
+```bash
+node --import tsx scripts/benchmark-storage.mjs                 # quick profile, also runs in CI
+node --import tsx scripts/benchmark-storage.mjs --profile full  # larger fixtures
+node scripts/benchmark-pi-loader.mjs . 5                         # extension load time through Pi's loader
+```
+
+Every run checks correctness first: expected row counts, search hits, zero busy errors and clean shutdown. A failed check fails the run, whatever the timings. CI keeps the quick-profile report as the `storage-performance` artifact for 14 days.
+
+## Search and storage
+
+Full profile on an Apple Silicon Mac, Node 26.
+
+| Operation | Workload | Result |
+|---|---|---|
+| Memory search | 500 queries over 5,000 memories | p95 0.66 ms |
+| Session search | 300 queries over 9,600 messages | p95 0.24 ms |
+| Session ingestion | 80 files, 9,600 messages | 375 ms, about 25,600 messages per second |
+| Unchanged rescan | Same 80 files | 23 ms, all skipped |
+| Concurrent writers | 8 processes, 2,000 writes to one database | 405 ms, zero busy errors |
+
+A separate scale run indexed 10,000 sessions in 3.95 s. Rescanning them without changes took 82 ms, and 30 close and reopen cycles kept every row.
+
+## Responsiveness
+
+The extension runs inside Pi's event loop, so a slow database call freezes the interface. Two measurements track that.
+
+| Scenario | Before 0.14 | 0.14 |
+|---|---|---|
+| Longest event-loop pause while live indexing waits for another writer (10 ms heartbeat, 120 ms lock) | 84.7 ms | 37.6 ms |
+| Startup integrity check of a 312 MiB database | Blocked the loop for the whole scan | Runs in a worker; heartbeat kept firing |
+
+Before 0.14, a writer in another Pi session could block live indexing for up to five seconds ([#315](https://github.com/chandra447/pi-hermes-memory/issues/315)). Background index writes now wait at most 25 ms per attempt and retry later.
+
+## Startup
+
+| Measurement | Median |
+|---|---|
+| Extension load through Pi's loader, 0.13.1 | 45.5 ms |
+| Extension load through Pi's loader, 0.14.0 | 51.6 ms |
+
+The first load after an install compiles the TypeScript and takes several hundred milliseconds. Later loads use the cache. With `lazyInitialization`, memory and database work waits until the first memory operation.
+
+## What CI checks on every pull request
+
+| Check | Linux | Windows |
+|---|---|---|
+| Full test suite, about 1,470 tests | ✓ | ✓ |
+| Install the packed extension without dev dependencies and load it through Pi | ✓ | ✓ |
+| Upgrade from the published 0.13.1, then restart, in eager and lazy modes | ✓ | ✓ |
+| Type check against the oldest supported Pi SDK | ✓ | |
+| OpenSpec validation | ✓ | |
+| Quick storage benchmark with correctness checks | ✓ | |
+
+After an upgrade, a new message became searchable in 63 to 96 ms across both platforms.
+
+## Failure cases the tests cover
+
+- Another editor changes a memory file during a write. The write retries and never reports success for a lost change.
+- A session file has a damaged first line. Later valid entries are still indexed.
+- A database is corrupt at startup. The extension quarantines it and rebuilds a working database. An ordinary I/O error never triggers quarantine.
+- Pi exits during a migration. The next start resumes or rolls back without deleting the only copy.
+- Two sessions move and create the same skill. Both ends are locked, so neither overwrites the other.
+
+## Known limits
+
+- Recovery snapshots are kept within a size budget. The extension cannot yet tell an entry you deleted on purpose from one that was lost ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)).
+- Under standalone OMP on Windows, automatic consolidation cannot find the Pi command line ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
+- Large single SQLite transactions still run on the main thread.

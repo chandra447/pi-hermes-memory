@@ -2,10 +2,9 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { openSqliteDatabase } from "#sqlite";
 import {
   isDatabaseMigrationPending,
   migrateExtensionRoot,
@@ -30,6 +29,7 @@ afterEach(() => {
  * being skipped for Windows.
  */
 const WINDOWS = process.platform === "win32";
+const testRuntimeExecutable = process.versions.bun ? "node" : process.execPath;
 const LIVE_RENAME_SKIP = WINDOWS
   ? "needs a live second connection during the backup, which Windows cannot rename past"
   : false;
@@ -69,7 +69,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('legacy')");
     sourceDb.close();
 
@@ -91,7 +91,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     try {
       sourceDb.pragma("journal_mode = WAL");
       sourceDb.pragma("wal_autocheckpoint = 0");
@@ -107,7 +107,7 @@ describe("migrateExtensionRoot", () => {
       const result = await migrateExtensionRoot(legacy, target);
 
       assert.deepStrictEqual(result.criticalFailures, []);
-      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
       try {
         assert.equal(
           (migrated.prepare("SELECT content FROM memories").get() as { content: string }).content,
@@ -128,7 +128,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     let checkpointTriggered = false;
     try {
       sourceDb.pragma("journal_mode = WAL");
@@ -154,7 +154,7 @@ describe("migrateExtensionRoot", () => {
       assert.deepStrictEqual(result.criticalFailures, []);
       assert.equal(fs.existsSync(path.join(target, "sessions.db-wal")), false);
       assert.equal(fs.existsSync(path.join(target, "sessions.db-shm")), false);
-      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
       try {
         assert.equal(
           (migrated.prepare("SELECT COUNT(*) AS count FROM memories").get() as { count: number }).count,
@@ -173,7 +173,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     let concurrentWriteCode = "";
     try {
       sourceDb.pragma("journal_mode = WAL");
@@ -207,7 +207,7 @@ describe("migrateExtensionRoot", () => {
         return;
       }
       assert.deepStrictEqual(result.criticalFailures, []);
-      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
       try {
         assert.deepStrictEqual(
           migrated.prepare("SELECT content FROM memories ORDER BY rowid").all(),
@@ -226,7 +226,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const setup = new Database(path.join(legacy, "sessions.db"));
+    const setup = openSqliteDatabase(path.join(legacy, "sessions.db"));
     setup.pragma("journal_mode = WAL");
     setup.exec("CREATE TABLE memories (content TEXT); INSERT INTO memories VALUES ('before migration')");
     setup.close();
@@ -235,7 +235,7 @@ describe("migrateExtensionRoot", () => {
     const result = await migrateExtensionRoot(legacy, target, {
       retireDatabaseFile: async (source, destination) => {
         if (!writeLanded) {
-          const racer = new Database(source);
+          const racer = openSqliteDatabase(source);
           try {
             racer.prepare("INSERT INTO memories VALUES (?)").run("raced migration");
             writeLanded = true;
@@ -255,7 +255,7 @@ describe("migrateExtensionRoot", () => {
       // POSIX keeps the write lock held through the move, so the window never
       // opens and the snapshot is the whole generation.
       assert.deepStrictEqual(result.criticalFailures, []);
-      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
       try {
         assert.deepStrictEqual(
           migrated.prepare("SELECT content FROM memories ORDER BY rowid").all(),
@@ -273,7 +273,7 @@ describe("migrateExtensionRoot", () => {
     assert.deepStrictEqual(result.criticalFailures.map((failure) => failure.name), ["sessions.db"]);
     assert.match(result.criticalFailures[0]!.message, /a concurrent write reached the legacy SQLite generation/);
     assert.equal(fs.existsSync(path.join(target, "sessions.db")), false);
-    const restored = new Database(path.join(legacy, "sessions.db"), { readonly: true });
+    const restored = openSqliteDatabase(path.join(legacy, "sessions.db"), { readonly: true });
     try {
       assert.deepStrictEqual(
         restored.prepare("SELECT content FROM memories ORDER BY rowid").all(),
@@ -290,18 +290,18 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const setup = new Database(path.join(legacy, "sessions.db"));
+    const setup = openSqliteDatabase(path.join(legacy, "sessions.db"));
     setup.pragma("journal_mode = WAL");
     setup.exec("CREATE TABLE memories (content TEXT); INSERT INTO memories VALUES ('held by a child')");
     setup.close();
 
     const holder = spawn(
-      process.execPath,
+      testRuntimeExecutable,
       [
         "-e",
-        `const Database = require(${JSON.stringify(createRequire(import.meta.url).resolve("better-sqlite3"))});
-         const db = new Database(${JSON.stringify(path.join(legacy, "sessions.db"))});
-         db.pragma("journal_mode = WAL");
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(${JSON.stringify(path.join(legacy, "sessions.db"))}, { timeout: 5000 });
+         db.exec("PRAGMA journal_mode = WAL");
          db.prepare("SELECT COUNT(*) AS count FROM memories").get();
          process.stdout.write("ready\\n");
          setInterval(() => {}, 1000);`,
@@ -330,7 +330,7 @@ describe("migrateExtensionRoot", () => {
       const retried = await migrateExtensionRoot(legacy, target);
 
       assert.deepStrictEqual(retried.criticalFailures, []);
-      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
       try {
         assert.deepStrictEqual(
           migrated.prepare("SELECT content FROM memories").all(),
@@ -348,7 +348,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('legacy')");
     sourceDb.close();
 
@@ -365,7 +365,7 @@ describe("migrateExtensionRoot", () => {
 
     const retried = await migrateExtensionRoot(legacy, target);
     assert.deepStrictEqual(retried.criticalFailures, []);
-    const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+    const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
     try {
       assert.deepStrictEqual(migrated.prepare("SELECT value FROM retained").all(), [{ value: "legacy" }]);
     } finally {
@@ -377,14 +377,14 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('legacy')");
     sourceDb.close();
 
     const failed = await migrateExtensionRoot(legacy, target, {
       retireDatabaseFile: async (source, destination) => {
         await fs.promises.rename(source, destination);
-        const concurrent = new Database(path.join(target, "sessions.db"));
+        const concurrent = openSqliteDatabase(path.join(target, "sessions.db"));
         concurrent.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('concurrent')");
         concurrent.close();
         throw new Error("injected source retirement failure");
@@ -392,7 +392,7 @@ describe("migrateExtensionRoot", () => {
     });
 
     assert.deepStrictEqual(failed.criticalFailures.map(({ name }) => name), ["sessions.db"]);
-    const concurrent = new Database(path.join(target, "sessions.db"), { readonly: true });
+    const concurrent = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
     try {
       assert.deepStrictEqual(concurrent.prepare("SELECT value FROM retained").all(), [{ value: "concurrent" }]);
     } finally {
@@ -430,7 +430,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('legacy')");
     sourceDb.close();
 
@@ -455,7 +455,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('raw generation')");
     sourceDb.close();
     let backupAttempted = false;
@@ -470,7 +470,7 @@ describe("migrateExtensionRoot", () => {
     assert.equal(backupAttempted, true);
     assert.deepStrictEqual(result.criticalFailures, []);
     assert.equal(fs.existsSync(path.join(legacy, "sessions.db")), false);
-    const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+    const migrated = openSqliteDatabase(path.join(target, "sessions.db"), { readonly: true });
     try {
       assert.deepStrictEqual(migrated.prepare("SELECT value FROM retained").all(), [{ value: "raw generation" }]);
     } finally {
@@ -482,7 +482,7 @@ describe("migrateExtensionRoot", () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
-    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    const sourceDb = openSqliteDatabase(path.join(legacy, "sessions.db"));
     sourceDb.pragma("journal_mode = WAL");
     sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('legacy')");
     sourceDb.close();

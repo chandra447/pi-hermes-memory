@@ -1,35 +1,13 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
-import { SCHEMA_SQL } from './schema.js';
-import { AtomicLockCoordinator } from './atomic-lock-coordinator.js';
-import { canonicalStoragePathSync } from './canonical-storage-path.js';
-import { isBunRuntime, loadBetterSqlite3 } from './sqlite-native.js';
-import { measureLifecycleSync } from '../lifecycle-timing.js';
-import { MDSYNC_METADATA_KEY_PREFIX } from '../constants.js';
-
-type StatementLike = {
-  run: (...args: any[]) => any;
-  get: (...args: any[]) => any;
-  all: (...args: any[]) => any;
-  iterate?: (...args: any[]) => Iterable<Record<string, unknown>>;
-};
-
-type DatabaseLike = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: () => void;
-  pragma?: (query: string, options?: any) => any;
-  transaction?: (fn: any) => any;
-};
-
-type DatabaseCtor = new (dbPath: string) => DatabaseLike;
-type BunDatabaseInstance = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: (throwOnError?: boolean) => void;
-  transaction?: (fn: any) => any;
-};
+import { SCHEMA_SQL } from './schema.ts';
+import { AtomicLockCoordinator } from './atomic-lock-coordinator.ts';
+import { canonicalStoragePathSync } from './canonical-storage-path.ts';
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
+import { enableWriteAheadLog } from './sqlite/write-ahead-log.ts';
+import { measureLifecycle, measureLifecycleSync } from '../lifecycle-timing.ts';
+import { DATABASE_CLOSED_MESSAGE, MDSYNC_METADATA_KEY_PREFIX } from '../constants.ts';
+import type { Worker as WorkerThread } from 'node:worker_threads';
 
 type DatabaseFileSuffix = '' | '-wal' | '-shm';
 
@@ -81,10 +59,48 @@ export const FTS5_MIGRATION_MAX_LOCK_ATTEMPTS = 3;
  * `session_shutdown`. Callers use it to tell an intentional close apart from a
  * real failure — for example a live-index timer that fires during teardown.
  */
-export const DATABASE_CLOSED_MESSAGE = 'Memory session has shut down';
+export { DATABASE_CLOSED_MESSAGE };
 
 export function isDatabaseClosedError(error: unknown): boolean {
   return error instanceof Error && error.message === DATABASE_CLOSED_MESSAGE;
+}
+
+export function isDatabaseBusyError(error: unknown): boolean {
+  if (!error) return false;
+  if (isDatabaseClosedError(error)) return false;
+  if (DatabaseManager.isCorruptionError(error)) return false;
+
+  const object = typeof error === 'object' ? error as {
+    code?: unknown;
+    errcode?: unknown;
+    errno?: unknown;
+    message?: unknown;
+  } : null;
+  if (!object) return false;
+  if (object.message === DATABASE_CLOSED_MESSAGE) return false;
+
+  if (typeof object.code === 'string') {
+    if (object.code.startsWith('SQLITE_BUSY') || object.code.startsWith('SQLITE_LOCKED')) return true;
+  }
+
+  for (const candidate of [object.code, object.errcode, object.errno]) {
+    let value: number | undefined;
+    if (typeof candidate === 'number') value = candidate;
+    else if (typeof candidate === 'bigint') value = Number(candidate);
+    else if (typeof candidate === 'string' && /^\d+$/.test(candidate)) value = Number(candidate);
+    if (value !== undefined && Number.isFinite(value)) {
+      const primary = value & 0xff;
+      if (primary === 5 || primary === 6) return true;
+    }
+  }
+
+  const message = error instanceof Error
+    ? error.message
+    : typeof object.message === 'string' ? object.message : '';
+  const lower = message.toLowerCase();
+  return lower.includes('database is locked')
+    || lower.includes('table is locked')
+    || lower.includes('database table is locked');
 }
 
 const FTS5_TOKENIZER_VERSION_KEY = 'fts5_tokenizer_version';
@@ -116,56 +132,28 @@ const DEFAULT_RECOVERY_OPTIONS: ResolvedDatabaseRecoveryOptions = {
   recoveryBackupRetention: 3,
 };
 
+const STARTUP_INTEGRITY_BUSY_DELAYS_MS: readonly number[] = [100, 500, 2000];
+
+type StartupIntegrityWorkerMessage =
+  | { status: 'ok' }
+  | { status: 'corrupt'; messages: string[] }
+  | { status: 'error'; code?: string; errcode?: number; message: string };
+
+interface StartupIntegrityScan {
+  generation: number;
+  db: DatabaseLike;
+  pending: Promise<void>;
+  resolve: () => void;
+  settled: boolean;
+  cancelled: boolean;
+  recovering: boolean;
+  busyDeferrals: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  worker: WorkerThread | null;
+}
+
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
-}
-
-function createBunCompatDatabaseCtor(require: NodeRequire): DatabaseCtor {
-  const bunSqlite = require('bun:sqlite') as { Database: new (dbPath: string) => BunDatabaseInstance };
-
-  return class BunCompatDatabase implements DatabaseLike {
-    private readonly db: BunDatabaseInstance;
-
-    constructor(dbPath: string) {
-      this.db = new bunSqlite.Database(dbPath);
-    }
-
-    prepare(sql: string): StatementLike {
-      return this.db.prepare(sql);
-    }
-
-    exec(sql: string): void {
-      this.db.exec(sql);
-    }
-
-    close(): void {
-      this.db.close();
-    }
-
-    transaction(fn: any): any {
-      if (!this.db.transaction) {
-        return undefined;
-      }
-      return this.db.transaction(fn);
-    }
-  };
-}
-
-let cachedDatabaseCtor: DatabaseCtor | null = null;
-
-/**
- * Resolved on first use, never at import time. A module-scope native load turns
- * any SQLite resolve/ABI failure into "Failed to load extension", which hides
- * the actionable rebuild message and bricks the whole extension (issue #117).
- */
-function getDatabaseCtor(): DatabaseCtor {
-  if (!cachedDatabaseCtor) {
-    const require = createRequire(import.meta.url);
-    cachedDatabaseCtor = isBunRuntime()
-      ? createBunCompatDatabaseCtor(require)
-      : (loadBetterSqlite3({ requireImpl: require }) as DatabaseCtor);
-  }
-  return cachedDatabaseCtor;
 }
 
 export class DatabaseManager {
@@ -176,10 +164,21 @@ export class DatabaseManager {
   private lastRecovery: DatabaseRecoveryResult | null = null;
   private openGuard: (() => void) | null = null;
   private pendingOpenIntegrityScan: Promise<void> | null = null;
+  private pendingScanTermination: Promise<void> | null = null;
+  private startupIntegrityScan: StartupIntegrityScan | null = null;
+  private generation = 0;
   private quickCheckOnOpen = true;
+  private integrityScanWorkerUrl: URL = new URL('./db-integrity-worker.mjs', import.meta.url);
+  private startupIntegrityBusyDelaysMs: readonly number[] = STARTUP_INTEGRITY_BUSY_DELAYS_MS;
   private activeRecoveryLease: { coordinator: AtomicLockCoordinator; key: string; token: string } | null = null;
 
-  constructor(memoryDir: string, recoveryOptions: DatabaseRecoveryOptions = {}) {
+  readonly userMessageCustomTypes: readonly string[];
+  readonly sessionProjectionKey: string;
+
+  constructor(memoryDir: string, options: DatabaseRecoveryOptions & { userMessageCustomTypes?: readonly string[] } = {}) {
+    const { userMessageCustomTypes = [], ...recoveryOptions } = options;
+    this.userMessageCustomTypes = Object.freeze([...new Set(userMessageCustomTypes)].sort());
+    this.sessionProjectionKey = JSON.stringify(this.userMessageCustomTypes);
     this.displayDbPath = path.join(memoryDir, 'sessions.db');
     this.recoveryOptions = { ...DEFAULT_RECOVERY_OPTIONS, ...recoveryOptions };
   }
@@ -197,6 +196,29 @@ export class DatabaseManager {
 
   setQuickCheckOnOpen(enabled: boolean): void {
     this.quickCheckOnOpen = enabled;
+  }
+
+  withBusyTimeout<T>(busyTimeoutMs: number, operation: () => T): T {
+    if (!Number.isFinite(busyTimeoutMs) || busyTimeoutMs < 0 || !Number.isInteger(busyTimeoutMs)) {
+      throw new RangeError('busyTimeoutMs must be a non-negative finite integer');
+    }
+    const db = this.getDb();
+    const previousRaw = Number(db.pragma('busy_timeout', { simple: true }));
+    const previous = Number.isFinite(previousRaw) && previousRaw >= 0
+      ? Math.trunc(previousRaw)
+      : SQLITE_BUSY_TIMEOUT_MS;
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    try {
+      return operation();
+    } finally {
+      if (this.db === db) {
+        try {
+          db.exec(`PRAGMA busy_timeout = ${previous}`);
+        } catch {
+          // Closed or unusable handle: never mask the operation outcome.
+        }
+      }
+    }
   }
 
   /**
@@ -310,57 +332,292 @@ export class DatabaseManager {
         return recoveredDb;
       }
 
-      this.scheduleOpenIntegrityScan(opened);
+      this.scheduleOpenIntegrityScan(opened, ++this.generation);
       return opened;
     });
   }
 
   /**
    * quick_check walks the whole DB, so open() never pays that cost: the scan
-   * runs after open returns and failures go through the same recovery used
-   * at operation time.
+   * runs on a worker after open returns and failures go through the same
+   * recovery used at operation time. Each scan is fenced to one database
+   * generation.
    */
-  private scheduleOpenIntegrityScan(db: DatabaseLike): void {
+  private scheduleOpenIntegrityScan(db: DatabaseLike, generation: number): void {
     if (!this.quickCheckOnOpen) return;
-    if (this.pendingOpenIntegrityScan) return;
-    const scan = new Promise<void>((resolve) => {
-      setTimeout(() => {
-        try {
-          if (this.db !== db) {
-            // Manager closed or reopened; the newest open schedules its own
-            // scan, so skip to avoid a stale-handle recovery.
-            return;
-          }
-          measureLifecycleSync('database.quick-check', () => {
-            try {
-              this.assertIntegrityOk(db, 'quick_check', 'after open');
-            } catch (err) {
-              try {
-                this.recoverFromCorruption(err);
-              } catch {
-                // Best-effort here; at-operation withCorruptionRecovery still
-                // quarantines and rebuilds if a later statement hits the corruption.
-              }
-            }
-          });
-        } finally {
-          if (this.pendingOpenIntegrityScan === scan) {
-            this.pendingOpenIntegrityScan = null;
-          }
-          resolve();
-        }
-      }, 0);
+    if (this.startupIntegrityScan) return;
+    let resolveScan!: () => void;
+    const scanPromise = new Promise<void>((resolve) => {
+      resolveScan = resolve;
     });
-    this.pendingOpenIntegrityScan = scan;
+    const pending = measureLifecycle('database.quick-check', () => scanPromise);
+    const scan: StartupIntegrityScan = {
+      generation,
+      db,
+      pending,
+      resolve: resolveScan,
+      settled: false,
+      cancelled: false,
+      recovering: false,
+      busyDeferrals: 0,
+      timer: null,
+      worker: null,
+    };
+    this.startupIntegrityScan = scan;
+    this.pendingOpenIntegrityScan = pending;
+    // The first timer fires after getDb() assigns this.db; defer checks below
+    // start from the next attempt.
+    scan.timer = setTimeout(() => {
+      scan.timer = null;
+      if (!this.isCurrentScan(scan)) {
+        this.settleStartupScan(scan);
+        return;
+      }
+      this.startStartupScanWorker(scan);
+    }, 0);
+  }
+
+  private isCurrentScan(scan: StartupIntegrityScan): boolean {
+    return !scan.settled
+      && !scan.cancelled
+      && this.startupIntegrityScan === scan
+      && this.generation === scan.generation
+      && this.db === scan.db;
+  }
+
+  private detachStartupScan(scan: StartupIntegrityScan): void {
+    if (this.startupIntegrityScan === scan) this.startupIntegrityScan = null;
+    if (this.pendingOpenIntegrityScan === scan.pending) this.pendingOpenIntegrityScan = null;
+  }
+
+  private settleStartupScan(scan: StartupIntegrityScan): void {
+    if (scan.settled) return;
+    scan.settled = true;
+    if (scan.timer !== null) {
+      clearTimeout(scan.timer);
+      scan.timer = null;
+    }
+    this.detachStartupScan(scan);
+    scan.resolve();
+  }
+
+  private deferStartupScanAttempt(
+    scan: StartupIntegrityScan,
+    delayMs: number,
+    mode: 'worker' | 'fallback',
+  ): void {
+    if (!this.isCurrentScan(scan)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    if (scan.timer !== null) clearTimeout(scan.timer);
+    scan.timer = setTimeout(() => {
+      scan.timer = null;
+      if (!this.isCurrentScan(scan)) {
+        this.settleStartupScan(scan);
+        return;
+      }
+      if (mode === 'fallback') {
+        this.runFallbackStartupScan(scan);
+      } else {
+        this.startStartupScanWorker(scan);
+      }
+    }, delayMs);
+  }
+
+  private startStartupScanWorker(scan: StartupIntegrityScan): void {
+    this.launchStartupScanWorker(scan).catch(() => {
+      if (this.isCurrentScan(scan)) this.deferStartupScanAttempt(scan, 0, 'fallback');
+    });
+  }
+
+  private async launchStartupScanWorker(scan: StartupIntegrityScan): Promise<void> {
+    if (!this.isCurrentScan(scan)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    let WorkerCtor: typeof WorkerThread;
+    try {
+      // Deliberately dynamic: static import would load worker_threads at every Pi start.
+      const workerThreads = await import('node:worker_threads');
+      WorkerCtor = workerThreads.Worker;
+    } catch {
+      if (this.isCurrentScan(scan)) this.deferStartupScanAttempt(scan, 0, 'fallback');
+      return;
+    }
+    if (!this.isCurrentScan(scan)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+
+    let worker: WorkerThread;
+    try {
+      worker = new WorkerCtor(this.integrityScanWorkerUrl, {
+        workerData: { dbPath: this.dbPath },
+        execArgv: [],
+      });
+    } catch {
+      this.deferStartupScanAttempt(scan, 0, 'fallback');
+      return;
+    }
+
+    scan.worker = worker;
+    let message: StartupIntegrityWorkerMessage | null = null;
+    let workerError: unknown;
+    const onMessage = (value: unknown): void => {
+      const normalized = DatabaseManager.normalizeStartupScanMessage(value);
+      if (normalized) message = normalized;
+    };
+    const onError = (error: unknown): void => {
+      workerError = error;
+    };
+    const onExit = (): void => {
+      if (scan.worker === worker) scan.worker = null;
+      worker.removeListener('message', onMessage);
+      worker.removeListener('error', onError);
+      this.handleStartupScanWorkerExit(scan, message, workerError);
+    };
+    worker.on('message', onMessage);
+    worker.on('error', onError);
+    worker.once('exit', onExit);
+  }
+
+  private static normalizeStartupScanMessage(value: unknown): StartupIntegrityWorkerMessage | null {
+    if (!value || typeof value !== 'object') return null;
+    const message = value as Record<string, unknown>;
+    if (message.status === 'ok') return { status: 'ok' };
+    if (message.status === 'corrupt' && Array.isArray(message.messages)
+      && message.messages.every((entry) => typeof entry === 'string')) {
+      return { status: 'corrupt', messages: (message.messages as string[]).slice(0, 5) };
+    }
+    if (message.status === 'error') {
+      return {
+        status: 'error',
+        code: typeof message.code === 'string' ? message.code : undefined,
+        errcode: typeof message.errcode === 'number' ? message.errcode : undefined,
+        message: typeof message.message === 'string' ? message.message : 'SQLite integrity scan failed',
+      };
+    }
+    return null;
+  }
+
+  private handleStartupScanWorkerExit(
+    scan: StartupIntegrityScan,
+    message: StartupIntegrityWorkerMessage | null,
+    workerError: unknown,
+  ): void {
+    if (scan.settled) return;
+    if (scan.cancelled || !this.isCurrentScan(scan)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    if (workerError || !message) {
+      this.deferStartupScanAttempt(scan, 0, 'fallback');
+      return;
+    }
+    if (message.status === 'ok') {
+      this.settleStartupScan(scan);
+      return;
+    }
+    if (message.status === 'corrupt') {
+      const detail = message.messages.slice(0, 5).join('\n') || 'no result rows';
+      this.recoverStartupScan(scan, new DatabaseCorruptionError(`SQLite quick_check failed after open: ${detail}`));
+      return;
+    }
+
+    const error = new Error(message.message) as Error & { code?: string; errcode?: number };
+    if (message.code) error.code = message.code;
+    if (message.errcode !== undefined) error.errcode = message.errcode;
+    if (isDatabaseBusyError(error)) {
+      this.deferBusyStartupScan(scan);
+      return;
+    }
+    this.deferStartupScanAttempt(scan, 0, 'fallback');
+  }
+
+  private runFallbackStartupScan(scan: StartupIntegrityScan): void {
+    if (!this.isCurrentScan(scan)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    try {
+      this.assertIntegrityOk(scan.db, 'quick_check', 'after open');
+      this.settleStartupScan(scan);
+    } catch (error) {
+      if (scan.cancelled || !this.isCurrentScan(scan)) {
+        this.settleStartupScan(scan);
+        return;
+      }
+      if (isDatabaseBusyError(error)) {
+        this.deferBusyStartupScan(scan);
+        return;
+      }
+      if (DatabaseManager.isCorruptionError(error)) {
+        this.recoverStartupScan(scan, error);
+        return;
+      }
+      this.settleStartupScan(scan);
+    }
+  }
+
+  private deferBusyStartupScan(scan: StartupIntegrityScan): void {
+    const delays = this.startupIntegrityBusyDelaysMs;
+    if (scan.busyDeferrals >= delays.length) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    const delayMs = Math.max(0, delays[scan.busyDeferrals] ?? 0);
+    scan.busyDeferrals++;
+    this.deferStartupScanAttempt(scan, delayMs, 'worker');
+  }
+
+  private recoverStartupScan(scan: StartupIntegrityScan, error: unknown): void {
+    if (!DatabaseManager.isCorruptionError(error)) {
+      this.settleStartupScan(scan);
+      return;
+    }
+    scan.recovering = true;
+    try {
+      this.recoverFromCorruption(error);
+    } catch {
+      // Best-effort here; at-operation withCorruptionRecovery still
+      // quarantines and rebuilds if a later statement hits the corruption.
+    } finally {
+      scan.recovering = false;
+      this.settleStartupScan(scan);
+    }
+  }
+
+  private terminateIntegrityWorker(worker: WorkerThread): Promise<void> {
+    worker.unref();
+    let raw: Promise<unknown>;
+    try {
+      raw = Promise.resolve(worker.terminate());
+    } catch {
+      raw = Promise.resolve();
+    }
+    const termination = raw.then(() => undefined, () => undefined);
+    const previous = this.pendingScanTermination;
+    const tracked = previous
+      ? Promise.all([previous, termination]).then(() => undefined)
+      : termination;
+    this.pendingScanTermination = tracked;
+    tracked.then(() => {
+      if (this.pendingScanTermination === tracked) this.pendingScanTermination = null;
+    });
+    return tracked;
   }
 
   /** Test aid. */
   async waitForStartupIntegrityScan(): Promise<void> {
-    await this.pendingOpenIntegrityScan;
+    const pending = this.pendingOpenIntegrityScan;
+    if (pending) await pending;
+    const termination = this.pendingScanTermination;
+    if (termination) await termination;
   }
 
   private openUnchecked(): DatabaseLike {
-    const db = new (getDatabaseCtor())(this.dbPath);
+    const db = openSqliteDatabase(this.dbPath);
     let ok = false;
 
     try {
@@ -382,7 +639,7 @@ export class DatabaseManager {
     // Enable WAL mode + FK enforcement for each connection. Keep SQLite's
     // default WAL autocheckpoint size; a very aggressive checkpoint cadence
     // increases the chance that abrupt VM/host shutdown catches a checkpoint.
-    db.exec('PRAGMA journal_mode = WAL');
+    enableWriteAheadLog(db);
     db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`);
     db.exec('PRAGMA journal_size_limit = 5242880');
     db.exec('PRAGMA foreign_keys = ON');
@@ -411,6 +668,26 @@ export class DatabaseManager {
     // removes indexes attached to the old memories table.
     this.ensureMemoryIndexes(db);
     this.migrateFtsTokenizer(db);
+    this.ensureProjectionColumns(db);
+  }
+
+  private ensureProjectionColumns(db: DatabaseLike): void {
+    if (this.getColumnNames(db, 'session_files').has('projection') &&
+        this.getColumnNames(db, 'messages').has('custom_type')) return;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.getColumnNames(db, 'session_files').has('projection')) {
+        db.exec("ALTER TABLE session_files ADD COLUMN projection TEXT NOT NULL DEFAULT '[]'");
+      }
+      if (!this.getColumnNames(db, 'messages').has('custom_type')) {
+        db.exec('ALTER TABLE messages ADD COLUMN custom_type TEXT');
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   private hasExistingMainDatabaseFile(): boolean {
@@ -522,11 +799,12 @@ export class DatabaseManager {
     if (!this.hasExistingMainDatabaseFile()) return false;
     let db: DatabaseLike | null = null;
     try {
-      db = new (getDatabaseCtor())(this.dbPath);
+      db = openSqliteDatabase(this.dbPath);
       this.assertIntegrityOk(db, 'quick_check', 'while joining corruption recovery');
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (DatabaseManager.isCorruptionError(error)) return false;
+      throw error;
     } finally {
       if (db) this.safeClose(db);
     }
@@ -638,9 +916,8 @@ export class DatabaseManager {
     let rebuildOk = false;
 
     try {
-      const Database = getDatabaseCtor();
-      source = new Database(this.dbPath);
-      target = new Database(tempPath);
+      source = openSqliteDatabase(this.dbPath);
+      target = openSqliteDatabase(tempPath);
       target.exec('PRAGMA journal_mode = DELETE');
       target.exec('PRAGMA foreign_keys = OFF');
       target.exec(SCHEMA_SQL);
@@ -723,12 +1000,12 @@ export class DatabaseManager {
 
   private copyMessages(source: DatabaseLike, target: DatabaseLike): number {
     const insert = target.prepare(`
-      INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, tool_calls, custom_type)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
     let copied = 0;
 
-    for (const row of this.readTableRows(source, 'messages', ['id', 'session_id', 'role', 'content', 'timestamp', 'tool_calls'])) {
+    for (const row of this.readTableRows(source, 'messages', ['id', 'session_id', 'role', 'content', 'timestamp', 'tool_calls', 'custom_type'])) {
       if (
         typeof row.id !== 'string'
         || typeof row.session_id !== 'string'
@@ -739,7 +1016,7 @@ export class DatabaseManager {
         continue;
       }
 
-      insert.run(row.id, row.session_id, row.role, row.content, row.timestamp, this.nullableString(row.tool_calls));
+      insert.run(row.id, row.session_id, row.role, row.content, row.timestamp, this.nullableString(row.tool_calls), this.nullableString(row.custom_type));
       copied++;
     }
 
@@ -748,12 +1025,12 @@ export class DatabaseManager {
 
   private copySessionFiles(source: DatabaseLike, target: DatabaseLike): number {
     const insert = target.prepare(`
-      INSERT OR IGNORE INTO session_files (path, session_id, size, mtime_ms, indexed_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO session_files (path, session_id, size, mtime_ms, indexed_at, projection)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
     let copied = 0;
 
-    for (const row of this.readTableRows(source, 'session_files', ['path', 'session_id', 'size', 'mtime_ms', 'indexed_at'])) {
+    for (const row of this.readTableRows(source, 'session_files', ['path', 'session_id', 'size', 'mtime_ms', 'indexed_at', 'projection'])) {
       if (typeof row.path !== 'string' || typeof row.session_id !== 'string') continue;
       insert.run(
         row.path,
@@ -761,6 +1038,7 @@ export class DatabaseManager {
         this.integerOr(row.size, 0),
         this.integerOr(row.mtime_ms, 0),
         typeof row.indexed_at === 'string' ? row.indexed_at : new Date(0).toISOString(),
+        typeof row.projection === 'string' ? row.projection : '[]',
       );
       copied++;
     }
@@ -1127,13 +1405,6 @@ export class DatabaseManager {
         && usesTrigram('message_fts')
         && usesTrigram('memory_fts');
     };
-    const isBusy = (error: unknown): boolean => {
-      const code = error && typeof error === 'object' && 'code' in error
-        ? String(error.code)
-        : '';
-      return code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED');
-    };
-
     let lockAttempts = 0;
     while (!migrationComplete()) {
       try {
@@ -1141,8 +1412,8 @@ export class DatabaseManager {
       } catch (error) {
         // Each attempt waits up to busy_timeout. Cap the total attempts so a
         // permanently held writer cannot hang extension startup forever.
-        if (isBusy(error) && ++lockAttempts < FTS5_MIGRATION_MAX_LOCK_ATTEMPTS) continue;
-        if (isBusy(error)) {
+        if (isDatabaseBusyError(error) && ++lockAttempts < FTS5_MIGRATION_MAX_LOCK_ATTEMPTS) continue;
+        if (isDatabaseBusyError(error)) {
           throw new Error(
             `Timed out waiting for the FTS tokenizer migration lock after ${lockAttempts} attempts. `
               + "Close the other Pi process and retry.",
@@ -1185,15 +1456,37 @@ export class DatabaseManager {
    * Close the database connection.
    */
   close(): void {
+    this.generation++;
+    let terminatingWorker = false;
+    const scan = this.startupIntegrityScan;
+    if (scan && !scan.recovering) {
+      scan.cancelled = true;
+      this.detachStartupScan(scan);
+      const timer = scan.timer;
+      if (timer !== null) {
+        clearTimeout(timer);
+        scan.timer = null;
+      }
+      const worker = scan.worker;
+      if (worker) {
+        scan.worker = null;
+        terminatingWorker = true;
+        const termination = this.terminateIntegrityWorker(worker);
+        termination.then(() => this.settleStartupScan(scan));
+      } else {
+        this.settleStartupScan(scan);
+      }
+    }
     const db = this.db;
     if (db) {
-      try {
-        measureLifecycleSync('database.checkpoint', () => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'));
-      } catch { /* best effort */ }
+      if (!terminatingWorker) {
+        try {
+          measureLifecycleSync('database.checkpoint', () => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'));
+        } catch { /* best effort */ }
+      }
       try { db.close(); } catch { /* best effort — close may throw on a corrupt handle */ }
       this.db = null;
     }
-    this.pendingOpenIntegrityScan = null;
   }
 
   /**

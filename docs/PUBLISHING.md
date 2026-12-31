@@ -19,7 +19,7 @@ Runs against the exact commit being published:
 2. Fails if a `v*` ref does not name exactly the `package.json` version.
 3. Fails if the version is a prerelease published under `latest`.
 4. Marks the version `already-published` if npm has it — **not** a failure: publishing is skipped and the rest of the pipeline still runs, so a re-run reconciles a missing GitHub Release instead of dying.
-5. `npm ci`, `npm run check` (tsc), `npm test` (732 tests), `npm run check:production` (packs the tarball, installs it without peers, loads it through Pi's jiti loader and runs four loopback completions).
+5. `npm ci`, `npm run check` (tsc), `npm test`, `npm run check:production` (packs the tarball, installs it without peers, loads it through Pi's jiti loader and runs four loopback completions).
 6. Warns if `CHANGELOG.md` has no section for the version.
 
 Nothing reaches the registry unless all of that passes.

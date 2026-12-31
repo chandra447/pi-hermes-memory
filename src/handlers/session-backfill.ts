@@ -1,11 +1,16 @@
-import { measureLifecycleSync } from '../lifecycle-timing.js';
-import type { DatabaseManager } from '../store/db.js';
+import { runAbortable } from '../effect/boundary.ts';
+import { indexDelay, waitForIndex } from '../effect/clock.ts';
+import { measureLifecycle } from '../lifecycle-timing.ts';
+import type { ReportProgress } from '../maintenance.ts';
+import type { DatabaseManager } from '../store/db.ts';
 import {
   indexChangedSessions,
+  indexChangedSessionsAsync,
   needsBackfill,
   touchBackfillTimestamp,
   type BulkIndexResult,
-} from '../store/session-indexer.js';
+} from '../store/session-indexer.ts';
+import { runSessionHistory, type SessionHistoryRunOutcome } from '../store/session-history-owner.ts';
 
 export const SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS = 5000;
 export const SESSION_BACKFILL_MAX_FILES = 50;
@@ -18,6 +23,8 @@ type SetTimeoutFn = (callback: () => void, ms: number) => unknown;
 export interface SessionBackfillState {
   inProgress: boolean;
   promise: Promise<void> | null;
+  closed?: boolean;
+  abort?: AbortController;
 }
 
 export const sessionBackfillState: SessionBackfillState = {
@@ -25,12 +32,18 @@ export const sessionBackfillState: SessionBackfillState = {
   promise: null,
 };
 
+/** Stop backfill scheduling and abort an in-progress pass at shutdown. */
+export function closeSessionBackfill(state: SessionBackfillState = sessionBackfillState): void {
+  state.closed = true;
+  state.abort?.abort();
+}
+
 export interface ScheduleSessionBackfillOptions {
   notify?: NotifyFn;
   state?: SessionBackfillState;
   setTimeoutFn?: SetTimeoutFn;
   needsBackfillFn?: typeof needsBackfill;
-  indexSessionsFn?: typeof indexChangedSessions;
+  indexSessionsFn?: typeof indexChangedSessions | typeof indexChangedSessionsAsync;
   maxFilesToIndex?: number;
   /** First-level dirs to skip in the all-projects scan (sessionIndexExclude config). */
   sessionIndexExclude?: string[];
@@ -41,6 +54,19 @@ export interface ScheduleSessionBackfillOptions {
    * re-indexed and do not repeatedly schedule a startup backfill.
    */
   retentionCutoffMs?: number;
+  /** Stable retention policy input for cross-process scope compatibility. */
+  retentionDays?: number;
+  /** Active project's first-level session directory, prioritized during discovery. */
+  activeProjectDir?: string;
+  onProgress?: ReportProgress;
+  /** Local pause gate (and shutdown interruption). Pause preserves checkpoints. */
+  signal?: AbortSignal;
+  leaseStaleMs?: number;
+  leaseHeartbeatMs?: number;
+  pollIntervalMs?: number;
+  progressIntervalMs?: number;
+  now?: () => number;
+  batchYield?: () => Promise<void>;
 }
 
 function formatBackfillResult(result: BulkIndexResult): string {
@@ -58,14 +84,61 @@ function notifyBestEffort(notify: NotifyFn | undefined, message: string, level: 
   }
 }
 
+function hasReportableWork(result: BulkIndexResult | undefined): result is BulkIndexResult {
+  return Boolean(
+    result
+    && (result.sessionsProcessed > 0
+      || result.sessionsIndexed > 0
+      || result.messagesIndexed > 0
+      || result.errors.length > 0),
+  );
+}
+
+function notifyOutcome(outcome: SessionHistoryRunOutcome, notify: NotifyFn | undefined): void {
+  if (outcome.status === 'complete' && hasReportableWork(outcome.result)) {
+    notifyBestEffort(notify, formatBackfillResult(outcome.result), 'info');
+    return;
+  }
+  if (outcome.status === 'partial-failed' && outcome.result) {
+    notifyBestEffort(notify, formatBackfillResult(outcome.result), 'warning');
+    return;
+  }
+  if (outcome.status === 'failed') {
+    const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+    notifyBestEffort(
+      notify,
+      outcome.errorKind === 'preflight'
+        ? `⚠️ Session backfill check failed: ${message}`
+        : `⚠️ Session backfill failed: ${message}`,
+      'warning',
+    );
+  }
+}
+
+function reportUnexpectedFailure(
+  error: unknown,
+  onProgress: ReportProgress | undefined,
+): void {
+  try {
+    onProgress?.({ phase: 'failed', done: 0, reason: 'unknown' });
+  } catch {
+    // UI callbacks must never affect scheduling.
+  }
+}
+
+function reportPreStartPause(onProgress: ReportProgress | undefined): void {
+  try {
+    onProgress?.({ phase: 'paused', done: 0, reason: 'cancelled' });
+  } catch {
+    // UI callbacks must never affect scheduling.
+  }
+}
+
 /**
  * Schedule a best-effort, bounded incremental backfill of unindexed Pi sessions.
  *
- * The JSONL parsing work is deferred with setTimeout(0) so session_start can
- * resolve first. The scheduled pass only parses files without matching stored
- * metadata and caps the number of files parsed per startup.
- *
- * @returns true when a backfill task was scheduled; false when it was skipped.
+ * Discovery, eligibility checks and imports are deferred with setTimeout(0) so
+ * session_start resolves first. All preflight work runs in the deferred task.
  */
 export function scheduleSessionBackfill(
   dbManager: DatabaseManager,
@@ -73,65 +146,73 @@ export function scheduleSessionBackfill(
   options: ScheduleSessionBackfillOptions = {},
 ): boolean {
   const state = options.state ?? sessionBackfillState;
-  const setTimeoutFn = options.setTimeoutFn ?? setTimeout;
-  const needsBackfillFn = options.needsBackfillFn ?? needsBackfill;
-  const indexSessionsFn = options.indexSessionsFn ?? indexChangedSessions;
-  const maxFilesToIndex = options.maxFilesToIndex ?? SESSION_BACKFILL_MAX_FILES;
-  const touchBackfillTimestampFn = options.touchBackfillTimestampFn ?? touchBackfillTimestamp;
-  const retentionCutoffMs = options.retentionCutoffMs ?? 0;
-
-  if (state.inProgress) {
+  if (state.closed || state.inProgress || options.signal?.aborted) {
     return false;
   }
 
-  try {
-    if (!measureLifecycleSync(
-      'session-backfill.check',
-      () => needsBackfillFn(dbManager, sessionsDir, undefined, retentionCutoffMs, options.sessionIndexExclude),
-    )) {
-      return false;
-    }
-  } catch (err) {
-    notifyBestEffort(
-      options.notify,
-      `⚠️ Session backfill check failed: ${err instanceof Error ? err.message : String(err)}`,
-      'warning',
-    );
-    return false;
+  const startedAt = (options.now ?? Date.now)();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const onExternalAbort = (): void => { controller.abort(options.signal?.reason); };
+  if (options.signal) {
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   state.inProgress = true;
-  state.promise = new Promise<void>((resolve) => {
-    setTimeoutFn(() => {
-      measureLifecycleSync('session-backfill.callback', () => {
-        try {
-          const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex, retentionCutoffMs, excludeDirs: options.sessionIndexExclude });
-          if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
-          notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
-        } catch (err) {
-          notifyBestEffort(
-            options.notify,
-            `⚠️ Session backfill failed: ${err instanceof Error ? err.message : String(err)}`,
-            'warning',
-          );
-        } finally {
-          state.inProgress = false;
-          state.promise = null;
-          resolve();
-        }
+  state.abort = controller;
+  const task = runAbortable(indexDelay(0, options.setTimeoutFn), signal)
+    .then(async () => {
+      if (state.closed) return;
+      await measureLifecycle('session-backfill.callback', async () => {
+        const outcome = await runSessionHistory(dbManager, {
+          sessionsDir,
+          activeProjectDir: options.activeProjectDir,
+          retentionCutoffMs: options.retentionCutoffMs,
+          retentionDays: options.retentionDays,
+          excludeDirs: options.sessionIndexExclude,
+          mode: 'incremental',
+          maxFilesPerBatch: options.maxFilesToIndex ?? SESSION_BACKFILL_MAX_FILES,
+          signal,
+          isClosed: () => Boolean(state.closed),
+          onProgress: options.onProgress,
+          needsBackfillFn: options.needsBackfillFn,
+          indexSessionsFn: options.indexSessionsFn,
+          touchBackfillTimestampFn: options.touchBackfillTimestampFn,
+          leaseStaleMs: options.leaseStaleMs,
+          leaseHeartbeatMs: options.leaseHeartbeatMs,
+          pollIntervalMs: options.pollIntervalMs,
+          progressIntervalMs: options.progressIntervalMs,
+          now: options.now,
+          startedAt,
+          batchYield: options.batchYield,
+        });
+        notifyOutcome(outcome, options.notify);
       });
-    }, 0);
-  });
+    })
+    .catch(error => {
+      if (state.closed) return;
+      if (options.signal?.aborted) {
+        reportPreStartPause(options.onProgress);
+        return;
+      }
+      reportUnexpectedFailure(error, options.onProgress);
+      notifyBestEffort(
+        options.notify,
+        `⚠️ Session backfill failed: ${error instanceof Error ? error.message : String(error)}`,
+        'warning',
+      );
+    })
+    .finally(() => {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (state.promise === task) {
+        state.inProgress = false;
+        state.abort = undefined;
+        state.promise = null;
+      }
+    });
 
+  state.promise = task;
   return true;
-}
-
-/**
- * First-use readiness has no shutdown deadline: the scheduled pass must settle
- * before a search can read its index. Each extension owns its own state.
- */
-export async function joinSessionBackfill(state: SessionBackfillState = sessionBackfillState): Promise<void> {
-  await state.promise;
 }
 
 /**
@@ -149,15 +230,5 @@ export async function waitForSessionBackfill(
     return true;
   }
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timeout = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
+  return runAbortable(waitForIndex(promise, timeoutMs));
 }

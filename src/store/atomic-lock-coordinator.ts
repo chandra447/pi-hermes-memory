@@ -1,23 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { isBunRuntime, loadBetterSqlite3 } from './sqlite-native.js';
-
-type StatementLike = {
-  run: (...args: unknown[]) => unknown;
-  get: (...args: unknown[]) => unknown;
-  all: (...args: unknown[]) => unknown[];
-};
-
-type DatabaseLike = {
-  prepare: (sql: string) => StatementLike;
-  exec: (sql: string) => void;
-  close: () => void;
-};
-
-type DatabaseCtor = new (dbPath: string) => DatabaseLike;
+import { openSqliteDatabase, type SqliteDatabase as DatabaseLike } from './sqlite/index.ts';
+import { enableWriteAheadLog } from './sqlite/write-ahead-log.ts';
 
 export interface AtomicLockOptions {
   staleMs: number;
@@ -38,25 +24,6 @@ export interface AtomicLockCoordinatorOptions {
   pid?: number;
   incarnation?: string;
   probeIncarnation?: (pid: number) => string | null;
-}
-
-let cachedDatabaseCtor: DatabaseCtor | null = null;
-
-/**
- * Resolved on first use, never at import time — see the same note in db.ts.
- * Compiled Pi cannot resolve better-sqlite3 at all, so Bun must take bun:sqlite.
- */
-function getDatabaseCtor(): DatabaseCtor {
-  if (!cachedDatabaseCtor) {
-    const require = createRequire(import.meta.url);
-    if (isBunRuntime()) {
-      const bunSqlite = require('bun:sqlite') as { Database: DatabaseCtor };
-      cachedDatabaseCtor = bunSqlite.Database;
-    } else {
-      cachedDatabaseCtor = loadBetterSqlite3({ requireImpl: require }) as DatabaseCtor;
-    }
-  }
-  return cachedDatabaseCtor;
 }
 
 function processIsAlive(pid: number): boolean {
@@ -106,6 +73,27 @@ function selfIncarnation(): string | null {
   }
   return currentProcessIncarnation;
 }
+
+// A live process keeps its start time, so contended polls can reuse a recent
+// probe instead of spawning ps/powershell inside every lock transaction. A PID
+// reused within the window is still reclaimed once the cached value expires.
+export const INCARNATION_PROBE_CACHE_MS = 5_000;
+export function cacheIncarnationProbe(
+  probe: (pid: number) => string | null,
+  now: () => number = Date.now,
+): (pid: number) => string | null {
+  const cache = new Map<number, { value: string | null; at: number }>();
+  return (pid) => {
+    const time = now();
+    const hit = cache.get(pid);
+    if (hit && time - hit.at < INCARNATION_PROBE_CACHE_MS) return hit.value;
+    const value = probe(pid);
+    if (cache.size >= 256) cache.clear();
+    cache.set(pid, { value, at: time });
+    return value;
+  };
+}
+const probeOtherIncarnation = cacheIncarnationProbe(probeProcessIncarnation);
 const RELEASE_ATTEMPTS = 3;
 // Opportunistic dead-row GC: a row must be older than the grace period before
 // a dead pid makes it collectable (guards against a pid we cannot observe, and
@@ -117,28 +105,70 @@ const pendingReleases = new Map<string, () => void>();
 const sharedCoordinators = new Map<string, AtomicLockCoordinator>();
 /** Every coordinator that currently holds an open connection, shared or not. */
 const openCoordinators = new Set<AtomicLockCoordinator>();
+/** Live extension/session instances using the shared coordinators in this process. */
+let liveSessions = 0;
 
 export class AtomicLockCoordinator {
+  /** Session disposal can race a final lease release or another SDK session. */
+  static registerSession(): () => void {
+    liveSessions++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--liveSessions !== 0) return;
+      for (const release of [...pendingReleases.values()]) release();
+      for (const coordinator of sharedCoordinators.values()) {
+        coordinator.cleanupSharedWhenIdle = true;
+        coordinator.maybeCloseSharedAfterSettle();
+      }
+    };
+  }
   private readonly pid: number;
   private readonly incarnation: string | null;
   private readonly probeIncarnation: (pid: number) => string | null;
   private cachedDb: DatabaseLike | null = null;
   private lastSweepMs = 0;
+  private readonly activeLeases = new Set<string>();
+  private cleanupSharedWhenIdle = false;
 
   constructor(private readonly dbPath: string, options: AtomicLockCoordinatorOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.probeIncarnation = options.probeIncarnation
-      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeProcessIncarnation(pid));
+      ?? ((pid) => pid === process.pid ? selfIncarnation() : probeOtherIncarnation(pid));
     this.incarnation = options.incarnation
       ?? this.probeIncarnation(this.pid)
       ?? null;
   }
 
+  // Concurrent first opens can collide while switching the lock database to WAL.
+  // SQLite may return BUSY immediately on this upgrade despite busy_timeout.
+  // Let the caller's existing cancellable acquisition loop handle contention.
+  private openForElection(): DatabaseLike | null {
+    try {
+      return this.open();
+    } catch (error) {
+      if (error instanceof Error && 'code' in error &&
+          (error.code === 'SQLITE_BUSY' || error.code === 'SQLITE_LOCKED')) return null;
+      throw error;
+    }
+  }
+
+  /** Read-only scheduling hint. Only tryAcquire can grant ownership or reclaim a lease. */
+  hasFreshOwner(key: string, staleMs: number): boolean {
+    const db = this.openForElection();
+    if (!db) return false;
+    const row = db.prepare('SELECT pid, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { pid: number; acquired_at: number } | undefined;
+    return !!row && (staleMs <= 0 || Date.now() - row.acquired_at < staleMs) && processIsAlive(row.pid);
+  }
+
   tryAcquire(key: string, options: AtomicLockOptions): AtomicLockLease | null {
     this.retryPendingReleases(key);
+    const db = this.openForElection();
+    if (!db) return null;
     const token = randomUUID();
     const now = Date.now();
-    const db = this.open();
     this.sweepDeadLocks(db, now);
     let acquired = false;
 
@@ -195,6 +225,7 @@ export class AtomicLockCoordinator {
     }
 
     if (!acquired) return null;
+    this.activeLeases.add(this.pendingReleaseKey(key, token));
     return {
       token,
       release: () => this.release(key, token),
@@ -212,10 +243,13 @@ export class AtomicLockCoordinator {
    * synchronous work between this call and the actual write is not atomic
    * with it.
    */
-  isCurrentOwner(key: string, token: string): boolean {
+  isCurrentOwner(key: string, token: string, staleMs?: number): boolean {
     const db = this.open();
-    const row = db.prepare('SELECT token FROM locks WHERE lock_key = ?').get(key) as { token: string } | undefined;
-    return row?.token === token;
+    const row = db.prepare('SELECT token, acquired_at FROM locks WHERE lock_key = ?').get(key) as
+      { token: string; acquired_at: number } | undefined;
+    if (row?.token !== token) return false;
+    if (staleMs !== undefined && Date.now() - row.acquired_at >= staleMs) return false;
+    return true;
   }
 
   /**
@@ -255,11 +289,22 @@ export class AtomicLockCoordinator {
       try {
         this.deleteOwnedLock(key, token);
         pendingReleases.delete(pendingKey);
+        this.activeLeases.delete(pendingKey);
+        this.maybeCloseSharedAfterSettle();
         return;
       } catch {
       }
     }
+    // Keep the lease active until the retry succeeds.
     pendingReleases.set(pendingKey, () => this.release(key, token));
+  }
+
+  private maybeCloseSharedAfterSettle(): void {
+    if (!this.cleanupSharedWhenIdle || liveSessions > 0 || this.activeLeases.size > 0) return;
+    this.cleanupSharedWhenIdle = false;
+    this.discardCachedDb();
+    const key = path.resolve(this.dbPath);
+    if (sharedCoordinators.get(key) === this) sharedCoordinators.delete(key);
   }
 
   private deleteOwnedLock(key: string, token: string): void {
@@ -334,11 +379,11 @@ export class AtomicLockCoordinator {
     if (this.cachedDb) return this.cachedDb;
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     const existed = fs.existsSync(this.dbPath);
-    const db = new (getDatabaseCtor())(this.dbPath);
+    const db = openSqliteDatabase(this.dbPath);
     try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      enableWriteAheadLog(db);
       db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS locks (
           lock_key TEXT PRIMARY KEY,
           token TEXT NOT NULL,

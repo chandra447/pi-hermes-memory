@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ENTRY_DELIMITER } from "../src/constants.js";
+import { rmTestDirSync } from "./helpers/cleanup.js";
 import { migrateLegacyProjectMemoryDirs } from "../src/project-memory-migration.js";
 
 describe("migrateLegacyProjectMemoryDirs", () => {
@@ -16,7 +17,7 @@ describe("migrateLegacyProjectMemoryDirs", () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   it("copies legacy project memory into projects-memory without deleting the legacy file", () => {

@@ -1,0 +1,181 @@
+---
+title: Skills
+description: Save, organize, and manage reusable procedures as Pi-native skills, including repository-stored project skills and the skills manager.
+---
+
+## Procedural memory with `skill_manage`
+
+Skills capture *how* to do something, while memory captures facts, preferences, and lessons. The agent gets a `skill_manage` tool for saving reusable procedures. The explicit name is intentional: it manages saved procedures and is not a generic skill-discovery tool.
+
+The `skill_manage` actions are:
+
+| Action | Required fields | What it does |
+|---|---|---|
+| `create` | `name`, `description`, `scope`, plus `content` or structured fields | Save a new skill |
+| `view` | Optional `skill_id` | Read one skill by id, or list all skills when no id is given |
+| `patch` | `skill_id`, `section`, plus `content` or the matching structured field | Update one section of an existing skill |
+| `update` | `skill_id`, plus `description`, `content`, or structured fields | Replace the description and/or full body |
+| `delete` | `skill_id` | Remove a skill |
+
+Skill ids use `global:<slug>` for global skills and `project:<project>:<slug>` for project skills. The tool also accepts `edit` as a legacy alias for `update`.
+
+`scope` is required on `create`:
+
+- `"global"` for transferable procedures that make sense across repositories.
+- `"project"` for workflows tied to local paths, scripts, architecture, deploy steps, or conventions.
+
+Example create call:
+
+```json
+{
+  "action": "create",
+  "name": "debug-typescript-errors",
+  "description": "Debug TypeScript errors in a monorepo — tsc --noEmit failures, type-check errors in CI, tsconfig extends-chain breakage",
+  "scope": "project",
+  "when_to_use": "TypeScript compilation errors in this workspace, especially monorepo setups. Not for runtime-only type issues.",
+  "procedure_steps": [
+    "Read the error message carefully",
+    "Check the tsconfig.json extends chain",
+    "Run pnpm tsc --noEmit to get the full error list",
+    "Fix errors bottom-up, starting with dependency and config errors"
+  ],
+  "pitfalls": [
+    "Do not trust editor-only diagnostics without the CLI output"
+  ],
+  "verification_steps": [
+    "Run pnpm tsc --noEmit and confirm zero errors"
+  ]
+}
+```
+
+For `create`, `update`, and `patch`, structured fields are preferred over hand-written Markdown:
+
+- `when_to_use` renders into `## When to Use`.
+- `procedure_steps` renders into a numbered `## Procedure` list.
+- `pitfalls` renders into a bulleted `## Pitfalls` list.
+- `verification_steps` renders into a numbered `## Verification` list.
+
+When you omit `content`, `when_to_use`, `procedure_steps`, and `verification_steps` are required for create/update; pitfalls are optional and render a placeholder when empty. Raw `content` remains supported for compatibility. For `patch`, pass `section` with `content` or one matching structured field; multi-section rewrites should use `update`.
+
+Pi discovers skills by the frontmatter `description` alone. Put the trigger phrasings a user would actually type — symptoms, error strings, tool names, task wording — in `description`. `when_to_use` is rendered into the body and is not part of Pi's skill index, so body-only triggers will not surface at discovery time.
+
+A resulting `SKILL.md` looks like this:
+
+```markdown
+---
+name: debug-typescript-errors
+description: Debug TypeScript errors in a monorepo — tsc --noEmit failures, type-check errors in CI, tsconfig extends-chain breakage
+version: 1
+created: 2026-04-26
+updated: 2026-04-26
+---
+## When to Use
+TypeScript compilation errors in this workspace, especially monorepo setups. Not for runtime-only type issues.
+
+## Procedure
+1. Read the error message carefully
+2. Check the tsconfig.json extends chain
+3. Run pnpm tsc --noEmit to get the full error list
+4. Fix errors bottom-up (dependencies first)
+
+## Pitfalls
+- Don't trust VSCode's error display — use the CLI
+
+## Verification
+Run `tsc --noEmit` and confirm zero errors.
+```
+
+Setting `"skillsEnabled": false` removes the `skill_manage` tool, project skill discovery, and skill guidance from the prompt. The `/memory-skills` command remains available for inspecting and organizing files that are already on disk.
+
+## Storage, project scope, and trust
+
+Skills are stored in Pi-native `SKILL.md` locations:
+
+- Global skills: `~/.pi/agent/pi-hermes-memory/skills/<slug>/SKILL.md`
+- Project skills in home mode (default): `~/.pi/agent/projects-memory/<project>/skills/<slug>/SKILL.md`
+- Project skills in repo mode: `<worktreeTop>/.agents/skills/<slug>/SKILL.md`
+
+The extension keeps its generated global skills in its own directory rather than Pi's `~/.pi/agent/skills/` so you can audit, wipe, or ignore them without touching skills you installed yourself. Pi also loads its own global skills first. If a generated global skill would use a name already present in Pi's global root, creation is refused instead of silently writing a copy Pi will never load.
+
+### Home mode versus repo mode
+
+By default, `projectSkillsLocation` is `"home"`, so project skills are personal and live under your home directory alongside the rest of the project memory. Set `"projectSkillsLocation": "repo"` to write project skills into the repository's `.agents/skills/` directory so they can be committed and shared with your team.
+
+Repo mode has several deliberate behaviors:
+
+- New project skills are written under the checkout's own worktree top, `<worktreeTop>/.agents/skills/`, not the shared main checkout. The directory is created on the first skill you save, not at session start.
+- Pi itself discovers `.agents/skills/` from the working directory and its ancestors up to the Git root after the project is trusted. The extension does not contribute that directory to Pi's skill paths; Pi owns discovery and the trust prompt.
+- Reads and writes require trust. When Pi reports the project as untrusted, the repository root is not scanned by `skill_manage` view/list or `/memory-skills`, and creating or editing a repo-stored skill fails with an error telling you to trust the project or switch back to `"home"`. Nothing silently falls back to saving in the home store.
+- Skills already stored under `projects-memory/<project>/skills/` remain readable and manageable while the project is trusted. Both roots are scanned, and the repository copy wins on a same-name conflict. Nothing is migrated automatically; `patch` and `update` edit the skill where it currently lives.
+- Switching back to `"home"` stops scanning the repository root, so repo-stored skills disappear from `skill_manage` and `/memory-skills`. Pi still loads them itself in a trusted checkout, so move them to the home store first if you want to keep managing them through the extension.
+- Outside a Git worktree, or when the root is your home directory, project skills stay in the home location.
+- A write never follows a symlink out of the repository. If the destination slug already exists as a symlink, file, or directory, saving is refused, and a symlinked `.agents/skills` pointing outside the checkout is refused before anything is created.
+
+Review what you commit: agent-generated skills can contain machine-specific paths or task details you may not want in a shared repository.
+
+### Project skill discovery
+
+Project-scoped skills are loaded through Pi's `resources_discover` hook. In home mode, the extension returns the active project's skills directory, `~/.pi/agent/projects-memory/<project>/skills/`, as a skill path so Pi discovers them natively without copying files into the global skills folder. In repo mode, Pi's own `.agents/skills/` discovery handles the repository root after trust.
+
+### Duplicate and similarity guards
+
+Global skill creation has guards against noisy near-duplicates:
+
+- Exact slug match is blocked. Update the existing skill with `patch` or `update` instead.
+- A near-name skill with a highly similar description is blocked as similar. Enhance the existing skill instead of creating a duplicate.
+- A near-name skill with a low description similarity is blocked as a name collision. Choose a clearer, distinct name.
+
+Similarity is based on tokenized name and description overlap. The guards help keep the global skill list from accumulating overlapping procedures with conflicting instructions.
+
+## Skill extraction is deliberate
+
+The extension does not run a background skill auto-extraction pass. Older documentation described an automatic prompt after tasks with 8+ tool calls and two tool types, but current builds do not include that trigger. The agent's `skill_manage` tool guidance instead asks it to create or update skills inline during normal work when it discovers a reusable procedure or completes a task that required trial and error.
+
+That keeps skill creation deliberate: the active model chooses whether to create, patch, update, or skip while it still has the task context. Skill writes happen only through `skill_manage` (or manual file edits) and are not performed by background review, consolidation, or correction capture.
+
+Concrete workflows:
+
+1. **Capture a reusable debugging path.** After solving a repo-specific build failure, ask: "Save how we fixed that as a project skill." The agent calls `skill_manage` with `scope: "project"` and structured fields. Next session, Pi can discover it from its `description` and load the procedure.
+2. **Teach a workflow.** Say: "Remember how to deploy the staging service, and make it a global skill." The agent creates a global skill with the steps, pitfalls, and verification commands you gave.
+3. **Improve an existing skill.** After finding a missing pitfall, ask the agent to patch that skill. It calls `view` to get the id if needed, then `patch` with `section: "Pitfalls"` and the matching structured field, bumping the version and updated date.
+4. **Skip one-off state.** Task status, temporary notes, and hyper-specific file snippets should not become skills because they create noisy future matches. Use memory entries for durable facts instead.
+
+## The `/memory-skills` manager
+
+`/memory-skills` opens an interactive TUI modal in Pi. When no interactive UI is available, it falls back to a read-only text list. The manager shows managed global and active-project skills plus loaded external skills in one unified list.
+
+Skill badges and row types:
+
+- `[G]` — global managed skill, writable.
+- `[P]` — project managed skill; only present for the active project, writable.
+- `[E]` — external skill already loaded by Pi from another location, read-only. External skills cannot be moved or deleted from the modal.
+
+Features include fuzzy search across name, description, and path; sorting by updated, created, or name; category filters for global, project, and external skills; multi-select with spacebar; batch moves between global and the current project; and batch delete with a single confirmation. Inline summaries report successes, unchanged entries, and blocked or conflicting skills.
+
+Keybindings:
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Move focus or selection |
+| `space` | Toggle selection of the focused skill |
+| `/` | Focus the search field |
+| `tab` | Switch between search/list focus or filter controls |
+| `s` | Cycle sort mode (`updated`, `created`, `name`) |
+| `f` | Open the category filter panel |
+| `enter` | Apply selected filters while the filter panel is open |
+| `g` | Move selected skills to global |
+| `p` | Move selected skills to the current project |
+| `d` | Delete selected skills after confirmation |
+| `a` | Select all currently filtered skills |
+| `n` | Clear selection |
+| `y` / `n` | Confirm or cancel a pending delete |
+| `esc` | Close the modal or cancel the current panel/confirmation |
+
+Move behavior is conflict-safe. If the destination scope already contains the same slug, that conflicting skill stays in place. Batch moves use partial-success semantics: non-conflicting skills move and blocked skills are reported in the summary. Moving to project is unavailable when no active project is detected. Moves also respect global duplicate and similarity guards, so a move that would create a conflicting global skill is blocked with an explanation.
+
+## Related pages
+
+- [Configuration](./configuration.mdx) for `skillsEnabled`, `projectSkillsLocation`, and model overrides.
+- [Memory](./memory.mdx) for durable facts and search.
+- [Learning](./learning.mdx) for background review, correction capture, and consolidation.
+- [Architecture](./architecture.mdx) for how skill storage and discovery fit into the extension.

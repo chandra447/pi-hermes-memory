@@ -1,0 +1,35 @@
+---
+title: How it works
+description: Step through what happens when a session starts, the agent saves or searches memory, Pi learns in the background, and the session ends.
+---
+
+Pi Hermes Memory keeps what it learns in two places. Markdown files hold memories you can read and edit by hand. A SQLite database indexes those memories and your past sessions so the agent can search them quickly. Markdown is the source of truth; SQLite is rebuilt from it.
+
+Pick a flow below and step through it with the buttons or the arrow keys.
+
+<SystemMap />
+
+## What the design guarantees
+
+- **Nothing unscanned is stored.** Every write, from the agent, from background review or from the final flush, passes the same content scanner. See [Memory](./memory.mdx).
+- **A crash never leaves half a file.** Writes go to a temporary file first and replace the target in one step, under a lock that other Pi processes respect.
+- **Success means it is on disk.** A tool reports success only after reading the file back.
+- **The prompt never changes mid-session.** Whatever goes into the system prompt is fixed at session start, so Pi's prompt cache stays valid.
+- **Memory work stays off the reply path.** Review, indexing and consolidation run in the background, and a busy database makes them wait, not the interface. See [Learning](./learning.mdx) and [Sessions](./sessions.mdx).
+- **Shutdown cannot hang Pi.** Every shutdown step has its own time limit, and other Pi sessions sharing the database keep working.
+
+## Components
+
+| Component | What it does | Where it lives |
+|---|---|---|
+| Memory tools | `memory_add`, `memory_replace`, `memory_remove` and `memory_search` | Registered with Pi at startup |
+| Markdown store | Global memory, user profile, failures, standing instructions and project memory | `~/.pi/agent/pi-hermes-memory/` and `projects-memory/` |
+| Search index | SQLite FTS5 tables for memories and session messages | `sessions.db` beside the Markdown files |
+| Content scanner | Blocks secrets and prompt-injection patterns before anything is stored | Every memory and skill write |
+| Session indexer | Reads Pi session files into the search index | After each message and at shutdown |
+| Background review | Asks a model which durable facts a conversation produced | Every few turns, off the main reply |
+| Skills | Reusable procedures in Pi-native `SKILL.md` files | Global, project or repository folders |
+
+## Why Effect
+
+Startup, background review and shutdown involve deadlines, retries, cancellation and cleanup that must also happen when something fails. The extension uses [Effect](https://effect.website/) for that coordination and plain TypeScript everywhere else. The [RFC](https://github.com/chandra447/pi-hermes-memory/blob/main/docs/rfcs/0001-effect.md) explains the decision and its limits.

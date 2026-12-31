@@ -23,6 +23,7 @@ import {
 } from '../../src/store/session-indexer.js';
 import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../../src/constants.js';
 import { parseSessionFile, type ParsedSession } from '../../src/store/session-parser.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 describe('session-indexer', () => {
   let tmpDir: string;
@@ -35,7 +36,7 @@ describe('session-indexer', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   function createTestSession(overrides: Partial<ParsedSession> = {}): ParsedSession {
@@ -413,7 +414,7 @@ describe('session-indexer', () => {
     it('excludeDirs skips whole first-level directories regardless of content', () => {
       const sessionsDir = path.join(tmpDir, 'sessions');
       // Even a session-shaped file inside an excluded dir must not be indexed.
-      writeJsonlSession(path.join(sessionsDir, 'nope-*', 's9.jsonl'), 's9');
+      writeJsonlSession(path.join(sessionsDir, 'nope-excluded', 's9.jsonl'), 's9');
       writeJsonlSession(path.join(sessionsDir, 'project-a', 's1.jsonl'), 's1');
 
       const result = indexChangedSessions(dbManager, sessionsDir, { excludeDirs: ['nope-*'] });

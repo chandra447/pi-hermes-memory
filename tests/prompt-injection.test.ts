@@ -18,6 +18,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
+import { rmTestDir } from "./helpers/cleanup.js";
 
 // Bind the entry point to a disposable agent root, never the user's memory.
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-prompt-injection-"));
@@ -76,11 +77,14 @@ async function configure(overrides: Record<string, unknown> = {}) {
   }));
 }
 
-function register() {
+function register(
+  exec?: (...args: never[]) => Promise<{ code: number; stdout: string; stderr: string }>,
+) {
   registerExtension({
     on(event: string, handler: any) { (handlers[event] ??= []).push(handler); },
     registerTool() {},
     registerCommand() {},
+    ...(exec ? { exec } : {}),
   } as any);
 }
 
@@ -112,7 +116,7 @@ after(async () => {
   if (previousRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousRoot;
   try {
-    await fs.rm(root, { recursive: true, force: true });
+    await rmTestDir(root);
   } catch {
     // Windows may keep the directory busy briefly; the temp dir is disposable.
   }
@@ -180,5 +184,62 @@ describe("before_agent_start prompt injection", () => {
 
     assert.equal(result, undefined);
     assert.deepEqual(event.systemPromptOptions, snapshot);
+  });
+
+  it("keeps the legacy system prompt frozen when a review reads a failure written by another store", async () => {
+    await fs.writeFile(path.join(globalDir, "MEMORY.md"), "frozen memory fact");
+    const reviewChildStarted = Promise.withResolvers<void>();
+    let execCalls = 0;
+    handlers = {};
+    await configure({
+      memoryMode: "legacy-inject",
+      lazyInitialization: false,
+      reviewEnabled: true,
+      nudgeInterval: 1,
+      correctionDetection: false,
+      flushOnCompact: false,
+      flushOnShutdown: false,
+      autoConsolidate: false,
+      failureInjectionEnabled: true,
+    });
+    register(async () => {
+      execCalls++;
+      reviewChildStarted.resolve();
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    await emit("session_start");
+    const beforePrompt = await emit("before_agent_start", { systemPrompt: "base prompt" });
+    assert.match(beforePrompt.systemPrompt, /frozen memory fact/);
+    assert.doesNotMatch(beforePrompt.systemPrompt, /lesson written after load/);
+
+    // Static imports would evaluate paths.ts before PI_CODING_AGENT_DIR points
+    // at this test's temporary agent root.
+    const { MemoryStore } = await import("../src/store/memory-store.js");
+    const { loadConfig } = await import("../src/config.js");
+    const writerConfig = { ...loadConfig(path.join(root, "hermes-memory-config.json")), memoryDir: globalDir };
+    const writer = new MemoryStore(writerConfig);
+    await writer.loadFromDisk();
+    await writer.addFailure("lesson written after load", { category: "failure" });
+
+    ctx.sessionManager = {
+      getBranch: () => Array.from({ length: 4 }, (_, i) => ({
+        type: "message",
+        message: { role: i % 2 ? "assistant" : "user", content: "review me" },
+      })),
+      getSessionFile: () => undefined,
+    };
+    await emit("message_end", { message: { role: "user", content: "hi" } });
+    await emit("message_end", { message: { role: "user", content: "hi" } });
+    await emit("message_end", { message: { role: "user", content: "hi" } });
+    await emit("turn_end", { message: { role: "assistant", content: [] } });
+    await reviewChildStarted.promise;
+    assert.ok(execCalls > 0, "review should reach the subprocess fallback");
+
+    const afterPrompt = await emit("before_agent_start", { systemPrompt: "base prompt" });
+
+    assert.equal(afterPrompt.systemPrompt, beforePrompt.systemPrompt);
+    await emit("session_shutdown");
+    await fs.rm(path.join(globalDir, "MEMORY.md"), { force: true });
+    await fs.rm(path.join(globalDir, "failures.md"), { force: true });
   });
 });

@@ -4,16 +4,55 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import Database from 'better-sqlite3';
-import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.js';
+import { openSqliteDatabase } from '#sqlite';
+import { AtomicLockCoordinator, cacheIncarnationProbe, INCARNATION_PROBE_CACHE_MS } from '../../src/store/atomic-lock-coordinator.js';
 import { rmTestDirSync } from "../helpers/cleanup.js";
 
 describe('AtomicLockCoordinator', () => {
+  const testRuntimeExecutable = process.versions.bun ? 'node' : process.execPath;
+  it('reuses a recent incarnation probe per PID and probes again after it expires', () => {
+    let time = 1_000;
+    const probed: number[] = [];
+    const probe = cacheIncarnationProbe((pid) => { probed.push(pid); return `start-${probed.length}`; }, () => time);
+    assert.equal(probe(41), 'start-1');
+    time += INCARNATION_PROBE_CACHE_MS - 1;
+    assert.equal(probe(41), 'start-1');
+    assert.equal(probe(42), 'start-2');
+    time += 1;
+    assert.equal(probe(41), 'start-3');
+    assert.deepEqual(probed, [41, 42, 41]);
+  });
+
+  it('checks fresh, expired and released leases without a synchronous process probe', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-peek-'));
+    const file = path.join(dir, 'locks.sqlite');
+    const coordinator = new AtomicLockCoordinator(file, {
+      incarnation: 'self',
+      probeIncarnation() { throw new Error('poll must not launch a subprocess'); },
+    });
+    try {
+      assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+      const lease = coordinator.tryAcquire('import', { staleMs: 10000 });
+      assert.ok(lease);
+      assert.equal(coordinator.hasFreshOwner('import', 10000), true);
+      const db = openSqliteDatabase(file);
+      try {
+        db.prepare('UPDATE locks SET acquired_at = 0 WHERE lock_key = ?').run('import');
+        assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+      } finally { db.close(); }
+      lease.release();
+      assert.equal(coordinator.hasFreshOwner('import', 10000), false);
+    } finally {
+      AtomicLockCoordinator.closeHandles();
+      rmTestDirSync(dir);
+    }
+  });
+
   it('cannot release a successor with a stale ownership token', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-lock-test-'));
     const dbPath = path.join(tmpDir, 'locks.sqlite');
     const moduleUrl = new URL('../../src/store/atomic-lock-coordinator.ts', import.meta.url).href;
-    const child = spawnSync(process.execPath, [
+    const child = spawnSync(testRuntimeExecutable, [
       '--import',
       'tsx',
       '--input-type=module',
@@ -123,7 +162,7 @@ describe('AtomicLockCoordinator', () => {
       assert.ok(lease);
 
       const staleMs = 50;
-      const lockDb = new Database(dbPath);
+      const lockDb = openSqliteDatabase(dbPath);
       try {
         lockDb.prepare('UPDATE locks SET acquired_at = ? WHERE lock_key = ?').run(Date.now() - staleMs - 10, 'shared');
       } finally {
@@ -182,7 +221,7 @@ describe('AtomicLockCoordinator', () => {
       const originalToken = original.token;
 
       const staleMs = 50;
-      const lockDb = new Database(dbPath);
+      const lockDb = openSqliteDatabase(dbPath);
       try {
         lockDb.prepare('UPDATE locks SET acquired_at = ? WHERE lock_key = ?').run(Date.now() - staleMs - 10, 'shared');
       } finally {
@@ -291,7 +330,7 @@ describe('AtomicLockCoordinator', () => {
       // Age the lease well past the contender's stale window. Without a beat
       // this is exactly the state 'reclaims an alive unknown-incarnation owner
       // after staleMs elapses' proves is stealable.
-      const lockDb = new Database(dbPath);
+      const lockDb = openSqliteDatabase(dbPath);
       try {
         lockDb.prepare('UPDATE locks SET acquired_at = ? WHERE lock_key = ?').run(Date.now() - 10_000, 'shared');
       } finally {
@@ -323,7 +362,7 @@ describe('AtomicLockCoordinator', () => {
       const original = owner.tryAcquire('shared', { staleMs: 60_000 });
       assert.ok(original);
 
-      const lockDb = new Database(dbPath);
+      const lockDb = openSqliteDatabase(dbPath);
       try {
         lockDb.prepare('UPDATE locks SET acquired_at = ? WHERE lock_key = ?').run(Date.now() - 10_000, 'shared');
       } finally {
@@ -352,7 +391,7 @@ describe('AtomicLockCoordinator', () => {
       const dbPath = path.join(tmpDir, 'locks.sqlite');
       new AtomicLockCoordinator(dbPath).tryAcquire('schema-init', { staleMs: 0 })!.release();
 
-      const lockDb = new Database(dbPath);
+      const lockDb = openSqliteDatabase(dbPath);
       try {
         const insert = lockDb.prepare(
           'INSERT INTO locks (lock_key, token, pid, incarnation, acquired_at) VALUES (?, ?, ?, NULL, ?)',
@@ -367,7 +406,7 @@ describe('AtomicLockCoordinator', () => {
       // The sweep piggybacks on the next acquisition, for any key.
       new AtomicLockCoordinator(dbPath).tryAcquire('unrelated', { staleMs: 0 })!.release();
 
-      const verifyDb = new Database(dbPath);
+      const verifyDb = openSqliteDatabase(dbPath);
       try {
         const keys = (verifyDb.prepare('SELECT lock_key FROM locks ORDER BY lock_key').all() as Array<{ lock_key: string }>)
           .map((row) => row.lock_key);

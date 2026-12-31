@@ -12,6 +12,21 @@ export type ThinkingLevel = ModelThinkingLevel;
 
 export type ReviewTransport = "direct" | "subprocess";
 
+/**
+ * Where project-scoped skills are written.
+ * - "home": ~/.pi/agent/projects-memory/<project>/skills (personal, default)
+ * - "repo": <worktreeTop>/.agents/skills (committable, team-shared). Pi
+ *   discovers `.agents/skills` itself from the cwd and its ancestors up to the
+ *   git root, and asks for project trust from any subfolder, so this extension
+ *   never contributes that directory to Pi. Writes there are refused unless
+ *   `ctx.isProjectTrusted()` reports trust; outside a Git worktree repo mode
+ *   stays on the home store.
+ * While "repo" is active the home store stays readable as a fallback. The
+ * reverse is not true: switching back to "home" makes repo skills invisible to
+ * this store (Pi still loads them itself in a trusted checkout).
+ */
+export type ProjectSkillsLocation = "home" | "repo";
+
 export interface SessionSearchConfig {
   /** Session search implementation variant. Default: legacy */
   variant: SessionSearchVariant;
@@ -50,6 +65,8 @@ export interface MemoryConfig {
   flushRecentMessages?: number;
   /** Ceiling for the compact-path flush (direct + subprocess). Default: 60000 */
   flushCompactTimeoutMs?: number;
+  /** Ceiling for one background-review completion (direct + subprocess). Integer 1000..600000. Default: 120000 */
+  reviewCompletionTimeoutMs?: number;
 
   /** Override extension storage directory. Default: ~/.pi/agent/pi-hermes-memory */
   memoryDir?: string;
@@ -134,6 +151,16 @@ export interface MemoryConfig {
    */
   skillsEnabled: boolean;
   /**
+   * Where project-scoped skills are written: "home" (personal, default) or
+   * "repo" (<worktreeTop>/.agents/skills, committable and team-shared). Pi
+   * loads that directory natively after the project is trusted, so repo mode
+   * only writes when Pi reports the project as trusted; outside a Git worktree
+   * it stays on the home store. While "repo" is active the home store stays
+   * readable; switching back to "home" hides repo-stored skills from this
+   * store (Pi still loads them itself where it is trusted). Default: "home".
+   */
+  projectSkillsLocation?: ProjectSkillsLocation;
+  /**
    * Session retention window in days. A positive value opts in to pruning
    * sessions (and their messages) older than the window on startup; `0`/omitted
    * disables pruning so no existing searchable history is silently deleted.
@@ -148,6 +175,8 @@ export interface MemoryConfig {
    * also skip whole directories regardless of content.
    */
   sessionIndexExclude?: string[];
+  /** Exact Pi custom message types treated as user input by memory and session search. */
+  userMessageCustomTypes?: string[];
 }
 
 export type MemoryCategory =
@@ -158,9 +187,12 @@ export type MemoryCategory =
   | "convention"
   | "tool-quirk";
 
+export type MemoryMutationErrorCode = "write_conflict" | "cap_exceeded" | "cancelled";
+
 export interface MemoryResult {
   success: boolean;
   error?: string;
+  error_code?: MemoryMutationErrorCode;
   message?: string;
   warning?: string;
   warnings?: string[];

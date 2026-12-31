@@ -4,24 +4,24 @@
  *
  * Default transport: in-process direct completion (same mechanism as
  * background review — see review-memory-ops.ts), used only when a caller
- * supplies model/modelRegistry access (the manual `/memory-consolidate`
- * command has it; the automatic over-capacity consolidator registered on
- * MemoryStore does not, since MemoryStore itself has no extension-runtime
- * access, so that path stays subprocess-only). Falls back to a `pi -p`
- * subprocess when direct mode is unavailable, declines, or fails.
+ * supplies model/modelRegistry access: the manual `/memory-consolidate`
+ * command always does, the automatic over-capacity consolidator only on hosts
+ * that cannot run a child process. Falls back to a `pi -p` subprocess when
+ * direct mode is unavailable, declines, or fails. A host without child support
+ * has no fallback, so there the direct completion runs under the consolidation
+ * lock that otherwise serializes children.
  *
  * The subprocess child process modifies files on disk, so the parent MUST
  * reload from disk after a subprocess-based consolidation completes.
  */
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { createHash } from "node:crypto";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
-import { getMemoryUsageSignals, type MemoryUsageSignal } from "../store/sqlite-memory-store.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
+import { getMemoryUsageSignals, type MemoryUsageSignal } from "../store/sqlite-memory-store.ts";
 import {
   CONSOLIDATION_PROMPT,
   CONSOLIDATION_CHUNK_CHARS_MIN,
@@ -30,12 +30,13 @@ import {
   DEFAULT_CONSOLIDATION_TIMEOUT_MS,
   DIRECT_CONSOLIDATION_SYSTEM_PROMPT,
   ENTRY_DELIMITER,
-} from "../constants.js";
-import type { ConsolidationResult, MemoryConfig } from "../types.js";
-import { AGENT_ROOT } from "../paths.js";
-import { cleanChildStderr, execChildPrompt } from "./pi-child-process.js";
-import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext } from "./review-memory-ops.js";
-import { AtomicLockCoordinator } from "../store/atomic-lock-coordinator.js";
+} from "../constants.ts";
+import type { ConsolidationResult, MemoryConfig } from "../types.ts";
+import { canRunMemoryChild, cleanChildStderr, execChildPrompt } from "./pi-child-process.ts";
+import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewContext, type DirectReviewResult } from "./review-memory-ops.ts";
+import { runAbortable } from "../effect/boundary.ts";
+import { acquireConsolidationLease } from "../store/consolidation-lock.ts";
+import { readAutomaticConsolidationProgress } from "../store/consolidation-state.ts";
 
 type MemoryTarget = "memory" | "user" | "failure";
 type ToolMemoryTarget = MemoryTarget | "project";
@@ -45,101 +46,8 @@ type ConsolidationLlmConfig = Pick<
   | "consolidationChunking" | "consolidationChunkChars" | "consolidationUsageSignals"
 >;
 
-// staleMs is deliberately decoupled from the consolidation timeout. The holder
-// beats every CONSOLIDATION_LOCK_HEARTBEAT_MS while its child runs, so a
-// legitimately slow consolidation (up to 2x timeoutMs once retryWithoutOverrides
-// fires) never loses its lease, while a holder that stops making progress is
-// reclaimable after seconds instead of after its worst-case runtime (#144).
-const CONSOLIDATION_LOCK_STALE_MS = 45_000;
-const CONSOLIDATION_LOCK_HEARTBEAT_MS = 10_000;
-// Contention is usually transient. Poll for the lock the way
-// acquireMarkdownMutationLock does instead of hard-failing the memory write
-// that triggered auto-consolidation on the very first collision.
-const CONSOLIDATION_LOCK_WAIT_MS = 5_000;
-const CONSOLIDATION_LOCK_POLL_MS = 50;
-const CONSOLIDATION_LOCK_ENV = "PI_HERMES_CONSOLIDATION_LOCK_DIR";
-const CONSOLIDATION_LOCK_WAIT_ENV = "PI_HERMES_CONSOLIDATION_LOCK_WAIT_MS";
-
-interface ConsolidationLock {
-  release: () => Promise<void>;
-}
-
-interface ConsolidationLockAttempt {
-  lock: ConsolidationLock | null;
-  /** True when the lock was held by someone else on the first attempt. */
-  contended: boolean;
-  waitedMs: number;
-}
-
-function consolidationLockRoot(): string {
-  return process.env[CONSOLIDATION_LOCK_ENV]?.trim()
-    || path.join(AGENT_ROOT, "pi-hermes-memory", ".consolidation-locks");
-}
-
-function sanitizeLockPart(value: string): string {
-  return value.replace(/[^a-z0-9._-]+/gi, "_").slice(0, 80) || "unknown";
-}
-
-function consolidationLockKey(target: MemoryTarget, toolTarget: ToolMemoryTarget, storageIdentity: string): string {
-  const storageHash = createHash("sha256").update(storageIdentity).digest("hex");
-  return `${sanitizeLockPart(toolTarget)}:${sanitizeLockPart(target)}:${storageHash}`;
-}
-
-function consolidationLockWaitMs(): number {
-  const configured = Number(process.env[CONSOLIDATION_LOCK_WAIT_ENV]);
-  return Number.isFinite(configured) && configured >= 0 ? configured : CONSOLIDATION_LOCK_WAIT_MS;
-}
-
-async function acquireConsolidationLock(
-  store: MemoryStore,
-  target: MemoryTarget,
-  toolTarget: ToolMemoryTarget,
-): Promise<ConsolidationLockAttempt> {
-  const storageIdentity = await store.getStorageIdentity(target);
-  const root = consolidationLockRoot();
-  await fs.mkdir(root, { recursive: true });
-  const coordinator = AtomicLockCoordinator.shared(path.join(root, "locks.sqlite"));
-  const key = consolidationLockKey(target, toolTarget, storageIdentity);
-  const lockOptions = { staleMs: CONSOLIDATION_LOCK_STALE_MS };
-
-  const startedAt = Date.now();
-  let lease = coordinator.tryAcquire(key, lockOptions);
-  const contended = !lease;
-  if (contended) {
-    const deadline = startedAt + consolidationLockWaitMs();
-    while (!lease && Date.now() < deadline) {
-      // Same shape as acquireMarkdownMutationLock; Promise.withResolvers would
-      // need an ES2024 lib this project does not target.
-      await new Promise((resolve) => setTimeout(resolve, CONSOLIDATION_LOCK_POLL_MS));
-      lease = coordinator.tryAcquire(key, lockOptions);
-    }
-  }
-
-  const waitedMs = Date.now() - startedAt;
-  if (!lease) return { lock: null, contended, waitedMs };
-
-  const held = lease;
-  const heartbeat = setInterval(() => {
-    try {
-      held.renew();
-    } catch {
-      // A missed beat only moves the lease closer to staleMs; the next beat
-      // recovers, and a permanently broken lock DB should not crash the run.
-    }
-  }, CONSOLIDATION_LOCK_HEARTBEAT_MS);
-  heartbeat.unref?.();
-
-  return {
-    lock: {
-      release: async () => {
-        clearInterval(heartbeat);
-        held.release();
-      },
-    },
-    contended,
-    waitedMs,
-  };
-}
+// Contention is usually transient. The shared lease module owns the polling
+// window and heartbeat; cap-enforced/manual callers keep the short wait.
 
 function entriesForTarget(store: MemoryStore, target: MemoryTarget): string[] {
   if (target === "user") return store.getUserEntries();
@@ -147,7 +55,7 @@ function entriesForTarget(store: MemoryStore, target: MemoryTarget): string[] {
   return store.getMemoryEntries();
 }
 
-function labelForTarget(target: MemoryTarget, toolTarget: ToolMemoryTarget): string {
+export function labelForTarget(target: MemoryTarget, toolTarget: ToolMemoryTarget): string {
   if (toolTarget === "project") return "Project Memory";
   if (target === "user") return "User Profile";
   if (target === "failure") return "Failure Memory";
@@ -225,9 +133,9 @@ function usageSignalExcerpt(entry: string): string {
  * one presented entry has actually been recalled, so stores without tracking
  * history keep byte-identical prompts.
  */
-function usageSignalsSectionText(
-  usageSignals: Map<string, MemoryUsageSignal> | null,
-  entries: string[],
+export function usageSignalsSectionText(
+  usageSignals: Map<string, MemoryUsageSignal> | null | undefined,
+  entries: readonly string[],
 ): string | null {
   if (!usageSignals || usageSignals.size === 0 || entries.length === 0) return null;
 
@@ -235,11 +143,10 @@ function usageSignalsSectionText(
   const neverRecalledLines: string[] = [];
   for (const entry of entries) {
     const signal = usageSignals.get(entry.trim());
-    const excerpt = usageSignalExcerpt(entry);
     if (signal) {
       tracked.push({ entry, signal });
-    } else {
-      neverRecalledLines.push(`- never recalled: "${excerpt}"`);
+    } else if (neverRecalledLines.length < USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES) {
+      neverRecalledLines.push(`- never recalled: "${usageSignalExcerpt(entry)}"`);
     }
   }
   if (tracked.length === 0) return null;
@@ -260,9 +167,10 @@ function usageSignalsSectionText(
   if (tracked.length > USAGE_SIGNAL_TRACKED_MAX_LINES) {
     lines.push(`- (+${tracked.length - USAGE_SIGNAL_TRACKED_MAX_LINES} more recalled entries omitted — showing the top ${USAGE_SIGNAL_TRACKED_MAX_LINES} by recall count)`);
   }
-  lines.push(...neverRecalledLines.slice(0, USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES));
-  if (neverRecalledLines.length > USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES) {
-    lines.push(`- (+${neverRecalledLines.length - USAGE_SIGNAL_NEVER_RECALLED_MAX_LINES} more listed entries have no recorded recalls)`);
+  lines.push(...neverRecalledLines);
+  const omitted = entries.length - tracked.length - neverRecalledLines.length;
+  if (omitted > 0) {
+    lines.push(`- (+${omitted} more listed entries have no recorded recalls)`);
   }
   lines.push(
     "Treat these as tie-breakers, not removal orders: well-recalled entries are load-bearing (prefer keeping or merging them); never-recalled entries are weaker keep candidates.",
@@ -274,7 +182,7 @@ function usageSignalsSectionText(
  * Scoped recall stats for the store being consolidated, or null when tracking
  * is off, no database is available, or the lookup fails (fail-open).
  */
-function loadUsageSignals(
+export function loadUsageSignals(
   dbManager: DatabaseManager | null,
   llmConfig: ConsolidationLlmConfig,
   target: MemoryTarget,
@@ -292,7 +200,7 @@ function loadUsageSignals(
   }
 }
 
-function chunkCharsFor(config: ConsolidationLlmConfig): number {
+export function chunkCharsFor(config: ConsolidationLlmConfig): number {
   const value = config.consolidationChunkChars;
   return typeof value === "number" && Number.isFinite(value) && value >= CONSOLIDATION_CHUNK_CHARS_MIN
     ? value
@@ -318,6 +226,19 @@ export function takeChunk(entries: string[], chunkChars: number): string[] {
   return batch;
 }
 
+interface ConsolidationDependencies {
+  runDirectMemoryCompletion?: typeof runDirectMemoryCompletion;
+  canRunChild?: () => boolean;
+}
+
+function emptyCompletionResult(ctx: DirectReviewContext): ConsolidationResult {
+  const modelRef = ctx.model?.provider ? `${ctx.model.provider}/${ctx.model.id}` : "model";
+  return {
+    consolidated: false,
+    error: `${modelRef} returned an empty completion; no consolidation attempted`,
+  };
+}
+
 export async function triggerConsolidation(
   pi: ExtensionAPI,
   store: MemoryStore,
@@ -329,39 +250,65 @@ export async function triggerConsolidation(
   directCtx: DirectReviewContext | null = null,
   dbManager: DatabaseManager | null = null,
   projectName?: string | null,
-  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  deps: ConsolidationDependencies = {},
 ): Promise<ConsolidationResult> {
   const entries = entriesForTarget(store, target);
   const currentContent = entries.join(ENTRY_DELIMITER);
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
   const usageSignals = loadUsageSignals(dbManager, llmConfig, target, toolTarget, projectName);
+  const childAvailable = (deps.canRunChild ?? canRunMemoryChild)();
 
-  if (directCtx && usesDirectTransport(llmConfig)) {
+  const completeDirect = (ctx: DirectReviewContext, listed: string[]): Promise<DirectReviewResult> => {
+    const signalsSection = usageSignalsSectionText(usageSignals, listed);
+    return runDirect(
+      ctx,
+      store,
+      toolTarget === "project" ? store : null,
+      {
+        systemPrompt: DIRECT_CONSOLIDATION_SYSTEM_PROMPT,
+        userPrompt: [
+          `--- Current ${labelForTarget(target, toolTarget)} Entries (target: '${toolTarget}') ---`,
+          listed.join(ENTRY_DELIMITER) || "(empty)",
+          ...(signalsSection ? ["", signalsSection] : []),
+          "",
+          `Only emit operations with "target": "${toolTarget}".`,
+        ].join("\n"),
+        config: llmConfig,
+        timeoutMs,
+        signal,
+        requireAtomicShrink: true,
+        expectedTarget: toolTarget,
+      },
+      dbManager,
+      projectName,
+    );
+  };
+
+  if (!childAvailable && !usesDirectTransport(llmConfig)) {
+    return {
+      consolidated: false,
+      error: 'This host cannot run a consolidation subprocess. Set reviewTransport to "direct".',
+    };
+  }
+
+  // Explicit consolidation must observe an active automatic sweep rather than
+  // duplicate its model work. Check before the direct path too, which does not
+  // acquire the consolidation lease (empty_response must still acquire none).
+  if (childAvailable && directCtx && usesDirectTransport(llmConfig) && dbManager) {
+    const active = await readAutomaticConsolidationProgress(dbManager, store, toolTarget);
+    if (active) {
+      const counts = `${active.done}${active.total !== undefined ? `/${active.total}` : ""}`;
+      return {
+        consolidated: false,
+        deferred: true,
+        error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly. Progress: ${active.phase} (${counts}).`,
+      };
+    }
+  }
+
+  if (childAvailable && directCtx && usesDirectTransport(llmConfig)) {
     try {
-      const directEntriesHeader = `--- Current ${labelForTarget(target, toolTarget)} Entries (target: '${toolTarget}') ---`;
-      const directSignalsSection = usageSignalsSectionText(usageSignals, entries);
-      const directResult = await runDirect(
-        directCtx,
-        store,
-        toolTarget === "project" ? store : null,
-        {
-          systemPrompt: DIRECT_CONSOLIDATION_SYSTEM_PROMPT,
-          userPrompt: [
-            directEntriesHeader,
-            currentContent || "(empty)",
-            ...(directSignalsSection ? ["", directSignalsSection] : []),
-            "",
-            `Only emit operations with "target": "${toolTarget}".`,
-          ].join("\n"),
-          config: llmConfig,
-          timeoutMs,
-          signal,
-          requireAtomicShrink: true,
-          expectedTarget: toolTarget,
-        },
-        dbManager,
-        projectName,
-      );
+      const directResult = await completeDirect(directCtx, entries);
       // Consolidation only did its job if it actually freed space — unlike
       // review/flush/correction, an empty or fully-skipped result here is a
       // failure worth falling back to subprocess for, not a normal outcome.
@@ -375,13 +322,7 @@ export async function triggerConsolidation(
       // must actually shrink — but this case reports instead of acquiring
       // the consolidation lock and spawning the child.
       if (directResult.ok && directResult.fallbackReason === "empty_response") {
-        const modelRef = directCtx.model?.provider
-          ? `${directCtx.model.provider}/${directCtx.model.id}`
-          : "model";
-        return {
-          consolidated: false,
-          error: `${modelRef} returned an empty completion; no consolidation attempted`,
-        };
+        return emptyCompletionResult(directCtx);
       }
     } catch {
       // Fall through to subprocess below.
@@ -395,230 +336,274 @@ export async function triggerConsolidation(
       hasUsage ? (store as any).capacityUsage(target) : list.join(ENTRY_DELIMITER).length;
     const goal = typeof store.capacityGoal === "function" ? store.capacityGoal(target) : chunkChars;
 
-    let lock: ConsolidationLock | null = null;
+    const program = Effect.acquireUseRelease(
+      acquireConsolidationLease(store, target, toolTarget),
+      (attempt) => Effect.gen(function* () {
+        const lease = attempt.lease;
+        if (!lease) {
+          // Not a failure: the work is already running in another session. Say so
+          // plainly so the memory-write path can ask for a retry instead of
+          // reporting a broken consolidation mid-task (#144).
+          const progress = yield* Effect.tryPromise({
+            try: () => readAutomaticConsolidationProgress(dbManager, store, toolTarget),
+            catch: error => error,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          const progressNote = progress
+            ? ` Progress: ${progress.phase} (${progress.done}${progress.total !== undefined ? `/${progress.total}` : ""}).`
+            : "";
+          return {
+            consolidated: false,
+            deferred: true,
+            error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly.${progressNote}`,
+          };
+        }
+
+        let promptEntries = entries;
+        if (attempt.contended) {
+          // We queued behind another session's consolidation and it has now
+          // finished. If it already freed space, running a second LLM pass here
+          // costs a child turn and over-compresses memory for nothing — hand the
+          // caller a reload-and-retry instead.
+          const reloaded = yield* Effect.tryPromise({
+            try: () => store.loadFromDisk(),
+            catch: error => error,
+          }).pipe(
+            Effect.as(true),
+            Effect.catch(() => Effect.succeed(false)),
+          );
+          if (reloaded) {
+            const refreshed = entriesForTarget(store, target);
+            if (refreshed.join(ENTRY_DELIMITER).length < currentContent.length) {
+              return { consolidated: true };
+            }
+            promptEntries = refreshed;
+          }
+          // Reload failure keeps the entries we already read.
+        }
+
+        if (!childAvailable) {
+          if (!directCtx) {
+            return {
+              consolidated: false,
+              error: "This host cannot run a consolidation subprocess, and no session model is available yet.",
+            };
+          }
+          if (promptEntries.length === 0) {
+            return { consolidated: false, error: "there are no entries to consolidate" };
+          }
+          const direct = yield* Effect.tryPromise({
+            try: () => completeDirect(directCtx, promptEntries),
+            catch: error => error,
+          });
+          if (direct.ok && direct.appliedCount > 0) return { consolidated: true };
+          if (direct.fallbackReason === "empty_response") return emptyCompletionResult(directCtx);
+          const reason = direct.error ?? direct.fallbackReason ?? "the model proposed no usable changes";
+          return { consolidated: false, error: `In-process consolidation freed no space: ${reason.slice(0, 200)}` };
+        }
+
+        if (!chunkingEnabled) {
+          // Legacy single-shot path — the flag default. Byte-identical to
+          // pre-chunking releases for stores of any size (usage signals are the
+          // one additive prompt section, and only once tracking data exists).
+          // When an oversized store times out, the error below names the remedy
+          // keys so the failure teaches the fix.
+          const result = yield* Effect.tryPromise({
+            try: () => execChildPrompt(pi, buildConsolidationPrompt(target, toolTarget, promptEntries, false, usageSignals), llmConfig, {
+              signal,
+              timeoutMs,
+              retryWithoutOverrides: true,
+            }),
+            catch: error => error,
+          });
+
+          if (result.code === 0) {
+            return { consolidated: true };
+          }
+          let error = describeConsolidationFailure(result, timeoutMs);
+          const terminated = result.killed || result.code === 124 || result.code === 143;
+          if (terminated && promptEntries.join(ENTRY_DELIMITER).length > chunkChars) {
+            error += ` This store exceeds consolidationChunkChars (${chunkChars}) — enabling consolidationChunking splits consolidation into bounded rounds.`;
+          }
+          return { consolidated: false, error };
+        }
+
+        if (promptEntries.length === 0 || usageOf(promptEntries) <= goal) {
+          // Within the target's capacity goal (encoded units, same as the cap):
+          // nothing needs to shrink toward the goal — a clean no-op, not a
+          // failure. Covers healthy stores of any size, the failure tier, and
+          // manual triggers on stores that do not need consolidation.
+          return { consolidated: true, rounds: 0 };
+        }
+
+        const deadline = (yield* Clock.currentTimeMillis) + timeoutMs;
+
+        // Chunked path — the store exceeds one child run's prompt budget, and a
+        // single whole-store LLM merge is what produced the observed "subprocess
+        // terminated (likely timeout)" failures at cap scale. Rounds share the
+        // overall budget (deadline): each consolidates a slice, then reloads from
+        // disk (the child modified files) and re-evaluates. A store that fits one
+        // prompt runs a single UNSCOPED decisive round — the legacy single-shot
+        // call, same prompt, same timeout, one invocation. Resume needs no
+        // cursor: partial progress is already on disk.
+        let completedRounds = 0;
+        let progressRounds = 0;
+        const notes: string[] = [];
+        let offset = 0;
+
+        while (completedRounds < MAX_CONSOLIDATION_ROUNDS) {
+          if (promptEntries.length === 0) break; // everything merged away
+          const promptTotal = promptEntries.join(ENTRY_DELIMITER).length;
+          if (promptTotal <= chunkChars && usageOf(promptEntries) <= goal) break; // capacity goal met
+          if (signal?.aborted) {
+            notes.push("aborted between consolidation rounds");
+            break;
+          }
+          const remaining = deadline - (yield* Clock.currentTimeMillis);
+          if (remaining < MIN_ROUND_MS) {
+            notes.push(`consolidation time budget (${timeoutMs}ms) exhausted; retrigger consolidation to continue from current state`);
+            break;
+          }
+
+          // Removals in earlier rounds shift indices left; the walk offset may
+          // point past the (now shorter) store — wrap it instead of slicing an
+          // empty batch.
+          if (offset >= promptEntries.length) offset = 0;
+
+          const fitsOneChunk = promptTotal <= chunkChars;
+          const usageBefore = usageOf(promptEntries);
+          const batch = fitsOneChunk
+            ? promptEntries // decisive round: whole remaining store, full context
+            : takeChunk(promptEntries.slice(offset), chunkChars);
+          const batchSet = new Set(batch);
+          const beforeRound = promptEntries;
+          const result = (yield* Effect.tryPromise({
+            try: () => execChildPrompt(pi, buildConsolidationPrompt(target, toolTarget, batch, !fitsOneChunk, usageSignals), llmConfig, {
+              signal,
+              timeoutMs: Math.min(timeoutMs, remaining),
+              retryWithoutOverrides: true,
+            }),
+            catch: error => error,
+          })) as { code: number; stdout?: string; stderr?: string; killed?: boolean };
+
+          // Reload FIRST — even a failed round may have shrunk the store before
+          // dying, and the recount below decides how the failure is reported.
+          const reloaded = yield* Effect.tryPromise({
+            try: () => store.loadFromDisk(),
+            catch: error => error,
+          }).pipe(
+            Effect.as(true),
+            Effect.catch(() => Effect.succeed(false)),
+          );
+          if (!reloaded) {
+            notes.push("could not reload memory after a consolidation round");
+            break;
+          }
+          promptEntries = entriesForTarget(store, target);
+
+          const currentRound = completedRounds + 1;
+
+          // Out-of-scope changes: entries that vanished this round without being
+          // part of the presented slice. The child can see the whole store through
+          // its tools, and a concurrent session may delete entries in this window
+          // too — the parent cannot tell a rogue deletion from a legitimate
+          // cross-slice dedup or a concurrent one, so out-of-scope disappearances
+          // are REPORTED, never resurrected (resurrection would fight legitimate
+          // dedup and ping-pong across triggers; the store's recovery snapshots
+          // remain the repair path for real damage).
+          const outOfScope = beforeRound.filter(
+            (entry) => !batchSet.has(entry) && !promptEntries.includes(entry),
+          );
+          if (outOfScope.length > 0) {
+            notes.push(`round ${currentRound} coincided with ${outOfScope.length} out-of-scope entr${outOfScope.length === 1 ? "y" : "ies"} disappearing (by the child or a concurrent writer) — inspect memory if that was not intended`);
+          }
+
+          const usageAfter = usageOf(promptEntries);
+          const shrank = usageAfter < usageBefore;
+
+          if (result.code !== 0) {
+            if (shrank) {
+              // The round shrank the store and THEN died (killed mid-merge). The
+              // shrink is real and on disk — report it as partial progress instead
+              // of a total failure, and let the next trigger resume.
+              progressRounds++;
+              notes.push(describeConsolidationFailure(result, Math.min(timeoutMs, remaining))
+                + ` The failing round still shrank the store by ${usageBefore - usageAfter} chars; retrigger consolidation to continue.`);
+            } else {
+              notes.push(describeConsolidationFailure(result, Math.min(timeoutMs, remaining))
+                + (completedRounds > 0
+                  ? ` ${completedRounds} earlier round${completedRounds === 1 ? "" : "s"} shrank the store; retrigger consolidation to continue.`
+                  : ""));
+            }
+            break;
+          }
+
+          completedRounds++;
+
+          if (!shrank) {
+            // This round shrank nothing. Walk to the next slice rather than
+            // repeating it; when nothing in the walk yields, the round-cap exit
+            // below reports the store as still over its goal.
+            if (fitsOneChunk) {
+              notes.push(`consolidation could not shrink the remaining ${promptTotal} chars (capacity goal ${goal}); entries may be distinct facts worth keeping — consider manual pruning`);
+              break;
+            }
+            offset = (offset + batch.length) % Math.max(promptEntries.length, 1);
+            continue;
+          }
+
+          progressRounds++;
+          // Progress: keep walking forward past the slice this round consumed
+          // (removals shift indices left, so this is approximate) — resetting to
+          // the top would let a store whose head always yields a little progress
+          // starve the tail forever.
+          offset = (offset + batch.length) % Math.max(promptEntries.length, 1);
+          if (usageAfter <= goal) break; // capacity goal met
+          if (fitsOneChunk) break; // decisive round done; the next trigger starts a fresh pass
+        }
+
+        if (progressRounds > 0) {
+          const roundNotes = [...notes];
+          const usageEnd = usageOf(promptEntries);
+          if (usageEnd > goal) {
+            roundNotes.push(`store still ${usageEnd - goal} chars over its ${goal}-char capacity goal; entries may be distinct facts worth keeping — consider manual pruning or raising the limit`);
+          }
+          return {
+            consolidated: true,
+            partial: roundNotes.length > 0,
+            rounds: completedRounds,
+            ...(roundNotes.length ? { error: roundNotes.join("; ") } : {}),
+          };
+        }
+        notes.push(`consolidation could not shrink the store toward its ${goal}-char capacity goal (${usageOf(promptEntries)} chars); entries may be distinct facts worth keeping — consider manual pruning or raising the limit`);
+        return {
+          consolidated: false,
+          error: notes.join("; "),
+        };
+      }),
+      (attempt) => attempt.lease ? attempt.lease.release() : Effect.void,
+    );
 
     try {
-      const attempt = await acquireConsolidationLock(store, target, toolTarget);
-      lock = attempt.lock;
-      if (!lock) {
-        // Not a failure: the work is already running in another session. Say so
-        // plainly so the memory-write path can ask for a retry instead of
-        // reporting a broken consolidation mid-task (#144).
+      return await runAbortable(program);
+    } catch (err) {
+      const message = String(err);
+      if (message.includes("extension ctx is stale")) {
+        // Session replaced/reloaded while consolidation was running. The new
+        // session re-initializes the store and will consolidate on its own next
+        // write, so this is a skip, not a failure — report it as deferred so the
+        // caller asks for a retry instead of surfacing a stale-ctx error.
         return {
           consolidated: false,
           deferred: true,
-          error: `Consolidation already in progress for target '${toolTarget}' in another session — nothing was consolidated here; retry shortly.`,
+          error: "session replaced or reloaded during consolidation — will consolidate on next write",
         };
       }
-
-      let promptEntries = entries;
-      if (attempt.contended) {
-        // We queued behind another session's consolidation and it has now
-        // finished. If it already freed space, running a second LLM pass here
-        // costs a child turn and over-compresses memory for nothing — hand the
-        // caller a reload-and-retry instead.
-        try {
-          await store.loadFromDisk();
-          const refreshed = entriesForTarget(store, target);
-          if (refreshed.join(ENTRY_DELIMITER).length < currentContent.length) {
-            return { consolidated: true };
-          }
-          promptEntries = refreshed;
-        } catch {
-          // Reload failed — consolidate the entries we already read instead.
-        }
-      }
-
-      if (!chunkingEnabled) {
-        // Legacy single-shot path — the flag default. Byte-identical to
-        // pre-chunking releases for stores of any size (usage signals are the
-        // one additive prompt section, and only once tracking data exists).
-        // When an oversized store times out, the error below names the remedy
-        // keys so the failure teaches the fix.
-        const result = await execChildPrompt(pi, buildConsolidationPrompt(target, toolTarget, promptEntries, false, usageSignals), llmConfig, {
-          signal,
-          timeoutMs,
-          retryWithoutOverrides: true,
-        }) as { code: number; stdout?: string; stderr?: string; killed?: boolean };
-
-        if (result.code === 0) {
-          return { consolidated: true };
-        }
-        let error = describeConsolidationFailure(result, timeoutMs);
-        const terminated = result.killed || result.code === 124 || result.code === 143;
-        if (terminated && promptEntries.join(ENTRY_DELIMITER).length > chunkChars) {
-          error += ` This store exceeds consolidationChunkChars (${chunkChars}) — enabling consolidationChunking splits consolidation into bounded rounds.`;
-        }
-        return { consolidated: false, error };
-      }
-
-      if (promptEntries.length === 0 || usageOf(promptEntries) <= goal) {
-        // Within the target's capacity goal (encoded units, same as the cap):
-        // nothing needs to shrink toward the goal — a clean no-op, not a
-        // failure. Covers healthy stores of any size, the failure tier, and
-        // manual triggers on stores that do not need consolidation.
-        return { consolidated: true, rounds: 0 };
-      }
-
-      const deadline = Date.now() + timeoutMs;
-
-      // Chunked path — the store exceeds one child run's prompt budget, and a
-      // single whole-store LLM merge is what produced the observed "subprocess
-      // terminated (likely timeout)" failures at cap scale. Rounds share the
-      // overall budget (deadline): each consolidates a slice, then reloads from
-      // disk (the child modified files) and re-evaluates. A store that fits one
-      // prompt runs a single UNSCOPED decisive round — the legacy single-shot
-      // call, same prompt, same timeout, one invocation. Resume needs no
-      // cursor: partial progress is already on disk.
-      let completedRounds = 0;
-      let progressRounds = 0;
-      const notes: string[] = [];
-      let offset = 0;
-
-      while (completedRounds < MAX_CONSOLIDATION_ROUNDS) {
-        if (promptEntries.length === 0) break; // everything merged away
-        const promptTotal = promptEntries.join(ENTRY_DELIMITER).length;
-        if (promptTotal <= chunkChars && usageOf(promptEntries) <= goal) break; // capacity goal met
-        if (signal?.aborted) {
-          notes.push("aborted between consolidation rounds");
-          break;
-        }
-        const remaining = deadline - Date.now();
-        if (remaining < MIN_ROUND_MS) {
-          notes.push(`consolidation time budget (${timeoutMs}ms) exhausted; retrigger consolidation to continue from current state`);
-          break;
-        }
-
-        // Removals in earlier rounds shift indices left; the walk offset may
-        // point past the (now shorter) store — wrap it instead of slicing an
-        // empty batch.
-        if (offset >= promptEntries.length) offset = 0;
-
-        const fitsOneChunk = promptTotal <= chunkChars;
-        const usageBefore = usageOf(promptEntries);
-        const batch = fitsOneChunk
-          ? promptEntries // decisive round: whole remaining store, full context
-          : takeChunk(promptEntries.slice(offset), chunkChars);
-        const batchSet = new Set(batch);
-        const beforeRound = promptEntries;
-        const result = await execChildPrompt(pi, buildConsolidationPrompt(target, toolTarget, batch, !fitsOneChunk, usageSignals), llmConfig, {
-          signal,
-          timeoutMs: Math.min(timeoutMs, remaining),
-          retryWithoutOverrides: true,
-        }) as { code: number; stdout?: string; stderr?: string; killed?: boolean };
-
-        // Reload FIRST — even a failed round may have shrunk the store before
-        // dying, and the recount below decides how the failure is reported.
-        try {
-          await store.loadFromDisk();
-          promptEntries = entriesForTarget(store, target);
-        } catch {
-          notes.push("could not reload memory after a consolidation round");
-          break;
-        }
-
-        const currentRound = completedRounds + 1;
-
-        // Out-of-scope changes: entries that vanished this round without being
-        // part of the presented slice. The child can see the whole store through
-        // its tools, and a concurrent session may delete entries in this window
-        // too — the parent cannot tell a rogue deletion from a legitimate
-        // cross-slice dedup or a concurrent one, so out-of-scope disappearances
-        // are REPORTED, never resurrected (resurrection would fight legitimate
-        // dedup and ping-pong across triggers; the store's recovery snapshots
-        // remain the repair path for real damage).
-        const outOfScope = beforeRound.filter(
-          (entry) => !batchSet.has(entry) && !promptEntries.includes(entry),
-        );
-        if (outOfScope.length > 0) {
-          notes.push(`round ${currentRound} coincided with ${outOfScope.length} out-of-scope entr${outOfScope.length === 1 ? "y" : "ies"} disappearing (by the child or a concurrent writer) — inspect memory if that was not intended`);
-        }
-
-        const usageAfter = usageOf(promptEntries);
-        const shrank = usageAfter < usageBefore;
-
-        if (result.code !== 0) {
-          if (shrank) {
-            // The round shrank the store and THEN died (killed mid-merge). The
-            // shrink is real and on disk — report it as partial progress instead
-            // of a total failure, and let the next trigger resume.
-            progressRounds++;
-            notes.push(describeConsolidationFailure(result, Math.min(timeoutMs, remaining))
-              + ` The failing round still shrank the store by ${usageBefore - usageAfter} chars; retrigger consolidation to continue.`);
-          } else {
-            notes.push(describeConsolidationFailure(result, Math.min(timeoutMs, remaining))
-              + (completedRounds > 0
-                ? ` ${completedRounds} earlier round${completedRounds === 1 ? "" : "s"} shrank the store; retrigger consolidation to continue.`
-                : ""));
-          }
-          break;
-        }
-
-        completedRounds++;
-
-        if (!shrank) {
-          // This round shrank nothing. Walk to the next slice rather than
-          // repeating it; when nothing in the walk yields, the round-cap exit
-          // below reports the store as still over its goal.
-          if (fitsOneChunk) {
-            notes.push(`consolidation could not shrink the remaining ${promptTotal} chars (capacity goal ${goal}); entries may be distinct facts worth keeping — consider manual pruning`);
-            break;
-          }
-          offset = (offset + batch.length) % Math.max(promptEntries.length, 1);
-          continue;
-        }
-
-        progressRounds++;
-        // Progress: keep walking forward past the slice this round consumed
-        // (removals shift indices left, so this is approximate) — resetting to
-        // the top would let a store whose head always yields a little progress
-        // starve the tail forever.
-        offset = (offset + batch.length) % Math.max(promptEntries.length, 1);
-        if (usageAfter <= goal) break; // capacity goal met
-        if (fitsOneChunk) break; // decisive round done; the next trigger starts a fresh pass
-      }
-
-      if (progressRounds > 0) {
-        const roundNotes = [...notes];
-        const usageEnd = usageOf(promptEntries);
-        if (usageEnd > goal) {
-          roundNotes.push(`store still ${usageEnd - goal} chars over its ${goal}-char capacity goal; entries may be distinct facts worth keeping — consider manual pruning or raising the limit`);
-        }
-        return {
-          consolidated: true,
-          partial: roundNotes.length > 0,
-          rounds: completedRounds,
-          ...(roundNotes.length ? { error: roundNotes.join("; ") } : {}),
-        };
-      }
-      notes.push(`consolidation could not shrink the store toward its ${goal}-char capacity goal (${usageOf(promptEntries)} chars); entries may be distinct facts worth keeping — consider manual pruning or raising the limit`);
       return {
         consolidated: false,
-        error: notes.join("; "),
+        error: `Consolidation failed: ${message.slice(0, 200)}`,
       };
-  } catch (err) {
-    const message = String(err);
-    if (message.includes("extension ctx is stale")) {
-      // Session replaced/reloaded while consolidation was running. The new
-      // session re-initializes the store and will consolidate on its own next
-      // write, so this is a skip, not a failure — report it as deferred so the
-      // caller asks for a retry instead of surfacing a stale-ctx error.
-      return {
-        consolidated: false,
-        deferred: true,
-        error: "session replaced or reloaded during consolidation — will consolidate on next write",
-      };
-    }
-    return {
-      consolidated: false,
-      error: `Consolidation failed: ${message.slice(0, 200)}`,
-    };
-  } finally {
-    if (lock) {
-      try { await lock.release(); } catch { /* best-effort cleanup */ }
     }
   }
-}
 
 /**
  * Register the /memory-consolidate command for manual consolidation.
@@ -631,7 +616,7 @@ export function registerConsolidateCommand(
   projectName: ProjectNameRef = null,
   llmConfig: ConsolidationLlmConfig = {},
   dbManager: DatabaseManager | null = null,
-  deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  deps: ConsolidationDependencies = {},
 ): void {
   pi.registerCommand("memory-consolidate", {
     description: "Manually trigger memory consolidation to free up space",
@@ -674,6 +659,13 @@ export function registerConsolidateCommand(
 
         if (entries.length === 0) {
           results.push(`${item.label}: (empty, nothing to consolidate)`);
+          continue;
+        }
+
+        const active = await readAutomaticConsolidationProgress(dbManager, item.store, item.toolTarget);
+        if (active) {
+          const counts = active.total === undefined ? active.done : `${active.done}/${active.total}`;
+          results.push(`${item.label}: automatic consolidation in progress — ${active.phase} (${counts})`);
           continue;
         }
 

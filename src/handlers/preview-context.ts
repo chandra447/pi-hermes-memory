@@ -4,11 +4,11 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import type { StandingInstructions } from "../store/standing-instructions.js";
-import { resolveMemoryPolicyPrompt } from "../prompt-context.js";
-import type { MemoryConfig } from "../types.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import type { StandingInstructions } from "../store/standing-instructions.ts";
+import { resolveMemoryPolicyPrompt } from "../prompt-context.ts";
+import type { MemoryConfig } from "../types.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 
 function appendStandingBlock(lines: string[], standing: StandingInstructions | null): number {
   const rendered = standing?.render();

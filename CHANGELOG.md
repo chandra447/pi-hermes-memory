@@ -8,7 +8,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`memory_patch`: replace one fragment inside an existing entry** ([#314](https://github.com/chandra447/pi-hermes-memory/issues/314)): change a single fact without resending the whole entry. `old_text` must occur exactly once in exactly one entry, including for failures stored under different project scopes. Matching preserves whitespace and only falls back to stripping recognized search-result labels. `new_text` is inserted literally; an empty string deletes the fragment and collapses one doubled space at the join. Patches that empty the entry or would duplicate another entry as read back from disk are rejected. The normal Markdown-to-SQLite reconciliation still applies.
+
+- Interactive `memory_patch(target, old_text, new_text)` edits one unique fragment without resending the rest of the entry. It preserves creation date and scope and stops on conflicting edits ([#314](https://github.com/chandra447/pi-hermes-memory/issues/314)).
+
+## [0.15.0] - 2026-12-29
+
+### Changed
+- Session history indexing writes to disk far less often, so importing many sessions is faster on slow disks, most noticeably on Windows.
+- Session imports and other database writes wait for the disk less often on Node, which makes importing many sessions faster, most noticeably on Windows. A crash of Pi loses no completed database write. A power cut or operating system crash can now drop recent database writes, back to the last time SQLite flushed them to disk. Pi repairs most of them at the next start; see [SQLite details](https://chandra447.github.io/pi-hermes-memory/storage/#sqlite-details).
+
+### Fixed
+- Background review, session flush, and correction prompts include at most 5,000 characters of each memory store, with a note saying how many entries were left out, instead of sending every store in full ([#264](https://github.com/chandra447/pi-hermes-memory/issues/264)). Stored memories and `memory_search` are unaffected.
+- Background review, session flush, and correction capture no longer read raw tool output, so text from a deleted memory that a search or database query prints is not saved again as something the agent said ([#226](https://github.com/chandra447/pi-hermes-memory/issues/226)).
+- Entries whose text contains a literal `<!-- created=... -->` comment keep their full text and correct dates in search instead of being cut off at the comment ([#364](https://github.com/chandra447/pi-hermes-memory/issues/364)). **After upgrading, run `/memory-sync-markdown` once** to repair entries that were already cut off; startup sync skips Markdown files that have not changed.
+- Automatic consolidation works on hosts that cannot start a child process, such as standalone OMP: it runs in-process with the session's model instead of failing with `Unable to resolve a directly executable Pi CLI on Windows` ([#211](https://github.com/chandra447/pi-hermes-memory/issues/211)).
+
+## [0.14.3] - 2026-12-28
+
+### Added
+- **Acknowledged writes leave a durable, content-free trail** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): a successful mutation appends one line per entry it added or removed to `<memoryDir>/.memory-ledger.jsonl`, holding an HMAC-SHA-256 of the entry identity under a per-store random key rather than its text. Failed and no-op mutations record nothing, and the file rotates to `.memory-ledger.1.jsonl` at 2 MiB.
+- **`/memory-reconcile` reports entries that survive only in snapshots.** It classifies each snapshot-only entry as removed deliberately, unaccounted (acknowledged and never removed), or unknown, accepts extra archive paths to search for a recoverable copy, and never re-imports anything.
+
+### Changed
+- **Snapshot retention stops preferring reconciled removals** ([#294](https://github.com/chandra447/pi-hermes-memory/issues/294)): an artifact whose only absent entry the ledger recorded as removed no longer displaces a present-only artifact, so the absent-entry preference is spent on entries that were acknowledged and never removed.
+- Memory entry ledger: a capacity eviction or an automatic consolidation drop is recorded as `evict` rather than `remove`, so the tool's own trimming no longer costs the recovery copy its absent-entry preference. Deliberate `remove` still means someone decided the entry goes.
+- The ledger's `at` stamp is now the maximum of the ledger's own highest record time and the clock, so a backwards clock step cannot make a later record lose to an earlier one.
+- Retention takes the store target from the caller instead of deriving it from the resolved path, so a symlinked `USER.md` is no longer compared under `memory`.
+
+### Fixed
+- A ledger append that is skipped or fails (blocked rotation, permissions, full disk) now writes `.memory-ledger.stale` naming the identities whose newest record did not land; their recorded removals stop counting until a later append for the identity lands, so a skipped revoke can no longer unlink a re-added entry's only snapshot.
+- An unusable ledger key is reported as a mutation warning and in `/memory-reconcile` instead of silently disabling classification, and the key is never silently replaced.
+- `readMemoryLedger` verifies both generations' identity around its two reads and retries once, then degrades to unknown rather than trusting a torn read.
+- Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
+
+## [0.14.2] - 2026-12-21
+
+### Changed
+- **Breaking:** The first lazy `session_search` no longer waits for history import. Results say when history is incomplete. Repeat the search after indexing finishes for full coverage.
+- **Breaking:** Automatic policy-only overflow sweeps use resumable batches even when `consolidationChunking` is off. Concurrent sessions share the work instead of issuing duplicate consolidation requests.
+
+### Added
+- `/memory-maintenance` shows background progress. `pause` and `resume` affect automatic work in the current session only.
+
+### Fixed
+- An automatic consolidation sweep resumes at the first unreviewed entry after a commit, even when duplicate rows remain on disk. Previously the cursor could point past the end of the reviewed list.
+
+## [0.14.1] - 2026-12-20
+
+### Added
+- **Configurable background-review timeout** (#320 by @kerfern): new `reviewCompletionTimeoutMs` setting (default `120000` ms, accepted integers `1000`–`600000`) bounds one background-review completion on both the in-process direct transport and the `pi -p` subprocess fallback. Out-of-range integers clamp to the nearest bound with one startup warning; non-integer or non-numeric values fall back to `120000` ms with one warning. The timeout still bounds one completion per transport rather than the whole review.
+
+### Fixed
+- Background review prompts now include existing failure memories for the active project and globally, bounded to 2,000 characters of whole most-recent entries, content-scanned and context-fenced (#354, based on #321 by @Yang-on-main).
+- The extension loads on oh-my-pi 19, which no longer provides `@earendil-works/pi-tui`. The interactive skills manager and tool result views use local text, key, and input helpers, adapt to optional host render and size capabilities, and no longer declare a runtime or peer dependency on the removed package (#324, based on #325 by @abd1rahmane).
+
+## [0.14.0] - 2026-12-20
+
+### Added
+- Contributors can run `npm test` on Windows, macOS and Linux. Each test file gets an isolated home directory. CI now tests upgrades on Windows and Linux (#345, based on #302 by @joshua-zyy).
+- [OpenSpec contribution guide](https://github.com/chandra447/pi-hermes-memory/blob/v0.14.0/CONTRIBUTING.md) and a [design rationale for Effect](https://github.com/chandra447/pi-hermes-memory/blob/v0.14.0/docs/rfcs/0001-effect.md).
+- `PI_TIMING=1` reports elapsed time and success or failure for memory writes, memory search and SQLite session search. Timing lines omit tool arguments and results.
+
+### Changed
+- Background reviews, consolidation and indexing use Effect for deadlines, cancellation and cleanup. No configuration changes are required.
+
+### Fixed
+- Memory writes check the published Markdown before reporting success. Concurrent edits trigger bounded retries (#294, based on #330 by @joshua-zyy).
+- Writes reject an embedded `\n§\n` separator before it can split one memory into two entries on disk.
+- Startup checks file-backed SQLite databases in a worker. Live session indexing limits time spent waiting for writers and processes session files incrementally (#254, #315, based on #228 by @Noir-Lime).
+- Concurrent skill changes use shared locks. Interrupted migrations can retry without replacing an existing destination.
+- A failed Markdown sync identifies the affected scope. Lazy initialization retries on the next request. Interrupted database moves check for conflicting files before restoring a generation.
+- Shutdown cancels background overflow consolidation and leaves interrupted work eligible for the next session.
+- The last session releases idle lock database connections on shutdown or reload (#335).
+- Replacing, removing or evicting a global memory keeps matching project memories visible in search.
+
+## [0.13.1] - 2026-12-19
+
+### Added
+- **`projectSkillsLocation`: keep project skills in the repository** ([#329](https://github.com/chandra447/pi-hermes-memory/pull/329)): set `"projectSkillsLocation": "repo"` (default `"home"`) and new project skills are written to `<worktreeTop>/.agents/skills/<slug>/SKILL.md`, where they can be committed and shared with the team. Pi discovers that folder natively; the home store stays readable as a second root. Reads and writes in the repo root follow Pi's project trust: while the project is untrusted its skills are hidden from `skill_manage` and `/memory-skills`, and creates, edits, deletes and moves there fail with an error that points to `/trust`. Writes stay inside the worktree (linked worktrees write their own tree; symlinks that leave the checkout are refused before anything is created).
+
+### Fixed
+- **Multi-term memory searches degrade to the literal fallback instead of returning nothing** ([#291](https://github.com/chandra447/pi-hermes-memory/issues/291)): the natural-language search path ended at `[]` whenever the implicit-AND and the OR-broadened FTS5 searches both missed, which is the normal case for a query built from terms below the trigram window (`权限 漏洞`) — the scoped literal fallback existed but was only reached when normalization left nothing to search. It now also ends the natural-language path, searching the terms the FTS query used (so stop words the FTS search dropped cannot match, or bump `hit_count`, on their own) with a bounded OR chain (32 terms, 256 characters each) so a whitespace-only phrase or an oversized query can neither match the whole store nor throw, and the same `target`/`project`/`category` scoping as the other search paths — including the virtual `target: 'project'` filter, which a literal column comparison had turned into no results at all.
+- **Overflow consolidation now runs in the default `policy-only` mode** ([#284](https://github.com/chandra447/pi-hermes-memory/pull/284)): `policy-only` never enforces the cap, so a store that grew past its goal never triggered consolidation. A write that crosses the goal now opens an overflow episode (kept in a `.overflow-episodes.json` sidecar per store). At the next session start, once `overflowGraceMs` has passed, consolidation runs once for that episode, with a 30-minute cooldown. The write itself always lands and no LLM call happens on the write path; the result carries an advisory note instead of an error.
+- **`/memory-pin` no longer runs a subcommand when the pin text starts with one** ([#333](https://github.com/chandra447/pi-hermes-memory/pull/333)): `/memory-pin clear the build cache` wiped every pin, and `/memory-pin remove 2 old backups` removed pin 2. `list` and `clear` now run only with no arguments and `remove` only with a single number; anything else is pinned as text.
+- **Standing instructions that exactly fill the budget are injected** ([#333](https://github.com/chandra447/pi-hermes-memory/pull/333)): rendering charged one more separator than `add()` allowed, so a rule set that fit was cut at render time. A hand-edited first entry over the budget now shows the warning block instead of injecting nothing silently.
+- **Pins starting with `#` are rejected instead of lost** ([#333](https://github.com/chandra447/pi-hermes-memory/pull/333)): they were saved, then dropped as comments on the next load.
+- **Editing a hand-written skill no longer rewrites its frontmatter** ([#329](https://github.com/chandra447/pi-hermes-memory/pull/329)): `patch` and `update` re-serialized the whole frontmatter from the fields they model, dropping `license`, `allowed-tools`, nested `metadata`, and `disable-model-invocation`, and turning a folded `description: >-` into the literal string `">-"`. Both now rewrite only the keys they change and keep every other line byte-identical; block scalars are parsed, so the description value is the folded text, a plain scalar's indented continuation lines are replaced together with their key (instead of being orphaned into invalid YAML), a key whose value is already what was asked for keeps its original spelling, and the file's CRLF line endings are preserved. Files whose frontmatter cannot be parsed are refused instead of flattened. The `skill_manage` description now states that project skills are not necessarily private (repo mode writes into the repository), and `move()` no longer calls the single project root a "project write root" nor suggests a `rename` action the tool does not offer; a failed same-filesystem rename now removes the destination directory it had created, so the retry no longer fails with "already exists".
+
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- Opt in to user-message projection for named Pi custom types with `userMessageCustomTypes`, including live memory handling and session search.
+
+### Changed
+- **SQLite runs without the `better-sqlite3` native addon** ([#137](https://github.com/chandra447/pi-hermes-memory/issues/137)): the native addon had to match the ABI of the Node running Pi, so Homebrew upgrades, Electron hosts and `--ignore-scripts` installs broke every memory write (the markdown write lock lives in SQLite) until `npm rebuild` succeeded. The runtime uses `node:sqlite` when available and falls back to `bun:sqlite` otherwise. The shared `SqliteDriver` contract in `src/store/sqlite/types.ts` keeps both implementations consistent. The three per-module `bun:sqlite` shims and the rebuild loader (`sqlite-native.ts`) are gone; the fallback uses `VACUUM INTO` for backups because `bun:sqlite` has no online backup API. The contract covers plain-object rows, a 5 s default `busy_timeout`, `SQLITE_*` names in `error.code`, synchronous nested transactions, `pragma()`, `backup()` with progress, and the `readonly`/`fileMustExist`/`timeout` open options. `tests/store/sqlite/driver.test.ts` runs the contract against each driver available in the runtime. The package requires Node 22.19 or newer (`engines`), the version Pi itself requires.
 
 ## [0.12.0] - 2026-11-29
 
@@ -94,7 +188,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ephemeral review sessions are pruned on every platform** ([#266](https://github.com/chandra447/pi-hermes-memory/issues/266), reported by [@vicary](https://github.com/vicary)): the cleanup matched a hardcoded `/tmp/pi-hermes-prompt-` prefix, but that directory comes from `mkdtemp(join(os.tmpdir(), …))` — `%TEMP%` on Windows, `/var/folders/<xx>/<yy>/T` on macOS — so outside Linux it matched nothing at all, and its "exactly one message" condition additionally skipped every child session whose reply had been indexed. The marker is now matched separator-agnostically inside the attachment wrapper, and the signal is the prompt row itself: a `role = 'user'` message carrying that wrapper in a session with no `session_files` row. On a 1,506-session Windows index the prune removed 0 rows before and 52 after, leaving every file-backed session and all `session_files` rows untouched.
 
 - **Multi-line memory entries no longer keep their metadata comment in the SQLite mirror** ([#282](https://github.com/chandra447/pi-hermes-memory/issues/282), reported by [@Arteiimis](https://github.com/Arteiimis)): `parseMetadataComment` was still missing the `s` (dotAll) flag that #179 added to the same regex in `MemoryStore.decodeEntry`, so on an entry whose body contains a newline the match failed and `parseMarkdownMemoryEntry` imported the entry verbatim — `content`, and the FTS index built over it, kept the raw ` <!-- created=…, last=… -->`. `failureProject()` read `project64` through the same function and saw `null`, so a multi-line project-scoped failure entry was reconciled into the global scope with `project = NULL` and could not be reached by project-filtered search. On a 128-row store, 6 rows carried the comment — exactly the 6 entries whose body contains a newline — while the other 122 were stripped correctly.
-
 
 - **Large memory scopes no longer block live indexing** ([#292](https://github.com/chandra447/pi-hermes-memory/issues/292)): the Markdown→SQLite reconcile scanned the whole `target` or `category` slice for each entry, so `memory_add` could hold the write lock past `busy_timeout` and other Pi processes logged `database is locked`. A `(target, project, category, content)` index now makes each lookup an index seek.
 

@@ -1,0 +1,59 @@
+/* The landing page uses the same palette as the reading view. */
+.landing {--ink:var(--color-fd-foreground);--jade:var(--color-fd-primary);--line:var(--color-fd-border);--soft:var(--color-fd-muted-foreground);max-width:1220px;margin:auto;padding:0 clamp(20px,5vw,60px)}
+.landing :is(header,nav,.brand,.actions,.install,.controls,.demo-top,footer,.links a) {display:flex;align-items:center;justify-content:space-between}
+.landing header {min-height:86px;border-bottom:1px solid var(--line)}
+.landing a,.landing button {font-weight:650;cursor:pointer;transition:color .15s,background-color .15s}
+.landing a:hover {color:var(--jade)}
+.landing button:hover {opacity:.85}
+.landing :focus-visible {outline:3px solid #ed9d4c;outline-offset:4px}
+.brand {gap:11px;font:700 20px var(--display);letter-spacing:-.045em}
+.landing nav {gap:30px;font-size:15px}
+#theme {border:1px solid var(--line);border-radius:50%;padding:9px}
+.intro,.inside {display:grid;grid-template-columns:1.12fr 1fr;align-items:center;gap:clamp(32px,5vw,84px);padding:clamp(46px,6vw,88px) 0}
+.landing .eyebrow,.demo-top,.lab-content p,.sheet span,.routes span {font:500 12px var(--mono);text-transform:uppercase;letter-spacing:.12em;color:var(--jade)}
+.eyebrow span {display:inline-block;width:8px;height:8px;border-radius:50%;background:#0c9d78;box-shadow:0 0 0 4px #39bc8f22;margin:0 8px 1px 4px}
+.pitch h1 {font-size:clamp(48px,6vw,82px);letter-spacing:-.073em;line-height:1.01;font-weight:700;margin:24px 0}
+.pitch em {font-style:normal;color:var(--jade)}
+.lead,.inside p:not(.eyebrow) {color:var(--soft);font-size:clamp(17px,1.5vw,20px);line-height:1.55;max-width:43ch}
+.install {margin:30px 0 22px;background:var(--color-fd-card);border:1px solid var(--line);border-radius:12px;max-width:410px;font-size:clamp(12px,1.25vw,15px);padding:8px 9px 8px 18px;position:relative}
+.install code:before {content:'$ ';color:var(--jade)}
+#copy {background:var(--color-fd-muted);color:var(--jade);padding:10px;border-radius:7px}
+#copied {position:absolute;right:0;top:-22px;font-size:13px;color:var(--jade)}
+.landing .actions {justify-content:start;gap:24px;font-size:15px}
+.landing .primary {padding:14px 22px;border-radius:10px;background:var(--jade);color:var(--color-fd-primary-foreground)}
+.landing .primary:hover {color:var(--color-fd-primary-foreground);filter:brightness(1.12)}
+.primary span {padding-left:16px}
+.demo {background:#0c3436;color:#fff9e9;border-radius:26px;box-shadow:0 18px 40px #0b382616,inset 0 0 0 1px #7fffd431;overflow:hidden}
+.demo-top {padding:22px 28px;color:#afe9d6;border-bottom:1px solid #ffffff20}
+.desk {position:relative;height:205px;display:grid;place-items:center;background-image:radial-gradient(#a6d4c22e 1px,transparent 1px);background-size:16px 16px}
+.trail {width:98%;position:absolute}
+.sheet {grid-area:1/1;width:55%;height:126px;border-radius:12px;box-shadow:0 8px 18px #001a2440;transition:transform .42s ease,background .35s}
+.back {background:#fcba63;transform:rotate(-11deg) translate(-21px,-5px)}
+.middle {background:#69dcb3;transform:rotate(10deg) translate(23px,-7px)}
+.front {background:#fffbef;color:#103436;transform:rotate(-2deg) translateY(8px);padding:16px 20px}
+.sheet span {color:#087361;font-size:11px}
+.sheet strong {display:block;font:700 clamp(15px,1.45vw,19px) var(--display);margin:7px 0 12px;letter-spacing:-.04em}
+.rule {height:5px;width:95%;background:#d8e2d9;border-radius:6px;margin-top:7px}.short {width:56%}
+[data-stage='1'] .front {transform:rotate(4deg);background:#adf2cd}
+[data-stage='2'] .front {transform:rotate(-6deg);background:#f6d7a3}
+[data-stage='3'] .front {transform:scale(1.08);background:#adf2cd}
+.lab-content {padding:22px 28px 10px;border-top:1px solid #ffffff20}
+.lab-content p {color:#ffbd6a}
+.lab-content h2 {font-size:clamp(19px,1.8vw,23px);font-weight:500;line-height:1.28;margin-top:9px;min-height:3.9em;text-wrap:pretty}
+.controls {padding:0 28px 26px;font-size:14px}
+#next {background:#83e6bf;color:#093431;padding:12px 18px;border-radius:9px}
+#reset {color:#b7dcd0}
+.explore,.inside,.landing footer {border-top:1px solid var(--line)}
+.explore {padding:54px 0 68px}
+.landing :is(.inside,.explore) h2 {font-size:clamp(32px,3.5vw,48px);line-height:1.1;letter-spacing:-.055em;font-weight:650;margin:14px 0 28px}
+.routes {display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.routes a {border-radius:16px;padding:26px;border:1px solid var(--line);background:var(--color-fd-card)}
+.routes a:hover {background:var(--color-fd-accent)}
+.routes h3 {font-size:23px;line-height:1.2;margin:16px 0 8px}
+.routes p,.landing footer {font-size:16px;line-height:1.5;color:var(--soft);font-weight:400}
+.inside a {color:var(--jade);display:inline-block;margin-top:19px}
+.links a {padding:13px 0;border-bottom:1px solid var(--line);font-size:18px}
+.landing footer {padding:28px 0;font-size:14px}
+@media(max-width:850px){.intro,.inside,.routes{grid-template-columns:1fr}.intro{gap:42px}.landing nav{gap:14px}.landing nav a:nth-child(2){display:none}.pitch h1{font-size:clamp(42px,10vw,72px)}.intro,.inside,.explore{padding:40px 0}.sheet{width:min(65%,290px)}.landing header{min-height:72px}.brand{font-size:17px;gap:7px}.brand img{width:30px}.actions{flex-wrap:wrap}}
+@media(max-width:520px){.landing nav a:nth-child(3){display:none}.landing .actions{gap:14px;font-size:14px}.landing .primary{padding:12px 15px}.install{padding-left:10px}.demo-top,.lab-content,.controls{padding-inline:20px}.landing{padding-inline:16px}.sheet{width:70%}.demo{border-radius:19px}.install code{overflow-wrap:anywhere}}
+@media(prefers-reduced-motion:reduce){.landing *{transition:none}}

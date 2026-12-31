@@ -85,7 +85,12 @@ function quoteFts5HyphenatedBarewords(query: string): string {
   return out;
 }
 
-function collectNaturalLanguageTerms(query: string): string[] {
+/**
+ * Collect the searchable terms of a natural-language query: quoted phrases are
+ * kept whole, connectors and stop words are dropped. The FTS query and the
+ * literal fallback both search exactly these terms.
+ */
+export function collectNaturalLanguageTerms(query: string): string[] {
   const terms: string[] = [];
 
   for (const match of query.matchAll(FTS5_TOKEN_PATTERN)) {

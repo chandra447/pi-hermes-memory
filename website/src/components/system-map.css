@@ -1,0 +1,124 @@
+.sysmap {
+  margin: 1.75rem 0 2.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 6px;
+  background: var(--color-fd-card);
+  font-family: var(--mono);
+  overflow: hidden;
+}
+
+.sysmap-tabs {
+  display: flex;
+  gap: .25rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  padding: 0 .75rem;
+  box-shadow: inset 0 -1px var(--color-fd-border);
+}
+.sysmap-tabs::-webkit-scrollbar { display: none; }
+.sysmap-tab {
+  padding: .7rem .6rem;
+  font-size: .8rem;
+  color: var(--color-fd-muted-foreground);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sysmap-tab:hover { color: var(--color-fd-foreground); }
+.sysmap-tab[aria-selected="true"] {
+  color: var(--color-fd-foreground);
+  border-bottom-color: var(--color-fd-primary);
+}
+
+.sysmap-canvas {
+  overflow-x: auto;
+  padding: 1rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background-image: radial-gradient(var(--color-fd-border) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.sysmap-canvas svg { display: block; width: 100%; min-width: 600px; height: auto; }
+
+.sysmap-node rect {
+  fill: var(--color-fd-card);
+  stroke: var(--color-fd-border);
+  stroke-width: 1;
+  transition: fill .25s, stroke .25s;
+}
+.sysmap-label { font-size: 13px; font-weight: 500; fill: var(--color-fd-muted-foreground); transition: fill .25s; }
+.sysmap-sub { font-size: 11px; fill: var(--color-fd-muted-foreground); opacity: .7; }
+.sysmap-node[data-state="seen"] rect { stroke: var(--color-fd-muted-foreground); }
+.sysmap-node[data-state="seen"] .sysmap-label { fill: var(--color-fd-foreground); }
+.sysmap-node[data-state="on"] rect { fill: var(--color-fd-accent); stroke: var(--color-fd-primary); stroke-width: 1.5; }
+.sysmap-node[data-state="on"] .sysmap-label { fill: var(--color-fd-accent-foreground); }
+.sysmap-node[data-state="on"] .sysmap-sub { fill: var(--color-fd-accent-foreground); opacity: .8; }
+
+.sysmap-edge {
+  fill: none;
+  stroke: var(--color-fd-border);
+  stroke-width: 1.25;
+  transition: stroke .25s;
+}
+.sysmap-edge[data-state="seen"] { stroke: var(--color-fd-muted-foreground); }
+.sysmap-edge[data-state="on"] {
+  stroke: var(--color-fd-primary);
+  stroke-width: 1.75;
+  stroke-dasharray: 6 4;
+  animation: sysmap-flow .6s linear infinite;
+}
+@keyframes sysmap-flow { to { stroke-dashoffset: -10; } }
+@media (prefers-reduced-motion: reduce) {
+  .sysmap-edge[data-state="on"] { animation: none; stroke-dasharray: none; }
+  .sysmap-node rect, .sysmap-label, .sysmap-edge { transition: none; }
+}
+
+.sysmap-steps { padding: 1rem 1.25rem 1.1rem; outline: none; }
+.sysmap-steps:focus-visible { box-shadow: inset 0 0 0 2px var(--color-fd-ring); }
+.sysmap-progress { display: flex; flex-wrap: wrap; gap: .15rem; list-style: none; margin: 0; padding: 0; }
+.sysmap-progress button {
+  padding: .1rem .2rem;
+  font-size: .85rem;
+  white-space: pre;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+}
+.sysmap-progress button:hover,
+.sysmap-progress li[data-state="seen"] button { color: var(--color-fd-foreground); }
+.sysmap-progress li[data-state="on"] button { color: var(--color-fd-primary); }
+.sysmap-title {
+  margin: .6rem 0 .3rem;
+  font-family: var(--mono);
+  font-size: .95rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--color-fd-primary);
+}
+.sysmap-body {
+  margin: 0;
+  min-height: 4.8em;
+  font-family: 'DM Sans Variable', sans-serif;
+  font-size: .95rem;
+  line-height: 1.6;
+  color: var(--color-fd-foreground);
+}
+
+.sysmap-nav {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin-top: .9rem;
+  padding-top: .9rem;
+  border-top: 1px dashed var(--color-fd-border);
+  font-size: .8rem;
+}
+.sysmap-count { margin-right: auto; color: var(--color-fd-muted-foreground); }
+.sysmap-nav button {
+  padding: .35rem .7rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 4px;
+  color: var(--color-fd-foreground);
+  cursor: pointer;
+}
+.sysmap-nav button:hover:not(:disabled) { border-color: var(--color-fd-primary); }
+.sysmap-nav button:disabled { opacity: .4; cursor: default; }

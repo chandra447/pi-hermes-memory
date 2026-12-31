@@ -16,6 +16,7 @@ import { isCorrection, setupCorrectionDetector } from "../../src/handlers/correc
 import { resolveWatchedChildPiInvocation } from "../../src/handlers/pi-child-process.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { MemoryConfig } from "../../src/types.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 // ─── Pattern matching tests ───
 
@@ -353,7 +354,7 @@ describe("setupCorrectionDetector handler", () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   it("triggers pi.exec when correction detected", async () => {
@@ -552,6 +553,26 @@ describe("setupCorrectionDetector handler", () => {
       );
     });
 
+    it("uses configured native input for both the live correction signal and its branch context", async () => {
+      const { store } = storeWithFailureTracking();
+      setupCorrectionDetector(createMockPi(), store as unknown as MemoryStore, null,
+        { ...directTransportConfig, userMessageCustomTypes: ["example.input"] }, null, null,
+        makeDirectDeps({ ok: true, appliedCount: 1 }));
+      const timestamp = new Date().toISOString();
+      const branch = [];
+      for (const customType of ["example.background", "example.input"]) {
+        const content = "No, use pnpm instead. " + customType;
+        const message = { role: "custom", customType, content, display: false, timestamp: Date.parse(timestamp) };
+        for (const fn of handlers["message_end"]) await fn({ message }, makeCtx());
+        branch.push({ type: "custom_message", customType, timestamp, content });
+        await fireTurnEnd(branch);
+        assert.equal(directCalls.length, customType === "example.input" ? 1 : 0);
+      }
+      const { userPrompt } = directCalls[0][3] as { userPrompt: string };
+      assert.match(userPrompt, /\[USER\]: No, use pnpm instead. example\.input/);
+      assert.doesNotMatch(userPrompt, /example\.background/);
+    });
+
     it("includes project and failure target routing in direct correction prompts", async () => {
       const pi = createMockPi();
       const { store } = storeWithFailureTracking();
@@ -667,5 +688,96 @@ describe("setupCorrectionDetector handler", () => {
     setupCorrectionDetector(pi, mockStore, null, disabledConfig);
 
     assert.strictEqual(Object.keys(handlers).length, 0, "no handlers should be registered when disabled");
+  });
+
+  it("bounds memory, user, and project store excerpts in correction prompts to 5000 chars", async () => {
+    const makeEntries = (prefix: string) =>
+      Array.from({ length: 10 }, (_, idx) => `${prefix}-${idx}: ` + "x".repeat(790));
+    const oversizedStore = {
+      getMemoryEntries: () => [...makeEntries("mem"), "oversized: " + "z".repeat(5_500)],
+      getUserEntries: () => makeEntries("usr"),
+      addFailure: async () => {},
+    } as unknown as MemoryStore;
+    const oversizedProjectStore = {
+      getMemoryEntries: () => makeEntries("prj"),
+    } as unknown as Parameters<typeof setupCorrectionDetector>[2];
+
+    const pi = createMockPi();
+    const directPrompts: string[] = [];
+    setupCorrectionDetector(
+      pi,
+      oversizedStore,
+      oversizedProjectStore,
+      { ...config, reviewTransport: "direct" },
+      null,
+      "project-a",
+      {
+        runDirectMemoryCompletion: async (_ctx, _store, _projectStore, options) => {
+          directPrompts.push(options.userPrompt);
+          return { ok: true, appliedCount: 0 };
+        },
+      },
+    );
+
+    fireMessageEnd("user", "don't do that");
+    await fireTurnEnd(correctionBranch());
+
+    assert.strictEqual(directPrompts.length, 1);
+    const userPrompt = directPrompts[0];
+    const extractSection = (header: string, nextHeader: string) => {
+      const start = userPrompt.indexOf(header);
+      assert.ok(start !== -1, `missing header ${header}`);
+      const contentStart = start + header.length + 1;
+      const end = userPrompt.indexOf(`\n\n${nextHeader}`, contentStart);
+      assert.ok(end !== -1, `missing next header ${nextHeader}`);
+      return userPrompt.slice(contentStart, end);
+    };
+
+    const memSection = extractSection("--- Current Memory ---", "--- Current User Profile ---");
+    const userSection = extractSection("--- Current User Profile ---", "--- Current Project Memory ---");
+    const projectSection = extractSection("--- Current Project Memory ---", "--- User Correction to Save ---");
+
+    assert.ok(memSection.length <= 5_000, `memory section exceeded 5000 chars: ${memSection.length}`);
+    assert.ok(userSection.length <= 5_000, `user section exceeded 5000 chars: ${userSection.length}`);
+    assert.ok(projectSection.length <= 5_000, `project section exceeded 5000 chars: ${projectSection.length}`);
+
+    assert.ok(!memSection.includes("oversized:"));
+    assert.ok(memSection.includes("mem-9:"));
+    assert.ok(!memSection.includes("mem-0:"));
+    assert.ok(userSection.includes("usr-9:"));
+    assert.ok(!userSection.includes("usr-0:"));
+    assert.ok(projectSection.includes("prj-9:"));
+    assert.ok(!projectSection.includes("prj-0:"));
+  });
+
+  it("leaves tool output out of the correction conversation without using window slots", async () => {
+    const message = (role: string, text: string) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+    const branch = [
+      ...correctionBranch(),
+      ...Array.from({ length: 6 }, (_, index) => message("toolResult", `DELETED_ENTRY ${index}`)),
+    ];
+    const userPrompts: string[] = [];
+    const store = { getMemoryEntries: () => [], getUserEntries: () => [], addFailure: async () => {} };
+    setupCorrectionDetector(
+      createMockPi(),
+      store as unknown as MemoryStore,
+      null,
+      { ...config, reviewTransport: "direct" },
+      null,
+      null,
+      {
+        runDirectMemoryCompletion: async (_ctx, _store, _projectStore, options) => {
+          userPrompts.push(options.userPrompt);
+          return { ok: true, appliedCount: 0 };
+        },
+      },
+    );
+
+    fireMessageEnd("user", "don't do that");
+    await fireTurnEnd(branch);
+
+    assert.strictEqual(userPrompts.length, 1);
+    assert.match(userPrompts[0], /--- Recent Conversation ---[\s\S]*\[ASSISTANT\]: I used npm/);
+    assert.doesNotMatch(userPrompts[0], /DELETED_ENTRY/);
   });
 });

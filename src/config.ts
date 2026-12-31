@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { MemoryConfig, MemoryOverflowStrategy, ReviewTransport, SessionSearchVariant, ThinkingLevel } from "./types.js";
+import type { MemoryConfig, MemoryOverflowStrategy, ProjectSkillsLocation, ReviewTransport, SessionSearchVariant, ThinkingLevel } from "./types.ts";
 import {
   DEFAULT_MEMORY_CHAR_LIMIT,
   DEFAULT_USER_CHAR_LIMIT,
@@ -15,17 +15,21 @@ import {
   DEFAULT_CONSOLIDATION_CHUNK_CHARS,
   DEFAULT_CONSOLIDATION_TIMEOUT_MS,
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
+  DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS,
+  REVIEW_COMPLETION_TIMEOUT_MIN_MS,
+  REVIEW_COMPLETION_TIMEOUT_MAX_MS,
   CONSOLIDATION_CHUNK_CHARS_MIN,
   DEFAULT_OVERFLOW_GRACE_MS,
   DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS,
   DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
   DEFAULT_SESSION_RETENTION_DAYS,
-} from "./constants.js";
-import { AGENT_ROOT, normalizeConfiguredMemoryDir, normalizeProjectsMemoryDir } from "./paths.js";
+} from "./constants.ts";
+import { AGENT_ROOT, normalizeConfiguredMemoryDir, normalizeProjectsMemoryDir } from "./paths.ts";
 
 const MEMORY_OVERFLOW_STRATEGIES: readonly MemoryOverflowStrategy[] = ["auto-consolidate", "reject", "fifo-evict"];
 const SESSION_SEARCH_VARIANTS: readonly SessionSearchVariant[] = ["legacy", "anchors"];
 const REVIEW_TRANSPORTS: readonly ReviewTransport[] = ["direct", "subprocess"];
+const PROJECT_SKILLS_LOCATIONS: readonly ProjectSkillsLocation[] = ["home", "repo"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** Path separators that cannot appear in a first-level directory name. */
@@ -69,6 +73,10 @@ function isReviewTransport(value: unknown): value is ReviewTransport {
   return typeof value === "string" && REVIEW_TRANSPORTS.includes(value as ReviewTransport);
 }
 
+function isProjectSkillsLocation(value: unknown): value is ProjectSkillsLocation {
+  return typeof value === "string" && PROJECT_SKILLS_LOCATIONS.includes(value as ProjectSkillsLocation);
+}
+
 function isMemoryOverflowStrategy(value: unknown): value is MemoryOverflowStrategy {
   return typeof value === "string" && MEMORY_OVERFLOW_STRATEGIES.includes(value as MemoryOverflowStrategy);
 }
@@ -97,6 +105,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   flushMinTurns: DEFAULT_FLUSH_MIN_TURNS,
   flushRecentMessages: DEFAULT_FLUSH_RECENT_MESSAGES,
   flushCompactTimeoutMs: DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
+  reviewCompletionTimeoutMs: DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS,
   memoryOverflowStrategy: "auto-consolidate",
   overflowGraceMs: DEFAULT_OVERFLOW_GRACE_MS,
   autoConsolidate: true,
@@ -113,11 +122,13 @@ const DEFAULT_CONFIG: MemoryConfig = {
   nudgeToolCalls: DEFAULT_NUDGE_TOOL_CALLS,
   standingInstructionsEnabled: true,
   skillsEnabled: true,
+  projectSkillsLocation: "home",
   projectsMemoryDir: DEFAULT_PROJECTS_MEMORY_DIR,
   sessionSearch: { variant: "legacy" },
   quickCheckOnOpen: true,
   sessionRetentionDays: DEFAULT_SESSION_RETENTION_DAYS,
   sessionIndexExclude: [],
+  userMessageCustomTypes: [],
 };
 
 export const DEFAULT_CONFIG_PATH = path.join(
@@ -167,6 +178,30 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
             `⚠️ flushCompactTimeoutMs is set to ${parsed.flushCompactTimeoutMs}ms, below the ${DEFAULT_FLUSH_COMPACT_TIMEOUT_MS}ms default.`
             + " Compact flush is one LLM turn over the conversation; local models are routinely cut off below this.",
           );
+        }
+      }
+      const rawReviewTimeout: unknown = parsed.reviewCompletionTimeoutMs;
+      if (rawReviewTimeout !== undefined) {
+        const shown = typeof rawReviewTimeout === "string" ? JSON.stringify(rawReviewTimeout) : String(rawReviewTimeout);
+        if (typeof rawReviewTimeout !== "number" || !Number.isFinite(rawReviewTimeout) || !Number.isInteger(rawReviewTimeout)) {
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs must be an integer between ${REVIEW_COMPLETION_TIMEOUT_MIN_MS} and ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms; got ${shown}.`
+            + ` Using the ${DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS}ms default.`,
+          );
+        } else if (rawReviewTimeout < REVIEW_COMPLETION_TIMEOUT_MIN_MS) {
+          config.reviewCompletionTimeoutMs = REVIEW_COMPLETION_TIMEOUT_MIN_MS;
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs is set to ${rawReviewTimeout}ms, below the ${REVIEW_COMPLETION_TIMEOUT_MIN_MS}ms minimum.`
+            + ` Clamped to ${REVIEW_COMPLETION_TIMEOUT_MIN_MS}ms.`,
+          );
+        } else if (rawReviewTimeout > REVIEW_COMPLETION_TIMEOUT_MAX_MS) {
+          config.reviewCompletionTimeoutMs = REVIEW_COMPLETION_TIMEOUT_MAX_MS;
+          console.warn(
+            `⚠️ reviewCompletionTimeoutMs is set to ${rawReviewTimeout}ms, above the ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms maximum.`
+            + ` Clamped to ${REVIEW_COMPLETION_TIMEOUT_MAX_MS}ms.`,
+          );
+        } else {
+          config.reviewCompletionTimeoutMs = rawReviewTimeout;
         }
       }
       if (typeof parsed.autoConsolidate === "boolean") {
@@ -221,6 +256,11 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       }
       if (typeof parsed.standingInstructionsEnabled === "boolean") config.standingInstructionsEnabled = parsed.standingInstructionsEnabled;
       if (typeof parsed.skillsEnabled === "boolean") config.skillsEnabled = parsed.skillsEnabled;
+      const customTypes: unknown = parsed.userMessageCustomTypes;
+      if (isStringArray(customTypes)) {
+        config.userMessageCustomTypes = [...new Set(customTypes.filter(type => type.trim().length > 0))].sort();
+      }
+      if (isProjectSkillsLocation(parsed.projectSkillsLocation)) config.projectSkillsLocation = parsed.projectSkillsLocation;
       if (isStringArray(parsed.sessionIndexExclude)) {
         config.sessionIndexExclude = sanitizeSessionIndexExclude(parsed.sessionIndexExclude);
       }

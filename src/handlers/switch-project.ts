@@ -8,10 +8,10 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { MemoryConfig } from "../types.js";
+import type { MemoryConfig } from "../types.ts";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resolveProjectsRoot } from "../paths.js";
+import { resolveProjectsRoot } from "../paths.ts";
 
 export function registerSwitchProjectCommand(pi: ExtensionAPI, config?: MemoryConfig): void {
   const projectsMemoryDir = config?.projectsMemoryDir ?? "projects-memory";

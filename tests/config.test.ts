@@ -30,6 +30,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.flushMinTurns, 6);
     assert.strictEqual(config.flushRecentMessages, 0);
     assert.strictEqual(config.flushCompactTimeoutMs, 60000);
+    assert.strictEqual(config.reviewCompletionTimeoutMs, 120000);
     assert.strictEqual(config.memoryOverflowStrategy, "auto-consolidate");
     assert.strictEqual(config.autoConsolidate, true);
     assert.strictEqual(config.consolidationTimeoutMs, 180000);
@@ -44,6 +45,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.llmThinkingOverride, undefined);
     assert.strictEqual(config.standingInstructionsEnabled, true);
     assert.strictEqual(config.skillsEnabled, true);
+    assert.strictEqual(config.projectSkillsLocation, "home");
     // Retention is disabled by default so existing history is never silently
     // deleted; a positive value opts in, 0/omitted disables.
     assert.strictEqual(config.sessionRetentionDays, 0);
@@ -141,6 +143,78 @@ describe("loadConfig", () => {
   });
 
 
+  it("defaults reviewCompletionTimeoutMs to 120000 and honors in-range integer values", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => { warnings.push(String(message)); };
+
+    try {
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 120000);
+      for (const value of [1000, 300000, 600000]) {
+        fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: value }));
+        assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, value);
+      }
+      assert.deepStrictEqual(warnings, [], "valid in-range integers should not warn");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("clamps out-of-range reviewCompletionTimeoutMs with one warning", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => { warnings.push(String(message)); };
+
+    try {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: 900000 }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 600000);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0], /900000ms.*above the 600000ms maximum.*Clamped to 600000ms/);
+
+      warnings.length = 0;
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: 500 }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 1000);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0], /500ms.*below the 1000ms minimum.*Clamped to 1000ms/);
+
+      warnings.length = 0;
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: 0 }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 1000);
+      assert.strictEqual(warnings.length, 1);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("falls back to the default for invalid reviewCompletionTimeoutMs with one warning", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => { warnings.push(String(message)); };
+
+    try {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: 1500.5 }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 120000);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0], /reviewCompletionTimeoutMs.*integer.*120000ms default/);
+
+      warnings.length = 0;
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ reviewCompletionTimeoutMs: "300000" }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 120000);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0], /reviewCompletionTimeoutMs.*integer.*120000ms default/);
+
+      warnings.length = 0;
+      fs.writeFileSync(TEST_CONFIG_PATH, '{"reviewCompletionTimeoutMs": 1e999}');
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).reviewCompletionTimeoutMs, 120000);
+      assert.strictEqual(warnings.length, 1);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
   it("overrides defaults when config file exists", () => {
     // Write a config file
     fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
@@ -193,6 +267,18 @@ describe("loadConfig", () => {
     for (const value of [true, false, "false", 0, null]) {
       fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ skillsEnabled: value }));
       assert.strictEqual(loadConfig(TEST_CONFIG_PATH).skillsEnabled, value !== false);
+    }
+  });
+
+  it("only accepts home/repo projectSkillsLocation overrides", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of ["home", "repo"]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ projectSkillsLocation: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).projectSkillsLocation, value);
+    }
+    for (const value of ["Repo", "repository", "", true, 0, null, "/tmp/skills"]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ projectSkillsLocation: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).projectSkillsLocation, "home");
     }
   });
 

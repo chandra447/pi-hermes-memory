@@ -97,10 +97,7 @@ jobs:
           ref: ${{ steps.resolve.outputs.ref }}
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
+      - uses: jdx/mise-action@v5
 
       - name: Verify version, tag and registry state
         id: version
@@ -149,16 +146,16 @@ jobs:
             echo "npm has no pi-hermes-memory@$version yet."
           fi
 
-      - run: npm ci
+      - run: mise run install
 
       - name: Type check
-        run: npm run check
+        run: mise run check
 
       - name: Tests
-        run: npm test
+        run: mise run test
 
       - name: Production install smoke test
-        run: npm run check:production
+        run: mise run production
 
       - name: Check release notes
         env:
@@ -191,13 +188,11 @@ jobs:
           ref: ${{ needs.verify.outputs.ref }}
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
+      # Node 24 from mise.toml bundles npm 11.x, which meets the >= 11.5.1
+      # floor for OIDC trusted publishing.
+      - uses: jdx/mise-action@v5
 
-      - run: npm ci
+      - run: mise run install
 
       - name: Publish (dry run)
         if: needs.verify.outputs.dry-run == 'true'
@@ -232,10 +227,7 @@ jobs:
           ref: ${{ needs.verify.outputs.ref }}
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
+      - uses: jdx/mise-action@v5
 
       - name: Create GitHub Release
         env:

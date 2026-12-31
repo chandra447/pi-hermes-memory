@@ -9,6 +9,7 @@ import { SkillStore } from "../../src/store/skill-store.js";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
+import { rmTestDir } from "../helpers/cleanup.js";
 
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
@@ -32,7 +33,7 @@ async function makeStore(withProject = true): Promise<SkillStore> {
 
 async function cleanup(): Promise<void> {
   try {
-    await fs.rm(ROOT_DIR, { recursive: true, force: true });
+    await rmTestDir(ROOT_DIR);
   } catch {
     // ignore
   }
@@ -523,6 +524,20 @@ describe("skill discovery wording (issue #244)", () => {
       guidelines.some((g) => /Put the trigger signals a user would type in 'description'/.test(g)),
       "expected a guideline directing trigger signals to description",
     );
+
+    await cleanup();
+  });
+
+  it("scope docs do not promise that project skills are private", async () => {
+    const captured = await captureTool();
+    const text: string = captured.description;
+
+    // projectSkillsLocation: "repo" writes into the repository, so the scope
+    // docs must name both locations instead of equating project scope with the
+    // personal home store.
+    assert.match(text, /projectSkillsLocation/);
+    assert.match(text, /<worktreeTop>\/\.agents\/skills/);
+    assert.match(text, /committable, team-shared/);
 
     await cleanup();
   });

@@ -1,0 +1,57 @@
+name: Bug report
+description: Something behaves differently from what the specs or README say
+labels: [bug]
+body:
+  - type: dropdown
+    id: capability
+    attributes:
+      label: Capability
+      description: The area that misbehaves. `openspec/code-map.yaml` maps source files to these.
+      options:
+        - memory-store
+        - memory-search
+        - memory-commands
+        - session-indexing
+        - session-search
+        - session-flush
+        - skills
+        - background-review
+        - consolidation
+        - correction-detection
+        - content-safety
+        - prompt-injection
+        - standing-instructions
+        - project-scoping
+        - storage-migration
+        - configuration
+        - extension-lifecycle
+        - not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include the exact message if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: Quote the spec requirement or README line if you can find one.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: pi-hermes-memory, Pi, Node or Bun, and OS.
+    validations:
+      required: true

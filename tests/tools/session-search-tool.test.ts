@@ -6,11 +6,12 @@ import * as path from "node:path";
 import { registerSessionSearchTool } from "../../src/tools/session-search-tool.js";
 import { DatabaseManager } from "../../src/store/db.js";
 import { indexSession } from "../../src/store/session-indexer.js";
+import { rmTestDirSync } from "../helpers/cleanup.js";
 
 let ROOT_DIR = "";
 
 afterEach(() => {
-  if (ROOT_DIR) fs.rmSync(ROOT_DIR, { recursive: true, force: true });
+  if (ROOT_DIR) rmTestDirSync(ROOT_DIR);
   ROOT_DIR = "";
 });
 
@@ -34,6 +35,43 @@ describe("registerSessionSearchTool", () => {
     assert.doesNotMatch(schema, /markdown/);
     assert.match(schema, /"minimum":1/);
     assert.match(schema, /"maximum":20/);
+  });
+
+  it("marks hits and misses while coverage is partial without changing the query contract", async () => {
+    type Result = { details: { message?: string; partialCoverage?: boolean; outputChars?: number; count?: number }; content: { text: string }[] };
+    type Search = {
+      execute(id: string, args: { query: string }): Promise<Result>;
+      renderResult(result: Result, options: { expanded: boolean }, theme: object): { render(width: number): string[] };
+    };
+    let captured!: Search;
+    let partial = true;
+    const db = new DatabaseManager(makeSessionsDir());
+    try {
+      // Only the tool-registration hook is used by this isolated Pi host.
+      const host = { registerTool(def: Search) { captured = def; } } as unknown as Parameters<typeof registerSessionSearchTool>[0];
+      registerSessionSearchTool(host, db, undefined, {
+        isHistoryIncomplete: () => partial,
+      });
+      assert.equal((await captured.execute("bad", { query: " " })).details.message, "query is required");
+      const timestamp = "2026-07-11T00:00:00.000Z";
+      indexSession(db, {
+        id: "partial", project: "example", cwd: "/example", startedAt: timestamp, endedAt: null,
+        messages: [{ id: "msg", role: "user", content: "migration decision", timestamp }],
+      });
+      for (const query of ["migration", "absent"]) {
+        const result = await captured.execute("partial", { query });
+        assert.equal(result.details.partialCoverage, true);
+        assert.match(result.content[0].text, /History incomplete/);
+        assert.equal(result.details.outputChars, result.content[0].text.length);
+        assert.match(captured.renderResult(result, { expanded: false }, {}).render(100).join(""), /History incomplete/);
+      }
+      partial = false;
+      const result = await captured.execute("done", { query: "migration" });
+      assert.equal(result.details.count, 1);
+      assert.doesNotMatch(result.content[0].text, /History incomplete/);
+    } finally {
+      db.close();
+    }
   });
 
   it("clamps negative and fractional legacy limits before querying", async () => {

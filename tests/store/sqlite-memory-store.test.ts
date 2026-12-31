@@ -14,13 +14,16 @@ import {
   syncMemoryEntry,
   replaceSyncedMemories,
   removeSyncedMemories,
+  removeExactSyncedMemories,
   parseMarkdownMemoryEntry,
   formatFailureMemoryContent,
   reconcileMarkdownMemoryScope,
   reconcileMarkdownFailureScopes,
 } from '../../src/store/sqlite-memory-store.js';
 import { MemoryStore } from '../../src/store/memory-store.js';
+import { decodeMemoryEntry } from '../../src/store/memory-artifacts.js';
 import { MDSYNC_METADATA_KEY_PREFIX } from '../../src/constants.js';
+import { rmTestDirSync } from '../helpers/cleanup.js';
 
 function mdsyncKey(target: string, project: string | null): string {
   return MDSYNC_METADATA_KEY_PREFIX + JSON.stringify([target, project]);
@@ -67,7 +70,7 @@ describe('sqlite-memory-store', () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   describe('addMemory', () => {
@@ -199,6 +202,136 @@ describe('sqlite-memory-store', () => {
       assert.strictEqual(entries.length, 1);
       assert.strictEqual(entries[0].project, 'project-a');
       assert.doesNotMatch(entries[0].content, /Project: project-a/);
+    });
+
+    it('does not truncate an entry containing a literal metadata comment in its body (#364)', () => {
+      const body = "[example] Don't write a literal `<!-- created=... -->` in the body.";
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23 -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+
+      reconcileMarkdownFailureScopes(dbManager, [raw]);
+      const entries = getMemories(dbManager, { target: 'failure', project: null });
+      assert.strictEqual(entries.length, 1);
+      assert.strictEqual(entries[0].content, body);
+      assert.strictEqual(entries[0].created, '2026-12-14');
+      assert.strictEqual(entries[0].lastReferenced, '2026-12-23');
+    });
+
+    it('anchors metadata parsing to the trailing comment when body contains a full comment example (#364)', () => {
+      const body = '[example] Literal `<!-- created=2026-01-01, last=2026-01-02 -->` example.';
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23, project64=cHJvamVjdC1h -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+    });
+
+    it('handles same-line unclosed metadata comment markers in both parsers (#364)', () => {
+      const body = 'body <!-- created=foo';
+      const raw = `${body} <!-- created=2026-12-14, last=2026-12-23 -->`;
+
+      const parsed = parseMarkdownMemoryEntry(raw, 'failure');
+      assert.strictEqual(parsed.content, body);
+      assert.strictEqual(parsed.created, '2026-12-14');
+      assert.strictEqual(parsed.lastReferenced, '2026-12-23');
+
+      const decoded = decodeMemoryEntry(raw);
+      assert.strictEqual(decoded.text, body);
+      assert.strictEqual(decoded.created, '2026-12-14');
+      assert.strictEqual(decoded.lastReferenced, '2026-12-23');
+
+      const literalBody = "[example] Don't write a literal `<!-- created=... -->` in the body.";
+      const literalRaw = `${literalBody} <!-- created=2026-12-14, last=2026-12-23 -->`;
+      const decodedLiteral = decodeMemoryEntry(literalRaw);
+      assert.strictEqual(decodedLiteral.text, literalBody);
+      assert.strictEqual(decodedLiteral.created, '2026-12-14');
+      assert.strictEqual(decodedLiteral.lastReferenced, '2026-12-23');
+    });
+
+    it('sanitizes invalid dates on insert as well as update (#365)', () => {
+      const inserted = syncMemoryEntry(dbManager, {
+        content: 'fresh entry with invalid dates',
+        target: 'memory',
+        created: '... --> garbage',
+        lastReferenced: '2026-02-30',
+      });
+      assert.strictEqual(inserted.action, 'inserted');
+      assert.match(inserted.entry.created, /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(inserted.entry.lastReferenced, /^\d{4}-\d{2}-\d{2}$/);
+
+      const partialInvalid = syncMemoryEntry(dbManager, {
+        content: 'fresh entry with invalid last only',
+        target: 'memory',
+        created: '2026-12-14',
+        lastReferenced: 'not-a-date',
+      });
+      assert.strictEqual(partialInvalid.action, 'inserted');
+      assert.strictEqual(partialInvalid.entry.created, '2026-12-14');
+      assert.strictEqual(partialInvalid.entry.lastReferenced, '2026-12-14');
+    });
+
+    it('self-heals corrupted created/last_referenced dates and ignores invalid incoming dates (#365)', () => {
+      // Existing row has garbage created/last_referenced (e.g. from #364)
+      addMemory(
+        dbManager,
+        'healable entry',
+        'memory',
+        null,
+        null,
+        null,
+        null,
+        null,
+        '... --> garbage',
+        '~~~not-a-date',
+      );
+
+      const healed = syncMemoryEntry(dbManager, {
+        content: 'healable entry',
+        target: 'memory',
+        created: '2026-12-14',
+        lastReferenced: '2026-12-23',
+      });
+      assert.strictEqual(healed.action, 'existing');
+      assert.strictEqual(healed.entry.created, '2026-12-14');
+      assert.strictEqual(healed.entry.lastReferenced, '2026-12-23');
+
+      // Valid existing row must not be poisoned by invalid incoming dates
+      const guarded = syncMemoryEntry(dbManager, {
+        content: 'healable entry',
+        target: 'memory',
+        created: '... --> poisoned',
+        lastReferenced: '~~~poisoned',
+      });
+      assert.strictEqual(guarded.action, 'existing');
+      assert.strictEqual(guarded.entry.created, '2026-12-14');
+      assert.strictEqual(guarded.entry.lastReferenced, '2026-12-23');
+
+      // Both invalid falls back to a valid YYYY-MM-DD date (today)
+      addMemory(
+        dbManager,
+        'double-corrupt entry',
+        'memory',
+        null,
+        null,
+        null,
+        null,
+        null,
+        'bad-created',
+        'bad-last',
+      );
+      const fallback = syncMemoryEntry(dbManager, {
+        content: 'double-corrupt entry',
+        target: 'memory',
+        created: '2026-02-30',
+        lastReferenced: '2026-13-01',
+      });
+      assert.match(fallback.entry.created, /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(fallback.entry.lastReferenced, /^\d{4}-\d{2}-\d{2}$/);
     });
   });
 
@@ -670,6 +803,50 @@ describe('sqlite-memory-store', () => {
       assert.ok(all.some((entry) => entry.content === 'prefers pnpm over npm and bun when needed'));
     });
 
+    it('scopes replace and remove to the null project for global rows', () => {
+      addMemory(dbManager, 'shared token global');
+      addMemory(dbManager, 'shared token project', 'memory', 'project-a');
+
+      const replaced = replaceSyncedMemories(dbManager, 'shared token', {
+        content: 'updated token global',
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(replaced.matched, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'shared token project'));
+
+      addMemory(dbManager, 'exact token', 'memory', null);
+      addMemory(dbManager, 'exact token', 'memory', 'project-a');
+      const exactRemoved = removeExactSyncedMemories(dbManager, 'exact token', {
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(exactRemoved.removed, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'exact token'));
+
+      const removed = removeSyncedMemories(dbManager, 'shared token project', {
+        target: 'memory',
+        project: null,
+      });
+      assert.strictEqual(removed.removed, 0);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === 'project-a' && entry.content === 'shared token project'));
+
+      const projectReplaced = replaceSyncedMemories(dbManager, 'shared token project', {
+        content: 'updated token project',
+        target: 'memory',
+        project: 'project-a',
+      });
+      assert.strictEqual(projectReplaced.matched, 1);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === null && entry.content === 'updated token global'));
+
+      const projectRemoved = removeSyncedMemories(dbManager, 'shared token', {
+        target: 'memory',
+        project: 'project-a',
+      });
+      assert.strictEqual(projectRemoved.removed, 0);
+      assert.ok(getMemories(dbManager).some((entry) => entry.project === null && entry.content === 'updated token global'));
+    });
+
     it('normalizes pasted memory_search lines during remove matching', () => {
       addMemory(dbManager, '[correction] use pnpm — Failed: npm rewrote the lockfile', 'failure');
 
@@ -789,6 +966,111 @@ describe('sqlite-memory-store', () => {
       assert.ok(results.every((r) => r.target === 'memory'));
     });
 
+
+    it('recovers multi-term short-CJK queries through the final literal fallback', () => {
+      // Follow-up to #174 (#291): the dedicated short-CJK fallback only covers a
+      // query that is *entirely* one or two CJK characters. Terms that short are
+      // below the trigram window, so a query made of two of them reaches neither
+      // the implicit-AND search nor the OR broadened search — it must end in the
+      // same scoped literal fallback session search ends with.
+      addMemory(dbManager, '权限检查应在执行操作前完成。');
+      addMemory(dbManager, '漏洞修复后需要重新审查。');
+
+      const results = searchMemories(dbManager, '权限 漏洞');
+
+      assert.ok(results.some((r) => r.content.includes('权限检查')), 'first short-CJK term must be recovered');
+      assert.ok(results.some((r) => r.content.includes('漏洞修复')), 'second short-CJK term must be recovered');
+    });
+
+    it('applies project, target and limit on the multi-term literal fallback path', () => {
+      addMemory(dbManager, '权限检查应在执行操作前完成。', 'memory', 'project-a');
+      addMemory(dbManager, '漏洞修复后需要重新审查。', 'user');
+      addMemory(dbManager, '权限与漏洞都需要复查。');
+
+      const scopedProject = searchMemories(dbManager, '权限 漏洞', { project: 'project-a' });
+      assert.ok(scopedProject.length >= 1);
+      assert.ok(scopedProject.every((r) => r.project === 'project-a'));
+
+      const scopedTarget = searchMemories(dbManager, '权限 漏洞', { target: 'user' });
+      assert.ok(scopedTarget.length >= 1);
+      assert.ok(scopedTarget.every((r) => r.target === 'user'));
+
+      const limited = searchMemories(dbManager, '权限 漏洞', { limit: 1 });
+      assert.strictEqual(limited.length, 1);
+    });
+
+    it('keeps an explicit operator query with short CJK terms empty', () => {
+      addMemory(dbManager, '权限检查应在执行操作前完成。');
+
+      // An explicit AND is FTS5 syntax, not natural language: it keeps its exact
+      // result instead of degrading to the literal fallback, even though that
+      // fallback would match 权限. Mirrors the existing "should not broaden
+      // explicit operator queries" case for short CJK terms, which are the ones
+      // the new fallback would otherwise pick up.
+      const results = searchMemories(dbManager, '权限 AND nonexistent');
+
+      assert.deepStrictEqual(results, []);
+    });
+
+    it('applies target "project" on the multi-term literal fallback path', () => {
+      addMemory(dbManager, '权限检查应在执行操作前完成。', 'memory', 'project-a');
+      addMemory(dbManager, '漏洞修复后需要重新审查。', 'user', 'project-a');
+      addMemory(dbManager, '权限检查属于全局约定。');
+
+      // `project` is a virtual target: memories.target only stores memory/user/
+      // failure, and target: 'project' means "memory entries that belong to a
+      // project". Pushing it as a literal column value matches no row at all.
+      const results = searchMemories(dbManager, '权限 漏洞', { target: 'project' });
+
+      assert.ok(results.length >= 1);
+      assert.ok(results.every((r) => r.target === 'memory'));
+      assert.ok(results.every((r) => r.project === 'project-a'));
+    });
+
+    it('drops stop words from the multi-term literal fallback so they are not counted as hits', () => {
+      addMemory(dbManager, 'psdb 副本已经完成。');
+      addMemory(dbManager, 'this is fine');
+
+      // "is" is a stop word the FTS query drops, so it never determined a match
+      // there. The literal fallback used to keep it, which made every row
+      // containing "is" a hit and bumped hit_count for text the query was not
+      // about.
+      const results = searchMemories(dbManager, 'is ps db');
+
+      assert.ok(results.some((r) => r.content.includes('psdb')));
+      assert.ok(results.every((r) => !r.content.includes('this is fine')));
+      const row = dbManager
+        .getDb()
+        .prepare("SELECT hit_count FROM memories WHERE content = 'this is fine'")
+        .get() as { hit_count: number };
+      assert.strictEqual(Number(row.hit_count), 0);
+    });
+
+    it('does not turn a whitespace-only quoted phrase into a match-everything pattern', () => {
+      addMemory(dbManager, 'psdb 副本已经完成。');
+      addMemory(dbManager, '无关条目');
+
+      // A whitespace-only phrase trims to an empty LIKE pattern (`%%`), which
+      // matches every row and would make this last-resort search return the
+      // whole store.
+      const results = searchMemories(dbManager, '"   " ps db');
+
+      assert.ok(results.length >= 1);
+      assert.ok(results.every((r) => !r.content.includes('无关条目')));
+    });
+
+    it('bounds the literal fallback OR chain instead of failing on oversized queries', () => {
+      addMemory(dbManager, 'psdb 副本已经完成。');
+
+      // One OR'd LIKE per term: past SQLite's expression depth limit this throws
+      // instead of returning, and a term over SQLITE_MAX_LIKE_PATTERN_LENGTH
+      // (50 KB) makes the LIKE itself fail.
+      const manyTerms = Array.from({ length: 1200 }, (_, i) => `term${i}`).join(' ');
+      assert.doesNotThrow(() => searchMemories(dbManager, `ps db ${manyTerms}`));
+
+      const hugeTerm = 'x'.repeat(51_000);
+      assert.doesNotThrow(() => searchMemories(dbManager, `ps db ${hugeTerm}`));
+    });
 
     it('should match multi-word queries without requiring an exact phrase', () => {
       const results = searchMemories(dbManager, 'gpu issue');

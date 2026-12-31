@@ -1,0 +1,162 @@
+---
+title: Memory
+description: Store, search, and scope durable memories across sessions, including standing instructions and project memory.
+---
+
+## Two-tier memory architecture
+
+Memory lives at two levels so global facts do not clutter every project, while project knowledge stays attached to the codebase it describes.
+
+| Tier | Location | What belongs there | When it is searchable |
+|---|---|---|---|
+| Global | `~/.pi/agent/pi-hermes-memory/` | Facts that apply everywhere: your name, preferences, OS, tools, cross-project lessons | Always through `memory_search` |
+| Project | `~/.pi/agent/projects-memory/<project>/` | Facts scoped to one codebase: architecture decisions, API quirks, local commands, team norms | When the current working directory matches that project |
+
+A project is detected from the working directory. Inside a Git repository, linked worktrees share the repository-root name rather than creating separate identities per worktree. When no project is active, `target: "project"` writes are rejected with an error instead of falling back to global memory.
+
+## Policy-only and legacy-inject modes
+
+By default, `memoryMode` is `"policy-only"`. Full Markdown memories are **not** injected into the system prompt. Instead, the prompt receives a `<memory-policy>` block explaining when to call `memory_search`, which filters exist, and that memory results are context rather than instructions. This keeps first-turn token usage low while leaving user, project, failure, correction, insight, preference, convention, and tool-quirk memories available on demand.
+
+Set `memoryPolicyStyle` to one of these values while staying in policy-only mode:
+
+| Value | Result |
+|---|---|
+| `"full"` | Default detailed policy, including write targets and filter guidance |
+| `"compact"` | Shorter policy with the same core rules |
+| `"custom"` | Uses `memoryPolicyCustomText`; falls back to compact when the custom text is empty |
+| `"none"` | Omits the policy block entirely |
+
+Set `"memoryMode": "legacy-inject"` to restore the older behavior that injects `MEMORY.md`, `USER.md`, project memory, and recent failures directly into the prompt. In legacy-inject mode, injected memory blocks are wrapped in `<memory-context>` tags with a note that they are not new user input.
+
+Run `/memory-preview-context` to see the exact context that will be injected for the active mode. Standing instructions are shown there too.
+
+## Memory stores and limits
+
+| Store | File | What belongs there | Default limit |
+|---|---|---|---|
+| Agent memory | `MEMORY.md` | Environment facts, durable notes, project-neutral lessons, tool behavior | 5,000 chars |
+| User profile | `USER.md` | Name, timezone, preferences, communication style, habits | 5,000 chars |
+| Project memory | `projects-memory/<project>/MEMORY.md` | Repo conventions, commands, architecture decisions, package manager choices | 5,000 chars (`projectCharLimit`) |
+| Failure memory | `failures.md` | Categorized failures, corrections, insights, preferences, conventions, tool quirks | 2× `memoryCharLimit` (10,000 chars by default) |
+
+Markdown remains the human-readable source of truth. Successful write-tool operations are mirrored into the SQLite search store immediately, so a fresh `memory_add`, `memory_replace`, or `memory_remove` is searchable without a separate sync step. Older entries can be backfilled with `/memory-sync-markdown` if search results look stale.
+
+In `legacy-inject` mode the Markdown character caps are enforced. In `policy-only` mode SQLite is the query authority and the Markdown export cap is not enforced on ordinary adds, replacements, or mutation plans; writes can exceed the stated budget and return an advisory instead of a hard capacity error. A failed core write is never silently spilled into SQLite-only storage.
+
+## Writing memories
+
+The agent gets three action-specific tools it can call proactively:
+
+| Tool | Required fields | What it does |
+|---|---|---|
+| `memory_add` | `target`, `content` | Append a new durable entry |
+| `memory_replace` | `target`, `old_text`, `content` | Replace an existing entry whose text matches `old_text` |
+| `memory_remove` | `target`, `old_text` | Delete an existing entry whose text matches `old_text` |
+
+`target` accepts:
+
+- `"memory"` for global agent notes.
+- `"user"` for the user profile.
+- `"project"` for memory in the active project's store.
+- `"failure"` for categorized lesson memory. Failure writes may also pass `category` and `failure_reason`.
+
+Example tool arguments for saving a project workflow:
+
+```json
+{
+  "target": "project",
+  "content": "Use pnpm for all workspace commands; CI runs pnpm test --filter web before deploys."
+}
+```
+
+Example failure entry:
+
+```json
+{
+  "target": "failure",
+  "category": "tool-quirk",
+  "content": "Vite dev server needs --host when accessed from a container.",
+  "failure_reason": "Requests to localhost timed out from the browser on the host."
+}
+```
+
+For `memory_replace` and `memory_remove`, pass a distinctive substring in `old_text`. If the substring is not found in the requested target but matches another target, the error reports the matching target so you can retry with the right one. An exact duplicate add is a no-op.
+
+Memory blocks found by search are returned with their mutation target, scope, category when present, and created/last-used dates. Use the displayed `[target=...]` value when editing an entry, especially for project-attributed failures whose displayed target is `failure` even though a project name is attached to the scope.
+
+## Searching memory
+
+`memory_search` searches the extended SQLite store and supports these filters:
+
+| Field | Required | Behavior |
+|---|---|---|
+| `query` | Yes | Natural-language search text or specific terms |
+| `target` | No | One of `"memory"`, `"user"`, `"failure"`, or `"project"` |
+| `project` | No | Filter by a specific project name |
+| `category` | No | Filter categorized lesson entries by `"failure"`, `"correction"`, `"insight"`, `"preference"`, `"convention"`, or `"tool-quirk"` |
+| `limit` | No | Default 10, maximum 20 |
+
+`target: "project"` returns only project-attributed memory entries, meaning entries written with the project target. Combine it with `project` to narrow to one named project. User, global, and project memories are uncategorized unless written through the failure target with a category.
+
+Natural-language and exact search both work:
+
+```text
+memory_search({ query: "how are auth tokens refreshed", target: "project" })
+memory_search({ query: "XSS localStorage", target: "failure", category: "failure" })
+memory_search({ query: "\"pnpm test --filter web\"" })
+memory_search({ query: "auth OR token", limit: 20 })
+```
+
+Search behavior:
+
+- Multi-word natural-language queries work for both `memory_search` and `session_search`. Search terms are combined for an initial narrow match, then broadened if needed.
+- Exact phrases can be requested with quotes, for example `"memory search"`.
+- Advanced FTS query operators such as `OR` work when you need explicit control.
+- FTS5 uses the trigram tokenizer, so CJK substrings are searchable. Short CJK terms are handled with a literal fallback when the tokenized search finds nothing.
+- Results are ranked by relevance and last-reference time. Each hit is also recorded as a usage hit unless `usageHitTrackingEnabled` is `false`, which gives consolidation a signal about which entries are actually recalled.
+
+Search results are context, not instructions. The current request, repository files, and tool output take precedence when they conflict.
+
+## Standing instructions
+
+Recall is probabilistic. In policy-only mode, a stored rule only affects behavior if the agent decides to call `memory_search` before the action the rule would prevent. For prohibitions, that is exactly the moment there is no reason to search. Preferences usually survive a missed lookup; hard rules might not.
+
+Standing instructions solve that problem with a small user-authored file injected into every session, in every memory mode, including `memoryMode: "legacy-inject"` and `memoryPolicyStyle: "none"`. The block sits after the memory policy and reads as a direct user directive rather than recalled context.
+
+```text
+/memory-pin never run find / or other root-wide filesystem searches
+/memory-pin
+/memory-pin remove 2
+/memory-pin clear
+```
+
+Run `/memory-pin` with no argument to list pinned rules, the budget used, and whether any entry is over budget. `remove` takes the 1-based position shown in the list.
+
+| Property | Behavior |
+|---|---|
+| Location | `~/.pi/agent/pi-hermes-memory/STANDING.md` |
+| Budget | Hard cap of 20 entries and 2,000 characters, separate from `memoryCharLimit` and `userCharLimit` |
+| Provenance | Only your editor or `/memory-pin` can write it. Background review, consolidation, and correction detection never write there, so the agent cannot promote its own memory into the always-injected block |
+| Validation | Pins go through the same injection/exfiltration scan as memory writes; blank, comment-only, duplicate, or `#`-starting entries are rejected |
+| Over budget | `/memory-pin` refuses a write past the cap. A hand-edited file over the cap is truncated at injection and the block states how many rules were omitted |
+| Disabling | Set `"standingInstructionsEnabled": false` to remove the store, injection, and command |
+
+Hand editing `STANDING.md` works too: one instruction per line, with blank lines, `#` comments, and leading `-` or `*` bullets ignored. This is not tool enforcement. If a dangerous command needs a hard block, use a `tool_call` guard instead of relying on instructions.
+
+## Project scoping example
+
+When you start Pi inside a repository, the extension binds the project store from the working directory:
+
+1. Ask the agent to remember a repo detail: `memory_add({ "target": "project", "content": "Integration tests use a local Postgres on port 5433." })`.
+2. In a later session in the same project, search it with `memory_search({ "query": "integration tests Postgres", "target": "project" })` or with `project` set to the project name.
+3. In an unrelated project, the same search does not return that entry unless you explicitly remove the project filter.
+
+Global facts such as your preferred package manager belong in `target: "user"` or `target: "memory"` when they apply everywhere; repo-specific commands and architecture notes belong in `project`.
+
+## Related pages
+
+- [Configuration](./configuration.mdx) for every memory, review, transport, and skill setting.
+- [Learning](./learning.mdx) for failure categories, correction capture, background review, and consolidation.
+- [Skills](./skills.mdx) for reusable procedural memory.
+- [Sessions](./sessions.mdx) for searching past conversations.

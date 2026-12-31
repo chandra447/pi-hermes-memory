@@ -6,6 +6,7 @@ import {
   createSharedToolResultRenderer,
   type SharedOutputView,
 } from "../../src/tools/shared-output-view.js";
+import { assertPiTuiAccepts } from "../helpers/pi-tui-render.js";
 import {
   memoryResultView,
   searchResultView,
@@ -358,5 +359,41 @@ describe("tool-specific summaries", () => {
       /Saved · target: failure · category: tool-quirk · 16 entries · 92% — 9271\/10000 chars/,
     );
     assert.doesNotMatch(collapsed, /^failure:/);
+  });
+
+  it("renders emoji results without exceeding the real Pi TUI viewport", () => {
+    const backgroundOpen = "\x1b[48;2;40;50;40m";
+    const theme = {
+      fg: (_color: string, text: string): string => text,
+      getBgAnsi: (_color: string): string => backgroundOpen,
+    } as any;
+    for (const expanded of [false, true]) {
+      const box = new Box(1, 1, (text: string) => `${backgroundOpen}${text}\x1b[49m`);
+      box.addChild(createSharedToolResultRenderer()(
+        result("✅✅✅✅✅✅✅✅✅✅ 世界 checkbox"),
+        { expanded, isPartial: false },
+        theme,
+        { isError: false },
+      ));
+      assertPiTuiAccepts(box, 40);
+    }
+  });
+
+  it("renders expanded wide ANSI text as padded rows within the viewport", () => {
+    const width = 12;
+    const theme = {
+      fg: (_color: string, text: string): string => text,
+      getBgAnsi: (_color: string): string => "",
+    } as any;
+    const component = createSharedToolResultRenderer()(
+      result("第一行 世界世界\x1b[0m继续"),
+      { expanded: true, isPartial: false },
+      theme,
+      { isError: false },
+    );
+    const rows = component.render(width);
+    assert.equal(rows.length, 2);
+    for (const row of rows) assert.equal(visibleWidth(row), width);
+    assert.deepEqual(rows.map((row) => stripAnsi(row).trim()), ["第一行 世界", "世界继续"]);
   });
 });

@@ -3,10 +3,10 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "../store/memory-store.js";
-import { DatabaseManager } from "../store/db.js";
-import { getMemoryUsageSignals, type MemoryUsageSignal } from "../store/sqlite-memory-store.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import { MemoryStore } from "../store/memory-store.ts";
+import { DatabaseManager } from "../store/db.ts";
+import { getMemoryUsageSignals, type MemoryUsageSignal } from "../store/sqlite-memory-store.ts";
+import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 
 /** Entries shown in the usage section's top-recalled list. */
 const USAGE_TOP_ENTRIES = 5;

@@ -112,6 +112,49 @@ describe("registerStandingPinCommand", () => {
     assert.match(lastMessage().message, /Removed all 1 standing instructions/);
   });
 
+  it("pins natural-language instructions that start with clear, remove, or list", async () => {
+    const { command, store, ctx, lastMessage } = setup();
+    await command.conf.handler("never run rm -rf /", ctx);
+    await command.conf.handler("always run unit tests", ctx);
+
+    await command.conf.handler("clear the build cache before running tests", ctx);
+    assert.deepStrictEqual(store.list(), [
+      "never run rm -rf /",
+      "always run unit tests",
+      "clear the build cache before running tests",
+    ]);
+    assert.strictEqual(lastMessage().severity, "info");
+    assert.match(lastMessage().message, /Pinned standing instruction 3:/);
+
+    await command.conf.handler("remove 2 old backups before rotating", ctx);
+    assert.deepStrictEqual(store.list(), [
+      "never run rm -rf /",
+      "always run unit tests",
+      "clear the build cache before running tests",
+      "remove 2 old backups before rotating",
+    ]);
+
+    await command.conf.handler("list changed files before committing", ctx);
+    assert.deepStrictEqual(store.list(), [
+      "never run rm -rf /",
+      "always run unit tests",
+      "clear the build cache before running tests",
+      "remove 2 old backups before rotating",
+      "list changed files before committing",
+    ]);
+  });
+
+  it("still warns when remove is called without a position", async () => {
+    const { command, store, ctx, lastMessage } = setup();
+    await command.conf.handler("only rule", ctx);
+
+    await command.conf.handler("remove", ctx);
+
+    assert.deepStrictEqual(store.list(), ["only rule"]);
+    assert.strictEqual(lastMessage().severity, "warning");
+    assert.match(lastMessage().message, /between 1 and 1/);
+  });
+
   it("surfaces a blocked pin as a warning and stores nothing", async () => {
     const { command, store, ctx, lastMessage } = setup();
 

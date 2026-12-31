@@ -1,4 +1,4 @@
-import { DatabaseManager } from './db.js';
+import { DatabaseManager } from './db.ts';
 import {
   buildFallbackFts5Query,
   buildNaturalLanguageFallbackQuery,
@@ -7,7 +7,7 @@ import {
   isFts5QueryError,
   normalizeFts5Query,
   normalizeNaturalLanguageFts5Query,
-} from './fts-query.js';
+} from './fts-query.ts';
 
 /**
  * Search result from session history.

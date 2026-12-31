@@ -6,13 +6,14 @@ import * as assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { registerMemoryTool } from "../../src/tools/memory-tool.js";
-import { buildChildPiPromptArgs } from "../../src/handlers/pi-child-process.js";
-import { MemoryStore } from "../../src/store/memory-store.js";
-import { DatabaseManager } from "../../src/store/db.js";
-import { getMemories, searchMemories, syncMemoryEntry } from "../../src/store/sqlite-memory-store.js";
-import { ENTRY_DELIMITER, MEMORY_FILE, MEMORY_WRITE_TOOL_NAMES } from "../../src/constants.js";
+import { registerMemoryTool } from "../../src/tools/memory-tool.ts";
+import { buildChildPiPromptArgs } from "../../src/handlers/pi-child-process.ts";
+import { MemoryStore } from "../../src/store/memory-store.ts";
+import { DatabaseManager } from "../../src/store/db.ts";
+import { getMemories, searchMemories, syncMemoryEntry } from "../../src/store/sqlite-memory-store.ts";
+import { ENTRY_DELIMITER, MEMORY_FILE, MEMORY_WRITE_TOOL_NAMES } from "../../src/constants.ts";
 import { Value } from "typebox/value";
+import { rmTestDirSync } from "../helpers/cleanup.ts";
 
 describe("registerMemoryTool", () => {
   let tmpDir: string;
@@ -25,7 +26,7 @@ describe("registerMemoryTool", () => {
 
   afterEach(() => {
     dbManager.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmTestDirSync(tmpDir);
   });
 
   it("registers action-specific memory tools with required parameters", () => {
@@ -70,6 +71,7 @@ describe("registerMemoryTool", () => {
     // unable to write memory with nothing to tell you. This test fails on
     // any such drift instead.
     assert.deepStrictEqual(allowlist, [...MEMORY_WRITE_TOOL_NAMES]);
+    assert.ok(!allowlist.includes("memory_patch"), "patch is interactive only");
     const registeredNames = registeredTools.map((tool) => tool.name);
     for (const name of allowlist) {
       assert.ok(
@@ -727,6 +729,22 @@ describe("registerMemoryTool", () => {
     );
   });
 
+  it("documents that memory_replace content must include the whole existing entry", () => {
+    const registeredTools: Record<string, any> = {};
+    const mockPi = {
+      registerTool: (definition: any) => {
+        registeredTools[definition.name] = definition;
+      },
+    } as unknown as ExtensionAPI;
+
+    registerMemoryTool(mockPi, {} as MemoryStore, null);
+
+    const replaceTool = registeredTools.memory_replace;
+    assert.match(replaceTool.description, /content MUST contain the ENTIRE existing entry verbatim/);
+    assert.match(replaceTool.description, /memory_remove \+ memory_add/);
+    assert.match(replaceTool.parameters.properties.content.description, /entire existing entry verbatim/);
+  });
+
   it("execute delegates remove to store.remove", async () => {
     let capturedResult: any;
     let removeArgs: any;
@@ -791,9 +809,13 @@ describe("registerMemoryTool", () => {
     } as unknown as MemoryStore;
 
     registerMemoryTool(mockPi, mockStore, null);
-    await capturedResult.execute("tc-1", { target: "memory", old_text: "old fragment", new_text: "new fragment" }, undefined as any, undefined as any, undefined as any);
-
-    assert.deepStrictEqual(patchArgs, ["memory", "old fragment", "new fragment"], "should pass target, old_text, new_text to store.patch");
+    const signal = new AbortController().signal;
+    await capturedResult.execute("tc-1", { target: "memory", old_text: "old fragment", new_text: "new fragment" }, signal);
+    assert.deepStrictEqual(patchArgs.slice(0, 3), ["memory", "old fragment", "new fragment"]);
+    assert.equal(patchArgs[3], signal);
+    registerMemoryTool(mockPi, {} as MemoryStore, mockStore);
+    await capturedResult.execute("tc-2", { target: "project", old_text: "old", new_text: "new" }, signal);
+    assert.deepStrictEqual(patchArgs, ["project", "old", "new", signal]);
   });
 
   it("binds project identity from execute ctx.cwd instead of a factory snapshot", async () => {

@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { DEFAULT_PROJECTS_MEMORY_DIR } from "./constants.js";
+import { DEFAULT_PROJECTS_MEMORY_DIR } from "./constants.ts";
 
 export const AGENT_ROOT = resolveAgentRoot();
 

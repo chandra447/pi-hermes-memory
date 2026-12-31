@@ -1,4 +1,4 @@
-import type { MemoryStore } from "./store/memory-store.js";
+import type { MemoryStore } from "./store/memory-store.ts";
 
 export type ProjectStoreRef = MemoryStore | null | (() => MemoryStore | null);
 export type ProjectNameRef = string | null | (() => string | null | undefined);

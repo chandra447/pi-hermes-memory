@@ -8,12 +8,15 @@ import assert from "node:assert/strict";
 import { MEMORY_WRITE_TOOL_NAMES } from "../../src/constants.js";
 import {
   buildChildPiPromptArgs,
+  buildIsolatedChildPiPromptArgs,
   cleanChildStderr,
   detectAuthAdapterExtensionPaths,
   execChildPrompt,
+  execIsolatedChildPrompt,
   inheritedExtensionArgs,
   isMemoryChildProcess,
   MEMORY_CHILD_ENV_VAR,
+  canRunMemoryChild,
   resolveChildPiInvocation,
   resolveWatchedChildPiInvocation,
 } from "../../src/handlers/pi-child-process.js";
@@ -453,6 +456,31 @@ describe("resolveChildPiInvocation", () => {
   });
 });
 
+describe("canRunMemoryChild", () => {
+  const cases: Array<[string, Parameters<typeof canRunMemoryChild>[0], boolean]> = [
+    ["a script host", { platform: "linux", argv: ["/usr/bin/node", "/usr/lib/pi/dist/cli.js"] }, true],
+    ["no entry path", { platform: "linux", argv: ["/usr/bin/node"] }, true],
+    ["a compiled host", { platform: "darwin", argv: ["bun", "/$bunfs/root/omp-darwin-arm64"] }, false],
+    ["a compiled Windows host", { platform: "win32", argv: ["bun", "B:\\~BUN\\root\\omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["a compiled Windows host with forward slashes", { platform: "win32", argv: ["bun", "B:/~BUN/root/omp.exe"], piCliPath: "C:\\pi\\cli.js" }, false],
+    ["Windows with a Pi CLI", { platform: "win32", argv: ["node.exe", "C:\\pi\\cli.js"], piCliPath: "C:\\pi\\cli.js" }, true],
+  ];
+  for (const [name, options, expected] of cases) {
+    it(`is ${expected} for ${name}`, () => assert.strictEqual(canRunMemoryChild(options), expected));
+  }
+
+  it("is false on Windows when no Pi CLI can be resolved", () => {
+    const originalPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      assert.strictEqual(canRunMemoryChild({ platform: "win32", argv: ["node.exe"], piCliPath: null }), false);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
+});
+
 describe("execChildPrompt", () => {
   it("runs child Pi behind a hard process-tree watchdog", async () => {
     const calls: Array<{ cmd: string; args: string[]; timeout?: number }> = [];
@@ -468,7 +496,7 @@ describe("execChildPrompt", () => {
     assert.match(calls[0].args[0].replaceAll("\\", "/"), /child-process-watchdog\.mjs$/);
     assert.equal(calls[0].args[1], "30000");
     assert.match(calls[0].args[2], /cancel$/);
-    assert.equal(calls[0].args[3], "pi");
+    assert.equal(calls[0].args[3], resolveChildPiInvocation([]).command);
     assert.equal(calls[0].timeout, 35000);
   });
 
@@ -673,7 +701,10 @@ describe("execChildPrompt", () => {
         assert.match(promptArg, /^@/);
         promptPath = promptArg.slice(1);
         assert.equal(await fs.readFile(promptPath, "utf-8"), secret);
-        assert.equal((await fs.stat(promptPath)).mode & 0o777, 0o600);
+        // Windows ignores POSIX permission bits and reports synthetic modes.
+        if (process.platform !== "win32") {
+          assert.equal((await fs.stat(promptPath)).mode & 0o777, 0o600);
+        }
         return { code: 0, stdout: "ok", stderr: "" };
       },
     };
@@ -1044,5 +1075,138 @@ describe("cleanChildStderr", () => {
 
   it("returns an empty string when stderr is absent", () => {
     assert.equal(cleanChildStderr(), "");
+  });
+});
+
+describe("isolated proposal child", () => {
+  const ISOLATION_ARGS = [
+    "--no-extensions",
+    "--no-tools",
+    "--exclude-tools", "mcp__*",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+    "--no-approve",
+  ];
+
+  it("builds a tool-free, extension-free argv without Hermes, adapters or memory tools", () => {
+    const args = buildIsolatedChildPiPromptArgs("proposal prompt", {});
+    assert.deepStrictEqual(args, ["-p", "--no-session", ...ISOLATION_ARGS, "proposal prompt"]);
+    assert.equal(args.includes("-e"), false);
+    assert.equal(args.includes(OWN_EXTENSION_PATH), false);
+    assert.equal(args.includes("--tools"), false);
+    assert.ok(!args.some((arg) => DETECTED_ADAPTER_ARGS.includes(arg)));
+  });
+
+  it("passes configured model and thinking overrides but ignores configured extension paths", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-isolated-ext-"));
+    const adapterPath = path.join(dir, "adapter.ts");
+    await fs.writeFile(adapterPath, "export default () => {};");
+    try {
+      const args = buildIsolatedChildPiPromptArgs("prompt", {
+        llmModelOverride: "openrouter/deepseek/deepseek-v4-flash",
+        childExtensionPaths: [adapterPath],
+      });
+      assert.deepStrictEqual(args.slice(0, 6), [
+        "-p", "--no-session", "--model", "openrouter/deepseek/deepseek-v4-flash", "--thinking", "off",
+      ]);
+      assert.ok(args.includes("--no-extensions"));
+      assert.ok(args.includes("--no-tools"));
+      assert.equal(args.includes("-e"), false);
+      assert.equal(args.includes(adapterPath), false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs behind the watchdog, writes a private prompt file and cleans it up", async () => {
+    let promptPath = "";
+    let promptContent = "";
+    let promptMode = 0;
+    let timeout: number | undefined;
+    let cwd: string | undefined;
+    const pi = {
+      exec: async (cmd: string, args: string[], options: { timeout?: number; cwd?: string }) => {
+        assert.equal(cmd, process.execPath);
+        assert.equal(args[0]?.replaceAll("\\", "/").endsWith("child-process-watchdog.mjs"), true);
+        assert.equal(args[1], "30000");
+        timeout = options.timeout;
+        cwd = options.cwd;
+        const logical = logicalChildArgs({ cmd, args });
+        assert.deepStrictEqual(logical.slice(0, 2 + ISOLATION_ARGS.length), ["-p", "--no-session", ...ISOLATION_ARGS]);
+        const reference = logical.at(-1) ?? "";
+        assert.match(reference, /^@/);
+        promptPath = reference.slice(1);
+        promptContent = await fs.readFile(promptPath, "utf-8");
+        promptMode = (await fs.stat(promptPath)).mode & 0o777;
+        return { code: 0, stdout: '{"operations":[]}', stderr: "" };
+      },
+    };
+    // Test stub only implements the exec surface this helper calls.
+    const stub = pi as unknown as Parameters<typeof execIsolatedChildPrompt>[0];
+
+    const result = await execIsolatedChildPrompt(stub, "isolated prompt", {}, { timeoutMs: 30000 });
+
+    assert.equal(result.code, 0);
+    assert.equal(promptContent, "isolated prompt");
+    assert.equal(timeout, 35000);
+    assert.equal(cwd, path.dirname(promptPath));
+    if (process.platform !== "win32") assert.equal(promptMode, 0o600);
+    await assert.rejects(fs.access(promptPath), { code: "ENOENT" });
+  });
+
+  it("cancels through the watchdog cancel file without aborting its process", async () => {
+    const abortController = new AbortController();
+    let cancelPath = "";
+    const pi = {
+      exec: async (_cmd: string, args: string[], options: { signal?: AbortSignal }) => {
+        cancelPath = args[2] ?? "";
+        assert.equal(options.signal, undefined);
+        abortController.abort();
+        const deadline = Date.now() + 1000;
+        while (Date.now() < deadline) {
+          try {
+            await fs.access(cancelPath);
+            return { code: 143, stderr: "child cancelled" };
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        }
+        assert.fail("abort did not notify the watchdog");
+      },
+    };
+    const stub = pi as unknown as Parameters<typeof execIsolatedChildPrompt>[0];
+
+    const result = await execIsolatedChildPrompt(stub, "cancel isolated", {}, {
+      signal: abortController.signal,
+      timeoutMs: 30000,
+    });
+
+    assert.equal(result.code, 143);
+    await assert.rejects(fs.access(cancelPath), { code: "ENOENT" });
+  });
+
+  it("does not retry an isolated child on model-resolution failure", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const pi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push({ cmd, args });
+        return { code: 1, stdout: "", stderr: "model not found" };
+      },
+    };
+    const stub = pi as unknown as Parameters<typeof execIsolatedChildPrompt>[0];
+
+    const result = await execIsolatedChildPrompt(stub, "hello", {
+      llmModelOverride: "missing/model",
+    }, { timeoutMs: 30000 });
+
+    assert.equal(result.code, 1);
+    assert.equal(calls.length, 1, "isolated proposal child must not make an uncounted override retry");
+    const logical = logicalChildArgs(calls[0]!);
+    assert.deepStrictEqual(logical.slice(0, 6), [
+      "-p", "--no-session", "--model", "missing/model", "--thinking", "off",
+    ]);
+    assert.ok(logical.includes("--no-extensions"));
+    assert.ok(logical.includes("--no-tools"));
   });
 });

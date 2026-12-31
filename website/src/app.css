@@ -1,0 +1,56 @@
+@import "@fumapress/astro/css/default.css";
+@import "@fontsource-variable/dm-sans";
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource/ibm-plex-mono/latin-500.css";
+@import "./components/system-map.css";
+
+:root {
+  --display: 'Space Grotesk Variable',sans-serif;
+  --mono: 'IBM Plex Mono',monospace;
+  --color-fd-background: #faf9f3;
+  --color-fd-foreground: #102d37;
+  --color-fd-primary: #006c58;
+  --color-fd-primary-foreground: #fff;
+  --color-fd-muted-foreground: #486164;
+  --color-fd-border: #d5dfd8;
+  --color-fd-muted: #f0f3ec;
+  --color-fd-secondary: #e9f1e9;
+  --color-fd-secondary-foreground: #143936;
+  --color-fd-card: #fffef9;
+  --color-fd-card-foreground: #173636;
+  --color-fd-popover: #fffef9;
+  --color-fd-popover-foreground: #102d37;
+  --color-fd-accent: #d6f2e7;
+  --color-fd-accent-foreground: #075646;
+  --color-fd-ring: #00856d;
+}
+:root.dark {
+  --color-fd-background: #0c1b22;
+  --color-fd-foreground: #f3f4e9;
+  --color-fd-primary: #6be0b4;
+  --color-fd-primary-foreground: #102d37;
+  --color-fd-muted-foreground: #a9c2c1;
+  --color-fd-border: #29434a;
+  --color-fd-muted: #122a31;
+  --color-fd-secondary: #1a363b;
+  --color-fd-secondary-foreground: #d7ede3;
+  --color-fd-card: #11272e;
+  --color-fd-card-foreground: #e3f5eb;
+  --color-fd-popover: #122a31;
+  --color-fd-popover-foreground: #e3f5eb;
+  --color-fd-accent: #164739;
+  --color-fd-accent-foreground: #9bf5cc;
+  --color-fd-ring: #6be0b4;
+}
+body {font-family:'DM Sans Variable',sans-serif;background:var(--color-fd-background);color:var(--color-fd-foreground)}
+h1,h2,h3 {font-family:var(--display);letter-spacing:-.035em;text-wrap:balance}
+code,pre {font-family:var(--mono)}
+#nd-sidebar {background:var(--color-fd-muted)}
+#nd-sidebar a[data-active=true] {background:var(--color-fd-accent);color:var(--color-fd-accent-foreground);box-shadow:inset 3px 0 var(--color-fd-primary)}
+#nd-page h1 {color:var(--color-fd-primary);font-size:clamp(2rem,4vw,3rem);line-height:1.05}
+.prose a {text-underline-offset:4px;text-decoration-color:var(--color-fd-primary)}
+.prose table {font-size:.9rem}
+.prose :where(td,th) {overflow-wrap:anywhere;min-width:8rem}
+.prose img {border-radius:16px}
+.prose h2 {margin-top:2em}
+.prose h2:before {content:'';display:inline-block;width:.6rem;height:.6rem;background:#ec9942;border-radius:2px;margin-right:.65rem;transform:rotate(45deg) translateY(-3px)}
