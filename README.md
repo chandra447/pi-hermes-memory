@@ -42,6 +42,12 @@ Ask the agent to remember something, start a new session and ask for it back. Re
 | 🛡️ **Content scanning** | Secrets and prompt-injection patterns are blocked before anything is stored. [Storage and privacy](https://chandra447.github.io/pi-hermes-memory/storage/) |
 | 💾 **Local only** | Everything lives under `~/.pi/agent/`. Nothing is sent anywhere except the model calls Pi already makes. |
 
+In an interactive session, use `memory_patch` to edit one fact without resending the entry.
+For example, `{"target":"project","old_text":"npm test","new_text":"pnpm test"}` changes only the matching fragment.
+The match must be unique, including across lines and overlapping occurrences. An empty `new_text` deletes the fragment;
+use `memory_remove` for a whole entry. Ambiguous edits, entry separators and duplicate results are refused.
+If another writer changes the matched entry, read it again before retrying. Background maintenance tools are unchanged.
+
 All commands and settings are in the [command reference](https://chandra447.github.io/pi-hermes-memory/commands/) and [configuration reference](https://chandra447.github.io/pi-hermes-memory/configuration/).
 
 ## Pairs well with pi-shake

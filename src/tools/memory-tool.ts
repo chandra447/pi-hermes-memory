@@ -1,6 +1,6 @@
 /**
  * Memory write tools — registers the LLM-callable memory_add, memory_replace,
- * and memory_remove tools.
+ * memory_remove, and interactive memory_patch tools.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -21,7 +21,7 @@ import {
 import { MEMORY_TOOL_DESCRIPTION, MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 import type { MemoryCategory, MemoryResult } from "../types.ts";
-import { normalizeMemoryLookupText } from "../store/memory-lookup.ts";
+import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "../store/memory-lookup.ts";
 import { createSharedToolResultRenderer } from "./shared-output-view.ts";
 import { memoryResultView } from "./tool-result-views.ts";
 
@@ -73,18 +73,16 @@ function sqliteTargetFor(rawTarget: "memory" | "user" | "project" | "failure"): 
 }
 
 function matchingMutationTargets(
-  oldText: string,
+  lookups: string[],
   store: MemoryStore,
   projectStore: MemoryStore | null,
 ): Array<"memory" | "user" | "failure" | "project"> {
-  const lookup = normalizeMemoryLookupText(oldText);
-  if (!lookup) return [];
-
+  const matches = (entry: string) => lookups.some((lookup) => lookup.trim() && entry.includes(lookup));
   const targets: Array<"memory" | "user" | "failure" | "project"> = [];
-  if (store.getMemoryEntries().some((entry) => entry.includes(lookup))) targets.push("memory");
-  if (store.getUserEntries().some((entry) => entry.includes(lookup))) targets.push("user");
-  if (store.getAllFailureEntries().some((entry) => entry.includes(lookup))) targets.push("failure");
-  if (projectStore?.getMemoryEntries().some((entry) => entry.includes(lookup))) targets.push("project");
+  if (store.getMemoryEntries().some(matches)) targets.push("memory");
+  if (store.getUserEntries().some(matches)) targets.push("user");
+  if (store.getAllFailureEntries().some(matches)) targets.push("failure");
+  if (projectStore?.getMemoryEntries().some(matches)) targets.push("project");
   return targets;
 }
 
@@ -94,10 +92,12 @@ function addWrongTargetHint(
   oldText: string,
   store: MemoryStore,
   projectStore: MemoryStore | null,
+  isPatch: boolean,
 ): MemoryResult {
   if (result.success || !result.error?.startsWith("No entry matched")) return result;
 
-  const alternatives = matchingMutationTargets(oldText, store, projectStore)
+  const lookups = isPatch ? [oldText, stripPatchSearchPrefix(oldText)] : [normalizeMemoryLookupText(oldText)];
+  const alternatives = matchingMutationTargets(lookups, store, projectStore)
     .filter((target) => target !== rawTarget);
   if (alternatives.length === 0) return result;
 
@@ -268,12 +268,13 @@ function degradedRepairMessage(result: { degraded?: boolean; degradedReason?: st
     : null;
 }
 
-type MemoryAction = "add" | "replace" | "remove";
+type MemoryAction = "add" | "replace" | "remove" | "patch";
 
 type MemoryToolParams = {
   target: "memory" | "user" | "project" | "failure";
   content?: string;
   old_text?: string;
+  new_text?: string;
   category?: MemoryCategory;
   failure_reason?: string;
 };
@@ -317,7 +318,7 @@ export function registerMemoryTool(
     params: MemoryToolParams,
     signal?: AbortSignal,
   ) => {
-    const { target: rawTarget, content, old_text, category, failure_reason } = params;
+    const { target: rawTarget, content, old_text, new_text, category, failure_reason } = params;
     const target = rawTarget === "project" ? "memory" : rawTarget;
     const activeProjectStore = resolveProjectStore(projectStore);
     const activeProjectName = resolveProjectName(projectName);
@@ -382,10 +383,17 @@ export function registerMemoryTool(
           syncWarning = await syncRemoveFromSqlite(rawTarget, old_text, dbManager, activeProjectName);
         }
         break;
+      case "patch":
+        if (!old_text) throw new Error("old_text is required for 'patch' action.");
+        if (new_text === undefined) throw new Error("new_text is required for 'patch' action.");
+        // No targeted sync function: the full-scope reconcile below (and the
+        // mutation observer in the extension) re-mirrors the patched scope.
+        result = await store_.patch(rawTarget, old_text, new_text, signal);
+        break;
     }
 
     if (action !== "add" && old_text) {
-      result = addWrongTargetHint(result, rawTarget, old_text, store, activeProjectStore);
+      result = addWrongTargetHint(result, rawTarget, old_text, store, activeProjectStore, action === "patch");
     }
 
     if (result.success && !syncHandled && typeof store_.getRawEntriesForSync === "function") {
@@ -440,7 +448,7 @@ This action-specific tool accepts only the parameters listed in its schema.`;
     description: "Category for failure memories.",
   });
 
-  // Tool names come from MEMORY_WRITE_TOOL_NAMES — the same constant the
+  // Maintenance tool names come from MEMORY_WRITE_TOOL_NAMES — the same constant the
   // child argv's --tools allowlist is built from (#275), so a rename cannot
   // silently desynchronize registration from the child allowlist.
   registerActionTool(
@@ -481,6 +489,19 @@ Remove one existing entry. The target and old_text fields are required.`,
     Type.Object({
       target,
       old_text: Type.String({ description: "Substring identifying the entry to remove." }),
+    }),
+  );
+  registerActionTool(
+    "patch",
+    "memory_patch",
+    "Memory Patch",
+    `${commonDescription}
+
+Patch one fragment inside an existing entry. The target, old_text, and new_text fields are required.`,
+    Type.Object({
+      target,
+      old_text: Type.String({ description: "Existing fragment to replace; it must occur exactly once in exactly one entry." }),
+      new_text: Type.String({ description: "Replacement fragment. An empty string deletes the fragment." }),
     }),
   );
   return configureProjectStore;

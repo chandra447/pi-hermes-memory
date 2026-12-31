@@ -15,7 +15,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.ts";
 import { fenceMemoryContext } from "../prompt-context.ts";
-import { normalizeMemoryLookupText } from "./memory-lookup.ts";
+import { normalizeMemoryLookupText, stripPatchSearchPrefix } from "./memory-lookup.ts";
 import {
   ENTRY_DELIMITER,
   DEFAULT_MEMORY_CHAR_LIMIT,
@@ -1120,6 +1120,84 @@ export class MemoryStore {
     }
 
     return { success: true, message: "Entry replaced.", nextEntries: testEntries };
+  }
+
+  async patch(
+    target: "memory" | "user" | "project" | "failure",
+    oldText: string,
+    newText: string,
+    signal?: AbortSignal,
+  ): Promise<MemoryResult> {
+    if (!oldText.trim()) return { success: false, error: "old_text cannot be empty." };
+    const storageTarget = target === "project" ? "memory" : target;
+    let fragment = oldText;
+    let originalIdentity: string | undefined;
+
+    return this.runTargetMutation(storageTarget, (entries) => {
+      const findMatches = () => entries.filter(entry => this.stripMetadata(entry).includes(fragment));
+      let matches = findMatches();
+      if (!matches.length && originalIdentity === undefined) {
+        const stripped = stripPatchSearchPrefix(oldText, target);
+        if (stripped !== oldText && stripped.trim()) {
+          fragment = stripped;
+          matches = findMatches();
+        }
+      }
+
+      // A replacement can still contain the lookup text. Never replay it on a changed body.
+      if (originalIdentity !== undefined &&
+          (matches.length !== 1 || this.entryIdentity(matches[0]) !== originalIdentity)) {
+        return { success: false, error: "The matched entry changed. Read it again before patching.", error_code: "write_conflict" };
+      }
+      if (!matches.length) return { success: false, error: `No entry matched '${oldText}'.` };
+      if (matches.length > 1) return { success: false, error: `Multiple entries matched '${fragment}'. Be more specific.` };
+
+      originalIdentity = this.entryIdentity(matches[0]);
+      return this.planPatch(storageTarget, entries, matches[0], fragment, newText);
+    }, signal);
+  }
+
+  private planPatch(
+    target: "memory" | "user" | "failure",
+    entries: string[],
+    entry: string,
+    fragment: string,
+    replacement: string,
+  ): PlannedMutation {
+    const { text, created, project } = this.decodeEntry(entry);
+    const start = text.indexOf(fragment);
+    if (text.indexOf(fragment, start + 1) !== -1) {
+      return { success: false, error: "old_text occurs more than once in the matched entry. Be more specific." };
+    }
+
+    const head = text.slice(0, start);
+    const tail = text.slice(start + fragment.length);
+    const collapse = !replacement && head.endsWith(" ") && tail.startsWith(" ");
+    const patched = head + replacement + (collapse ? tail.slice(1) : tail);
+    if (!patched.trim()) return { success: false, error: "Patch would empty the entry. Use memory_remove instead." };
+    const scanError = scanContent(patched);
+    if (scanError) return { success: false, error: scanError };
+    // Include both boundaries: a standalone first or last line is also reserved.
+    const delimiterError = this.delimiterError(`\n${patched.trim().replace(/\r\n?/g, "\n")}\n`);
+    if (delimiterError) return { success: false, error: delimiterError };
+
+    const today = new Date().toISOString().split("T")[0];
+    const encoded = this.encodeEntry(patched, created, today, project ?? undefined);
+    const body = this.stripMetadata(encoded);
+    if (body === text) return { success: true, message: "Entry unchanged." };
+    if (this.replacementWouldDuplicate(target, entries, [entry], body)) {
+      return { success: false, error: "Patch would create a duplicate entry." };
+    }
+    const nextEntries = entries.map(candidate => candidate === entry ? encoded : candidate);
+    const total = nextEntries.join(ENTRY_DELIMITER).length;
+    if (this.capEnforced && total > this.charLimit(target)) {
+      return {
+        success: false,
+        error: `Patch would put memory at ${total}/${this.charLimit(target)} chars. Shorten or remove other entries first.`,
+        error_code: "cap_exceeded",
+      };
+    }
+    return { success: true, message: "Entry patched.", nextEntries };
   }
 
   async remove(target: "memory" | "user" | "failure", oldText: string, signal?: AbortSignal): Promise<MemoryResult> {

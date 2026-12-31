@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Interactive `memory_patch(target, old_text, new_text)` edits one unique fragment without resending the rest of the entry. It preserves creation date and scope and stops on conflicting edits ([#314](https://github.com/chandra447/pi-hermes-memory/issues/314)).
+
 ## [0.15.0] - 2026-12-29
 
 ### Changed
