@@ -333,6 +333,69 @@ manager.close();
     assert.deepEqual(result, { status: 'ok' });
   });
 
+  it('drops only the sqlite experimental warning while the worker loads the sqlite module', async () => {
+    const integrityWorker = await import(pathToFileURL(workerFilePath).href);
+    assert.equal(
+      typeof integrityWorker.withSuppressedSqliteWarning,
+      'function',
+      'the integrity worker must export its sqlite warning suppression',
+    );
+    const seen: Array<{ warning: unknown; type: unknown }> = [];
+    const spy = function (this: unknown, warning: unknown, ...rest: unknown[]) {
+      const type = typeof rest[0] === 'object' && rest[0] !== null ? (rest[0] as { type?: unknown }).type : rest[0];
+      seen.push({ warning, type });
+    };
+    const original = process.emitWarning;
+    process.emitWarning = spy as typeof process.emitWarning;
+    let loaded: unknown;
+    try {
+      loaded = integrityWorker.withSuppressedSqliteWarning(() => {
+        process.emitWarning('SQLite is an experimental feature and might change at any time', 'ExperimentalWarning');
+        process.emitWarning('SQLite is an experimental feature and might change at any time', { type: 'ExperimentalWarning' });
+        process.emitWarning({ name: 'ExperimentalWarning', message: 'SQLite is an experimental feature' }, 'ExperimentalWarning');
+        process.emitWarning('sqlite module note', 'DeprecationWarning');
+        process.emitWarning('something else is experimental', 'ExperimentalWarning');
+        return 'loaded-module';
+      });
+      assert.equal(process.emitWarning, spy, 'the warning emitter must be restored after the load');
+    } finally {
+      process.emitWarning = original;
+    }
+    assert.equal(loaded, 'loaded-module');
+    assert.deepEqual(seen, [
+      { warning: 'sqlite module note', type: 'DeprecationWarning' },
+      { warning: 'something else is experimental', type: 'ExperimentalWarning' },
+    ]);
+  });
+
+  it('does not print the sqlite experimental warning to stderr when the worker loads the sqlite module', () => {
+    const dbPath = path.join(tmpDir, 'quiet-scan.db');
+    const db = openSqliteDatabase(dbPath);
+    db.exec('CREATE TABLE quiet (x INTEGER)');
+    db.exec('INSERT INTO quiet VALUES (1)');
+    db.close();
+    const childScript = path.join(tmpDir, 'quiet-child.mjs');
+    fs.writeFileSync(childScript, `import { Worker } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
+const worker = new Worker(pathToFileURL(process.env.WORKER_FILE), { workerData: { dbPath: process.env.DB_PATH }, execArgv: [] });
+worker.once('message', (value) => { process.stdout.write(JSON.stringify(value)); });
+worker.once('error', () => { process.exitCode = 1; });
+worker.once('exit', (code) => { if (!process.exitCode) process.exitCode = code === 0 ? 0 : 1; });
+`);
+    const result = spawnSync(process.execPath, [childScript], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: { ...process.env, WORKER_FILE: workerFilePath, DB_PATH: dbPath },
+    });
+    assert.equal(result.signal, null, `child did not exit promptly (stderr: ${result.stderr})`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { status: 'ok' });
+    const leaked = String(result.stderr)
+      .split('\n')
+      .filter((line) => /experimentalwarning/i.test(line) && /sqlite/i.test(line));
+    assert.deepEqual(leaked, [], `worker leaked the sqlite experimental warning: ${result.stderr}`);
+  });
+
   it('emits the existing database.quick-check timing label once under PI_TIMING', async () => {
     const lines: string[] = [];
     const originalError = console.error;
