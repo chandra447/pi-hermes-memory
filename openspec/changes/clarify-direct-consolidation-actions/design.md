@@ -1,31 +1,31 @@
 ## One target, separate requests
 
-Keep `failure` as one target for progress, capacity and timeout. When consolidation runs in direct mode, group the raw entries in `failures.md` by their stored project before stripping metadata. Global is its own group, not a wildcard. Include inactive projects even when no project is bound. The ordinary review view would mix global and active-project entries and omit the others.
+Group raw `failures.md` entries by stored project before stripping metadata. Global is its own scope, not a wildcard. Include inactive projects. Send only the selected scope's entries and recall signals, with existing content checks and prompt fencing. Bind the scope outside the model response.
 
-Process one non-empty group at a time. Global first, then projects in file order, is a simple choice; correctness does not depend on order. Pass only that group's entries and recall signals to the model. Bind the scope outside its response. Keep existing content checks and prompt fencing.
+With `subprocessFallback: false`, one direct failure pass per scope takes precedence over the single completion in `add-host-embedding-options` (#332). Keep the existing consolidation lock and session rules. No scoped request falls back to a whole-file child, even on provider error.
 
 ## One atomic edit per scope
 
-Use the existing mutation path. Hold no Markdown write lock during inference. Under the lock, refresh the file and match only presented sources in the bound scope, checking uniqueness there. Identical copies elsewhere do not count. A missing, changed or out-of-scope source rejects the draft without searching other scopes or quoting entry text. Recheck on write conflicts.
+Hold no Markdown write lock during inference. Under the existing lock, refresh the file and match only unchanged, presented sources in the bound scope. Check uniqueness there and revalidate on write conflicts. Missing sources and matches only in another scope both mean “source not found in this scope”. Reject the whole draft without searching other scopes or quoting entry text. The next configured model may retry within the same scope and time allowance.
 
-Ask for each merge as consecutive removals followed by one addition. Put standalone pruning last so it cannot supply a date to an unrelated merge. Each addition inherits the matched scope and earliest creation date of its own group; clear the group after the addition. Keep an existing category prefix or use normal failure formatting, including any failure reason. Never infer ownership from the session or the model.
+Ask for consecutive removals followed by one addition per merge, then standalone pruning. Keep a single source's creation date or the newest date in each merge group. Legacy prompt injection filters by creation date (seven days by default). Using an older date could hide a recent lesson at the next session. Keep an existing category prefix or use normal failure formatting, including any failure reason.
 
-Keep scanning, duplicate checks within scope, delimiter checks, whole-entry protection and strict shrink. Capacity still applies to the shared file: if an enforced cap is already exceeded, a smaller draft that remains over the cap still fails. Use normal publication and search reconciliation. A failed scope cannot undo an earlier commit.
+For scoped failure consolidation only, compare the encoded size of the shared file before and after each plan under the lock. A strict decrease is enough for the size check even if the file remains over its cap. Otherwise no scope could make progress when several independent merges are needed. Keep all other write safeguards, publication and search reconciliation unchanged.
 
 ## One time budget
 
-Start one deadline from `consolidationTimeoutMs` for the whole failure target. Discovery, authentication, retries, model calls and lock waits all consume it. A simple way to give later scopes a chance is to divide remaining time among pending scopes, recalculating after each result. For example, with 90 seconds for three scopes, the first could use up to 30. If it takes 10, the other two have 80 left together. This split is illustrative, not a new setting.
+Start one deadline from `consolidationTimeoutMs` for the failure target. Process non-empty scopes by descending encoded size. Before each pass, divide remaining time by the number of pending scopes, including the current one. Round down to whole milliseconds and give the pass at least 10 seconds. If less than 10 seconds remain, stop and mark the rest not attempted.
 
-Use the existing clock and cancellation paths. Bound authentication, retries and lock waits by the same scope deadline, never a fresh timeout per attempt. Check again under the write lock before publishing. Discard late responses. If publication has started, finish verification and count the actual result. Release locks, leases and signal listeners on success, error, cancellation or shutdown.
+For example, with 25 seconds for three scopes, the largest gets 10 seconds. If it uses all 10, the next gets 10 and the last cannot start if only 5 remain. If the first finishes in 3 seconds, the other two can each get 11.
 
-A scope may time out while the target still has time for others. At target expiry or cancellation, start no more work. Other targets keep their own budgets.
+Discovery and any lease wait consume the target budget. Authentication, model retries and write-lock waits share the current pass's deadline. Use the existing clock and cancellation paths. Check again under the write lock before publishing. Discard late responses. If publication has begun, verify the outcome before reporting it. Release locks, leases and signal listeners on success, error, cancellation or shutdown.
 
-## Fallback and reporting
+## Reporting
 
-A missing, changed or out-of-scope source ends that scope immediately. Otherwise eligible model retries stay within the same scope and time budget. No scoped attempt falls back to the whole-file subprocess: it cannot enforce the boundary. Keep other targets' fallback and existing automatic-sweep deferral unchanged.
+A valid empty operation list needs no write or retry. It is not a silent or malformed completion. If all scopes are unchanged, report that nothing needed to change, not that space was freed. Keep the existing empty-target skip.
 
-Count only verified shrinks. Keep the existing empty-target skip. If every scope commits, report success. If none commits, report failure. Otherwise use the existing partial result with a short reason for each failed or unattempted scope. Distinguish global from a project named “global” and omit entry text. For example:
+Continue after a scope failure while time permits. With no failed or skipped scopes, saved and unchanged outcomes are both normal. Otherwise report partial progress if any scope committed, or failure if none did. Name failed and unattempted scopes with short reasons, never entry text. For example:
 
 ```text
-failure: ✅ consolidated ⚠️ partial: 2/4 saved; project:api failed (scope mismatch); project:web not attempted (deadline)
+failure: ⚠️ partial: 1 saved, 1 unchanged; project:api failed (source not found in this scope); project:web not attempted (time budget)
 ```

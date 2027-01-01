@@ -12,7 +12,7 @@ For shortening or merging, direct consolidation SHALL request one `remove` per s
 - **THEN** the available actions still include replacement with both the original text match and the new content
 
 ### Requirement: Direct failure requests contain one scope
-Direct failure consolidation SHALL process global failures and each project's failures separately, one non-empty scope at a time, even without an active project. Each request SHALL contain only that scope's entries and recall signals, with content checks and prompt fencing preserved. This takes precedence over whole-store presentation and single-shot manual consolidation for direct failures only.
+Direct failure consolidation SHALL process one non-empty scope (global or project) at a time, one pass each within budget. Each request SHALL contain only that scope's entries and recall signals, with content checks and prompt fencing preserved. This overrides whole-store presentation and, when `subprocessFallback` is `false`, the single completion in Consolidation without subprocess fallback (#332).
 
 #### Scenario: Interleaved global and project entries
 - **WHEN** the file contains failures for global, A and B with A active
@@ -22,23 +22,31 @@ Direct failure consolidation SHALL process global failures and each project's fa
 - **WHEN** the same lesson exists globally and in a project but only the project copy was recalled
 - **THEN** only the project request shows that recall history
 
-#### Scenario: No project is active
-- **WHEN** two projects have failures but there is no active project or global entry
-- **THEN** both projects receive separate passes without a global request
+#### Scenario: Separate passes without subprocess fallback
+- **WHEN** `subprocessFallback` is `false`, two projects have failures, neither is active and both fit the budget
+- **THEN** each gets its own in-process pass and no child starts
 
 ### Requirement: Retries respect failure scope
-A mixed or out-of-scope plan SHALL be rejected atomically and end that scope without retry. Other eligible retries SHALL stay in the same scope. A scoped failure request MUST NOT fall back to an unscoped subprocess. This overrides normal direct fallback only for scoped failure consolidation.
+A source not found in the requested scope SHALL allow the normal fallback-model retry. All retries SHALL stay within that scope and its time allowance. Scoped failure consolidation MUST NOT fall back to an unscoped subprocess. This overrides normal subprocess fallback for these requests only.
 
-#### Scenario: A scope violation is terminal for that scope
-- **WHEN** a request for A tries to remove an entry belonging only to B and a fallback model is available
-- **THEN** A receives a scope error without a retry and B remains eligible for its own request
+#### Scenario: A missing source permits a scoped retry
+- **WHEN** an edit for A names a source absent from A and a fallback model and time remain
+- **THEN** the rejected plan writes nothing and the next model can submit a valid plan for A alone
 
 #### Scenario: Provider failure cannot widen a request
 - **WHEN** the primary provider and an eligible fallback model both fail on global failures
 - **THEN** both attempts see only global failures and no whole-file child starts
 
 ### Requirement: One deadline for the failure target
-All direct failure scopes and their retries SHALL share one `consolidationTimeoutMs` budget. On expiry or cancellation, consolidation SHALL NOT start new work or publish late responses. A write already in progress SHALL be reported according to its verified outcome.
+Direct failure consolidation SHALL share one `consolidationTimeoutMs` budget, largest scope first by encoded size. Before each pass it SHALL divide remaining milliseconds by pending scopes including the current one, rounding down with a 10000 ms minimum. Below 10000 ms remaining it SHALL mark pending scopes not attempted. Retries share the pass deadline. Expiry or cancellation MUST NOT publish late responses.
+
+#### Scenario: A slow scope cannot consume the next scope's share
+- **WHEN** three scopes have 90000 ms remaining and the largest does not respond within 30000 ms
+- **THEN** its pass times out and the next two share the remaining 60000 ms
+
+#### Scenario: Only the largest scopes fit
+- **WHEN** three scopes have 25000 ms remaining and the two largest each use 10000 ms
+- **THEN** the smallest is reported as not attempted and receives no request
 
 #### Scenario: Retries consume remaining time
 - **WHEN** a scope needs a retry after earlier requests have consumed part of the target budget
@@ -53,12 +61,20 @@ All direct failure scopes and their retries SHALL share one `consolidationTimeou
 - **THEN** no later scope starts, the outstanding response cannot be applied and earlier commits remain intact
 
 ### Requirement: Failure consolidation reports independent outcomes
-The failure target SHALL continue after a scope-local failure while time permits. It SHALL report full success when all non-empty scopes shrink, partial success when only some shrink, and failure when none shrink. It SHALL identify failed and unattempted scopes separately with reasons but no entry text. An empty target keeps its existing skip behavior.
+Direct failure consolidation SHALL treat a valid empty operation list as unchanged, without writing, retrying or reporting an error. This overrides the normal zero-operation fallback and failure rules. It SHALL continue after a scope failure while time permits. If any scopes fail or cannot start, it SHALL name them with reasons but no entry text and report partial success if any scope committed, failure otherwise.
+
+#### Scenario: Nothing needs changing
+- **WHEN** every non-empty scope returns a valid empty operation list
+- **THEN** the command reports nothing needed changing without an error or claim of space freed
+
+#### Scenario: A short lesson needs no edit
+- **WHEN** one scope shrinks and the only other scope returns no operations
+- **THEN** the result reports success without a partial warning
 
 #### Scenario: One scope fails between two successes
 - **WHEN** global commits, A fails validation and B commits
 - **THEN** the command reports partial success naming A and its reason, both successful edits survive reload and A is unchanged
 
-#### Scenario: No scope shrinks
-- **WHEN** one scope proposes no edits and the other fails
-- **THEN** the result reports failure and identifies both the no-progress scope and the failed scope
+#### Scenario: Silence is not a no-op
+- **WHEN** the only scope receives no usable response from any eligible model
+- **THEN** the result reports a failed scope, not an unchanged one
